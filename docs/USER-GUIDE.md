@@ -88,6 +88,8 @@ The page starts in **Simple** view: plain names, one sentence per finding, the t
 
 Every section has a **?** button that explains it in a few sentences and links here.
 
+👋 **The guided first visit.** The first time you open the page in a browser (after setup, once the first audit has listed something), three short steps show you the **Today** panel, one row and its buttons. **Skip the tour** or Escape closes it, and it does not come back by itself. To see it again, press any **?** and then **Show the tour again**.
+
 ## 🧰 Buttons on a group header
 
 - **Ignore "…" everywhere ×N**: silence that kind of finding for every title. One line in `ignore.txt`, easy to undo. Use it for FYI groups you do not care about.

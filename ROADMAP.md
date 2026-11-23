@@ -158,7 +158,7 @@ Each of these would have caught something that reached production this week.
 
 ## 🙂 Later: even friendlier (added 2026-11-11, ranked)
 
-- 🔴 **U11** Guided first visit: a three-step overlay on the first open (Today → a row → its buttons), dismissible, never shown again.
+- 🟢 **U11** (2026-11-22) Guided first visit: on the first open, three short steps point at the real Today panel, one real row and that row's buttons, with Next, Back and Skip the tour; once finished or skipped it never shows again in that browser, and **Show the tour again** in the ? help replays it. Checked by a tour persona in `uibot/ui_bot.js` (first open, every step, Skip on every step, the next load, a private window, the cases where it must stay away) and in `uibot/browser_bot.js` (phone and desktop: the ring sits on the real element, the keyboard, contrast in both themes), by `uibot/first_run_bot.js` (it comes after setup), and its sentences are pinned in `tests/plain_language.py`.
 - 🔴 **U12** "What if" on every row: one tap expands what happens if you ignore it, fix it or wait, in two sentences each.
 - 🔴 **U13** Undo for more than file moves: a ten-second undo on Ignore, on settings changes and on accept-language.
 - 🟢 **U14** (2026-11-11) Setup auto-discovery: **Find my apps** probes the Docker host, the gateway, compose-style container names and `DISCOVER_EXTRA` addresses on the usual ports, identifies each app by its public page, says whether a key is already mounted, and fills the address on **Use this**.

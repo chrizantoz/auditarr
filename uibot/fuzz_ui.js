@@ -19,6 +19,7 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
     return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
   };
   w.setInterval = () => 0; w.scrollTo = () => {}; w.HTMLElement.prototype.scrollIntoView = function () {};
+  // U11: on purpose this page has NOT seen the guided first visit: the tour stays open through every mangled state, so it is fuzzed too (rows vanishing under it, odd ids, missing fields)
 } });
 const w = dom.window, d = w.document, $ = s => d.querySelector(s), $$ = s => [...d.querySelectorAll(s)];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -43,7 +44,7 @@ function mangle(obj, log, depth = 0) {   // one random mutation somewhere in a d
 process.on("unhandledRejection", e => errors.push("unhandled: " + String(e && e.stack ? e.stack.split("\n")[0] : e)));   // a page promise that rejects must count as a failure, not kill the fuzzer
 process.on("uncaughtException", e => errors.push("uncaught: " + String(e && e.stack ? e.stack.split("\n")[0] : e)));
 (async () => {
-  await sleep(400); const baseErrors = errors.length;
+  await sleep(400); const baseErrors = errors.length, tourOpen = !!$("#tour");
   const tabs = $$("nav button[data-tab]").map(b => b.dataset.tab); const failures = [];
   for (let i = 0; i < N; i++) {
     const log = []; const mutated = { ...data };
@@ -62,5 +63,6 @@ process.on("uncaughtException", e => errors.push("uncaught: " + String(e && e.st
   }
   await w.eval("load()"); await sleep(30);
   for (const f of failures.slice(0, 12)) console.log(`FAIL ${f.target}: ${f.log.join("; ")}  ->  ${f.err}`);
+  console.log(`(the guided first visit was ${tourOpen ? "open" : "not open"} while fuzzing)`);
   console.log(`\n${failures.length} of ${N} mangled states broke the page (${baseErrors} errors before fuzzing)`); process.exit(failures.length ? 1 : 0);
 })();

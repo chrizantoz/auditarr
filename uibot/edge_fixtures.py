@@ -83,6 +83,15 @@ for i in range(4):
              plain="This video is an MP4 file under a Matroska name. It plays, but its default audio and subtitles cannot be set and some players misread it. 'Rewrap the file' fixes that without re-encoding."); rows.append(f)
 g["state"]["findings"] = rows + [f for f in base["state"]["findings"] if f["check"] != "MP4_IN_MKV"][:30]
 write("mp4mkv", g)
+# 8b. langgroup (#64): three files of one show whose audio has no language label. Each row offers Set audio language, and the show gets one
+# 'Set audio language x3' with a language box (a // comment in the middle of a line had commented the group button out).
+g = copy.deepcopy(base); tpl = next(f for f in base["state"]["findings"] if f["app"] == "sonarr"); rows = []
+for i in range(3):
+    f = dict(tpl); f.update(id=f"lg{i}", check="UND_AUDIO_NO_SUBS", name="Audio language not labelled", severity="low", sev_name="FYI", library="Anime", title=f"Paper Lanterns S01E0{i + 1}",
+             path=f"/data/media/anime/Paper Lanterns/Season 01/Paper Lanterns - S01E0{i + 1}.mkv", show="Paper Lanterns", detail="audio=und, no subtitles | original=jpn",
+             plain="The audio has no language label and there are no subtitles, so players cannot tell what language it is."); rows.append(f)
+g["state"]["findings"] = rows + [f for f in base["state"]["findings"] if f["check"] not in ("UND_AUDIO_NO_SUBS", "WRONG_LANGUAGE")][:30]
+write("langgroup", g)
 # 9. busy: a fix was queued or is running for some rows (2026-11-12: the rows kept their buttons, so a press looked like it did nothing).
 # Rows being worked on leave the list for 'Being fixed now'; a row whose button was just pressed moves there at once.
 g = copy.deepcopy(base); tpl = next(f for f in base["state"]["findings"] if f["app"] == "sonarr"); rows = []

@@ -84,6 +84,12 @@ async function edgeChecks(S) {
     $(".confirm button.primary").click(); await sleep(120);
     check("mp4mkv: saying yes posts Rewrap for that finding", posts.slice(n0).some(p => p.url.includes("api/act") && JSON.parse(p.body).action === "remuxmkv" && JSON.parse(p.body).id === ids[0]), posts.slice(n0).map(p => p.url + " " + p.body).join(" | "));
   }
+  if (EDGE === "langgroup") {   // #64: the show-level 'Set audio language' was never drawn
+    $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "show"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
+    const ids = S.findings.filter(f => /^lg/.test(f.id)).map(f => f.id), bulk = $("button[data-bulk=fixtag]");
+    check("langgroup: a show with several unlabelled files gets one Set audio language for all of them", ids.length > 1 && bulk && bulk.dataset.ids === ids.join(",") && bulk.textContent.includes("×" + ids.length), bulk ? bulk.textContent + " " + bulk.dataset.ids : "no group button");
+    const box = bulk && $("#" + bulk.dataset.langbox); check("langgroup: the group button comes with a language box filled from the show's original language", box && box.value === "jpn", box ? box.value : "no box");
+  }
   if (EDGE === "stuck") {   // F16 (#20): off the app's queue only, never out of the download client
     $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "check"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
     check("stuck: both queue rows offer Take off the queue as their main button", ["stk1", "stk2"].every(id => $(`#findings button.primary[data-act=unqueue][data-id="${id}"]`)));

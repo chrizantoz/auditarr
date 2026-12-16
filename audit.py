@@ -2998,6 +2998,24 @@ def ui_search_show(conn, body, actor):
         r = api(base, key, "command", "POST", cmd, timeout=60); out[app_] = {"items": len(ids), "command": (r or {}).get("id")}
         record_action(conn, "on", "search", app_, len(ids), show, f"{cmd['name']} for every missing item via UI by {actor}", f"{len(ids)} item(s); command {(r or {}).get('id')} {(r or {}).get('status')}")
     return 200, {"ok": True, "searched": out, "note": f"{sum(v['items'] for v in out.values())} missing item(s) searched - results land in the arr's queue; titles that stay unfound show up in the Today digest"}
+# ---------- rewrites that build a new file and swap it in ----------
+SWAP_CHANGED = ("The file changed while Auditarr was making the repaired copy (probably a new download arrived under the same name), "
+                "so the copy was thrown away and nothing was changed. The next check looks at the new file.")
+def file_sig(path):
+    """Which file is at this path right now: device, inode, size and modification time. A rewrite notes it when it starts."""
+    st = os.stat(path); return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+def changed_since(path, sig):
+    """True when the file at path is no longer the one a rewrite started from. A rewrite takes up to an hour; Sonarr or Radarr may import an
+    upgrade under the same name meanwhile, and swapping the stale copy in would send that new download to the trash."""
+    try: return file_sig(path) != sig
+    except OSError: return True
+def swap_refused(conn, kind, f, actor, tmps):
+    """Throw the new copy away, leave the file at the path alone, say so in Actions and on the page."""
+    for t in tmps:
+        try: os.remove(t)
+        except OSError: pass
+    record_action(conn, "on", kind, f["app"], f["fid"], f["label"], f"{kind} via UI by {actor}", "REFUSED: the file changed while the new copy was made (a new download under the same name?) - copy thrown away, nothing swapped")
+    return 409, {"error": SWAP_CHANGED}
 def remux_to_mkv(conn, f, apps, actor):
     """MP4_IN_MKV: rewrap an MP4 that carries a .mkv name into a real Matroska file with mkvmerge (no re-encode; MP4 text subtitles become
     SRT tracks). The new file is built beside the old one and checked (Matroska, same video and audio tracks, same length) before the
@@ -3006,7 +3024,7 @@ def remux_to_mkv(conn, f, apps, actor):
     path = f["path"]
     if not path or not path.lower().endswith(".mkv"): return 400, {"error": "Rewrap the file is for files with a .mkv name"}
     if not os.path.exists(path): return 404, {"error": "file not on disk"}
-    ok, pr = ffprobe(path)
+    sig0 = file_sig(path); ok, pr = ffprobe(path)
     if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
     if is_matroska({"path": path, "probe": pr}):
         resolve_finding(conn, f["id"]); refresh_reports(conn); return 200, {"ok": True, "already_gone": True, "note": "already a real MKV; finding cleared"}
@@ -3029,6 +3047,7 @@ def remux_to_mkv(conn, f, apps, actor):
         record_action(conn, "on", "remuxmkv", f["app"], f["fid"], f["label"], f"mkvmerge remux via UI by {actor}", f"ERROR {str(e)[-160:]}")
         return 500, {"error": f"remux failed, original untouched: {e}"}
     lost = k0["subtitle"] - k1["subtitle"]
+    if changed_since(path, sig0): return swap_refused(conn, "remuxmkv", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
     dest, moved = quarantine(conn, path, f"ui remuxmkv by {actor}: MP4 inside .mkv rewrapped as Matroska", "regrab", sidecars=False); os.rename(tmp, path)
     try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
     except OSError: pass
@@ -3178,7 +3197,7 @@ def _ui_act(conn, body, actor):
         ext = os.path.splitext(path or "")[1].lower()
         if ext not in (".mkv", ".mp4", ".m4v", ".mov"): return 400, {"error": "tag fixing works on .mkv and .mp4 (AVI has no language field - use ignore)"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         audio = [st for st in pr.get("streams", []) if st.get("codec_type") == "audio"]
         if not audio: return 400, {"error": "no audio streams"}
@@ -3200,6 +3219,7 @@ def _ui_act(conn, body, actor):
                 try: os.remove(tmp)
                 except OSError: pass
                 return 500, {"error": "mp4 remux failed, original untouched", "detail": (p.stderr or p.stdout)[-300:]}
+            if changed_since(path, sig0): return swap_refused(conn, "fixtag", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
             sig_tmp = sample_hash(tmp); dest, _ = quarantine(conn, path, f"ui fixtag mp4 remux by {actor}", "regrab", sidecars=False); os.rename(tmp, path)
             try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
             except OSError: pass
@@ -3249,7 +3269,7 @@ def _ui_act(conn, body, actor):
     if action == "fixheader":
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "header fixing works on .mkv only"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         hdr = float((pr.get("format") or {}).get("duration") or 0); rd = real_duration(path)
         if not rd or abs(rd - hdr) <= 60: return 400, {"error": f"header ({hdr/60:.1f} min) already matches the streams ({(rd or 0)/60:.1f} min) - nothing to fix"}
@@ -3329,6 +3349,7 @@ def _ui_act(conn, body, actor):
         for g_ in __import__("glob").glob(tmp + ".*.srt") + __import__("glob").glob(tmp + ".*.ass"):
             try: os.remove(g_)
             except OSError: pass
+        if changed_since(path, sig0): return swap_refused(conn, "fixheader", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, moved = quarantine(conn, path, f"ui fixheader by {actor}: header {hdr/60:.1f} min -> {rd/60:.1f} min", "regrab", sidecars=False); os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
         except OSError: pass
@@ -3355,7 +3376,7 @@ def _ui_act(conn, body, actor):
         """Lossless mkvmerge remux that removes a container-level audio delay (the AUDIO_OFFSET case). Original goes to the trash."""
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "sync fixing works on .mkv only"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         v = [s for s in pr.get("streams", []) if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
         a = [s for s in pr.get("streams", []) if s.get("codec_type") == "audio"]
@@ -3387,6 +3408,7 @@ def _ui_act(conn, body, actor):
             try: os.remove(tmp)
             except OSError: pass
             return 500, {"error": f"remux failed, original untouched: {e}"}
+        if changed_since(path, sig0): return swap_refused(conn, "fixsync", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, moved = quarantine(conn, path, f"ui fixsync {f['check']} by {actor}: audio shifted {shifts} ms", "regrab", sidecars=False)
         os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)   # look exactly like the original to Plex/arr
@@ -4151,14 +4173,15 @@ def subsync_fix(conn, f, apps, actor, body):
     seconds = float(off_m.group(1)) * (1 if off_m.group(2) == "late" else -1)
     if kind == "sidecar":
         if not os.path.exists(ref): return 404, {"error": "the subtitle file is gone"}
-        tmp = ref + ".retimed.tmp"; shift_subtitle_file(ref, seconds, tmp)
+        sig0 = file_sig(ref); tmp = ref + ".retimed.tmp"; shift_subtitle_file(ref, seconds, tmp)
+        if changed_since(ref, sig0): return swap_refused(conn, "subsync-fix", f, actor, [tmp])   # Bazarr wrote a new subtitle file meanwhile: keep it
         dest, _ = quarantine(conn, ref, f"ui subsync_fix by {actor}: moved {-seconds:+.2f}s", "regrab", sidecars=False); os.rename(tmp, ref)
         try: st0 = os.stat(dest); os.chmod(ref, st0.st_mode & 0o777); os.chown(ref, st0.st_uid, st0.st_gid)
         except OSError: pass
         how = f"external file rewritten, every line moved {-seconds:+.2f}s; original -> {dest}"
     else:
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "embedded subtitles can only be re-timed inside .mkv files"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         try: mk = json.loads(subprocess.run(["mkvmerge", "-J", path], capture_output=True, text=True, timeout=120).stdout)
         except Exception as e: return 500, {"error": f"mkvmerge -J failed: {e!r}"}
@@ -4175,6 +4198,7 @@ def subsync_fix(conn, f, apps, actor, body):
             try: os.remove(tmp)
             except OSError: pass
             return 500, {"error": f"remux failed, original untouched: {e}"}
+        if changed_since(path, sig0): return swap_refused(conn, "subsync-fix", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, _ = quarantine(conn, path, f"ui subsync_fix by {actor}: subtitle track {tid} moved {-seconds:+.2f}s", "regrab", sidecars=False); os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
         except OSError: pass

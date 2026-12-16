@@ -103,8 +103,8 @@ for code in audit.CHECK_NAMES:
     lint(f"sentence {code}", txt)
 for sev, name in audit.SEV_NAMES.items(): lint(f"severity {sev}", name + ".", max_words=3)
 
-# refusals and warnings the page shows as they are (2026-12-16: seeding files)
-for where, text in [("refusal: shared with a download", audit.SHARED_REFUSAL)]:
+# refusals and warnings the page shows as they are (2026-12-16: seeding files, a file replaced while its repaired copy was made)
+for where, text in [("refusal: shared with a download", audit.SHARED_REFUSAL), ("refusal: file changed meanwhile", audit.SWAP_CHANGED)]:
     lint(where, text, max_words=40)
 
 # button labels in ui.html (the visible word, not the tooltip)

@@ -1014,17 +1014,42 @@ def sample_hash(path, chunk=4 << 20):
         for off in (0, max(0, size // 2 - chunk // 2), max(0, size - chunk)):
             fh.seek(off); h.update(fh.read(chunk))
     return h.hexdigest()
+def moved_with(dest, orig, logmap=None):
+    """#B: the sidecars that went to the trash in the same move as `dest`, as [(place in the trash, place in the library)].
+    Moves since #A are written in LOG.txt; for an older move: subtitle/info files beside it whose name continues its own (sidecar_names),
+    that nothing logged as moved on its own, stamped into the trash within two minutes of it. A sidecar itself comes back alone."""
+    logmap = trash_log() if logmap is None else logmap; e = logmap.get(dest)
+    if e and e["move"]:
+        if e["main"]: return []
+        return sorted((p, x["orig"]) for p, x in logmap.items() if x["move"] == e["move"] and x["main"] == dest)
+    d = os.path.dirname(dest)
+    try: names = os.listdir(d); t0 = os.stat(dest).st_mtime
+    except OSError: return []
+    out = []
+    for n in sidecar_names(names, os.path.basename(dest)):
+        p = os.path.join(d, n)
+        if p in logmap: continue
+        try:
+            if abs(os.stat(p).st_mtime - t0) <= 120: out.append((p, os.path.join(os.path.dirname(orig), n)))
+        except OSError: pass
+    return out
 def restore_file(dest, orig):
-    """Move a quarantined file (and sidecars) back to its original path."""
+    """Move a quarantined file back to its original path, with the sidecars that went to the trash in the same move (#B) and nothing else.
+    Never replaces a file in the library: the file itself refuses (FileExistsError); a sidecar whose place is taken again (a newer subtitle
+    arrived) stays in the trash, where Put back still reaches it. -> a sentence naming what stayed in the trash, '' when everything came back."""
     guard_write(f"restore {dest}")
-    if os.path.exists(orig): raise FileExistsError(orig)
-    os.makedirs(os.path.dirname(orig), exist_ok=True); os.rename(dest, orig)
-    stem = os.path.splitext(os.path.basename(dest))[0]
-    for n in os.listdir(os.path.dirname(dest)):
-        if n.startswith(stem + ".") and n != os.path.basename(dest):
-            try: os.rename(os.path.join(os.path.dirname(dest), n), os.path.join(os.path.dirname(orig), n))
-            except OSError: pass
-    with open(os.path.join(TRASH_DIR, "LOG.txt"), "a") as f: f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}\trestore\t{dest}\t->\t{orig}\n")
+    with _TRASH_GUARD:
+        if os.path.lexists(orig): raise FileExistsError(orig)
+        side = moved_with(dest, orig)
+        os.makedirs(os.path.dirname(orig), exist_ok=True); os.rename(dest, orig); back = [(dest, orig)]; kept = []
+        for sd, so in side:
+            if not os.path.isfile(sd): continue
+            if os.path.lexists(so): kept.append(os.path.basename(so)); continue
+            try: os.rename(sd, so); back.append((sd, so))
+            except OSError as e: log(f"restore: {sd} stays in the trash ({e!r})"); kept.append(os.path.basename(so))
+        ts = datetime.datetime.now().isoformat(timespec='seconds')
+        with open(os.path.join(TRASH_DIR, "LOG.txt"), "a", encoding="utf-8", errors="surrogateescape") as f: f.write("".join(f"{ts}\trestore\t{a}\t->\t{b}\n" for a, b in back))
+    return (f"{', '.join(kept)} stayed in the trash because a newer file of that name is in the library now" if kept else "")
 CHANGED_WORDS = {"fixdefaults": "set the default audio and subtitle tracks", "subtag": "labelled the subtitles", "fixtag": "labelled the audio", "remuxmkv": "rewrapped the file",
                  "fixheader": "repaired the time bar", "fixsync": "fixed the audio delay"}   # the kinds of change that rewrite bytes of a media file
 def note_changed(conn, path, kind, ts=None):
@@ -1097,9 +1122,9 @@ def check_regrabs(conn, apps, items, found, started):
         if status is None and (started - ts) > wait * 86400:
             if dest and os.path.isfile(dest) and not os.path.exists(orig):
                 try:
-                    restore_file(dest, orig); conn.execute("DELETE FROM probe WHERE path=?", (orig,)); resc = rescan_for_path(apps, orig)
+                    left = restore_file(dest, orig); conn.execute("DELETE FROM probe WHERE path=?", (orig,)); resc = rescan_for_path(apps, orig)
                     back = reopen_restored(conn, apps, app, kind, pid, fid, orig, ts, started)
-                    status, note = "restored", f"nothing imported in {wait:g} days - original restored from the trash; {resc}" + (f"; {back} finding(s) back on the list" if back else "")
+                    status, note = "restored", f"nothing imported in {wait:g} days - original restored from the trash; {resc}" + (f"; {back} finding(s) back on the list" if back else "") + (f"; {left}" if left else "")
                 except Exception as e: status, note = "restore_failed", err_result(e)
             elif os.path.exists(orig): status, note = "restored", "original is back in place"
             else: status, note = "lost", "nothing imported and the quarantined copy is gone (purged or moved by hand)"
@@ -4212,12 +4237,12 @@ def ui_restore(conn, body, actor):
     if not entry: return 404, {"error": "not in trash listing"}
     orig = entry["original"]
     if os.path.exists(orig): return 409, {"error": "a file already exists at the original path", "original": orig}
-    restore_file(dest, orig)
+    left = restore_file(dest, orig)
     conn.execute("DELETE FROM probe WHERE path=?", (orig,))
     conn.execute("UPDATE regrab SET status='restored', note=?, checked_at=? WHERE trash_dest=? AND status='pending'", (f"restored via UI by {actor}", time.time(), dest))
     resc = rescan_for_path(arr_apps(), orig) if entry["kind"] == "regrab" else "duplicate restored (arr not involved)"; plx = plex_refresh(orig)
-    record_action(conn, "on", "restore", entry["kind"], dest, os.path.basename(orig), f"restored by {actor}", f"{resc}; {plx}"); refresh_reports(conn)
-    return 200, {"ok": True, "original": orig, "rescan": f"{resc}; {plx}"}
+    record_action(conn, "on", "restore", entry["kind"], dest, os.path.basename(orig), f"restored by {actor}", f"{resc}; {plx}" + (f"; {left}" if left else "")); refresh_reports(conn)
+    return 200, {"ok": True, "original": orig, "rescan": f"{resc}; {plx}", "note": left}
 def ui_purge(conn, body, actor):
     kind = body.get("kind"); n = 0; freed = 0
     if kind not in TRASH_KEEP and kind != "all": return 400, {"error": "kind must be dedupe, regrab or all"}

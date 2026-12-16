@@ -585,5 +585,35 @@ try:
 except Exception as e:
     import traceback; traceback.print_exc(); check("A: trash case runs", False, repr(e))
 
+# B: Put back on Movie.2020.mkv also brought back a separately trashed Movie.2020.Extended.mkv (anything in that day's folder whose name
+# started with 'Movie.2020.'), and replaced a newer .en.srt in the library with the old one.
+try:
+    back = trash16(); mdir = "media/movies/Movie (2020)"
+    a_ = put16(f"{mdir}/Movie.2020.mkv", "A"); s_ = put16(f"{mdir}/Movie.2020.en.srt", "OLD SUBS"); x_ = put16(f"{mdir}/Movie.2020.Extended.mkv", "EXT")
+    da_, ma_ = audit.quarantine(conn, a_, "ui regrab by test", "regrab"); dx_, mx_ = audit.quarantine(conn, x_, "ui quarantine by test", "regrab")   # same day, same folder in the trash
+    put16(f"{mdir}/Movie.2020.en.srt", "NEW SUBS")   # Bazarr found a newer subtitle meanwhile
+    c_, o_ = audit.ui_restore(conn, {"dest": da_}, "test")
+    check("B: Put back brings the file back", c_ == 200 and open(a_).read() == "A", (c_, o_))
+    check("B: a separately trashed file with a longer name stays in the trash", not os.path.exists(x_) and os.path.exists(dx_), os.listdir(os.path.join(MEDIA16, mdir)))
+    check("B: a newer subtitle in the library is kept, the old one stays in the trash and is still listed", open(s_).read() == "NEW SUBS" and len(rows16("Movie.2020.en.srt")) == 1, rows16("Movie.2020.en.srt"))
+    check("B: the answer says in plain words what stayed in the trash", "Movie.2020.en.srt stayed in the trash because a newer file of that name is in the library now" == o_.get("note"), o_)
+    os.remove(s_); c_, o_ = audit.ui_restore(conn, {"dest": rows16("Movie.2020.en.srt")[0]["dest"]}, "test")
+    check("B: the old subtitle can still be put back on its own, and only it comes back", c_ == 200 and open(s_).read() == "OLD SUBS" and os.path.exists(dx_), (c_, o_))
+    # a move from before this fix (no move id in LOG.txt): only the subtitles stamped into the trash with it, never those of a longer name
+    # or one that went to the trash on its own
+    day_ = os.path.join(TRASH16, "regrab", datetime.date.today().isoformat(), "media", "tv", "Old", "Season 01"); os.makedirs(day_); lib_ = os.path.join(MEDIA16, "media", "tv", "Old", "Season 01")
+    for n_ in ("Old - S01E01.mkv", "Old - S01E01.en.srt", "Old - S01E01.nfo", "Old - S01E01.Extended.mkv", "Old - S01E01.Extended.en.srt", "Old - S01E01.fr.srt", "Old - S01E01.de.srt"): open(os.path.join(day_, n_), "w").write(n_)
+    later = time.time() + 600; os.utime(os.path.join(day_, "Old - S01E01.de.srt"), (later, later))   # moved ten minutes later, on another occasion
+    with open(os.path.join(TRASH16, "LOG.txt"), "a") as fh:
+        fh.write(f"2026-12-01T05:00:00\tregrab WRONG_LANGUAGE sonarr:Old\t{lib_}/Old - S01E01.mkv\t->\t{day_}/Old - S01E01.mkv\n")
+        fh.write(f"2026-12-01T06:00:00\tAI subtitles redone\t{lib_}/Old - S01E01.fr.srt\t->\t{day_}/Old - S01E01.fr.srt\n")
+    left_ = audit.restore_file(os.path.join(day_, "Old - S01E01.mkv"), os.path.join(lib_, "Old - S01E01.mkv"))
+    check("B: an older move brings back only the subtitles and info file that went with it", sorted(os.listdir(lib_)) == ["Old - S01E01.en.srt", "Old - S01E01.mkv", "Old - S01E01.nfo"] and left_ == "", sorted(os.listdir(lib_)))
+    try: audit.restore_file(os.path.join(day_, "Old - S01E01.Extended.mkv"), os.path.join(lib_, "Old - S01E01.mkv")); check("B: a file in the library is never replaced by a restore", False)
+    except FileExistsError: check("B: a file in the library is never replaced by a restore", open(os.path.join(lib_, "Old - S01E01.mkv")).read() == "Old - S01E01.mkv")
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("B: restore case runs", False, repr(e))
+
 conn.close(); failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

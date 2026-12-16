@@ -1519,8 +1519,14 @@ def check(it, bz_eps, bz_movs, profile=None, rt_profile=None):
 
 TMP_KINDS_RE = re.compile(r"\.(?:remux|fixtag|fixheader|fixsync|subsync)\.tmp(\.[A-Za-z0-9]+)$")   # the new copy a repair writes beside the file before the swap
 def tmp_original(path):
-    """'Show.fixsync.tmp.mkv' -> 'Show.mkv': the file one of Auditarr's own repairs was making a new copy of; None for any other name."""
-    m = TMP_KINDS_RE.search(path or ""); return path[:m.start()] + m.group(1) if m else None
+    """'Show.fixsync.tmp.mkv' -> 'Show.mkv': the file one of Auditarr's own repairs was making a new copy of; None for any other name.
+    A rewrap writes an .mkv from another container, so 'Show.remux.tmp.mkv' belongs to the 'Show.mp4' (or .avi ...) that is there."""
+    m = TMP_KINDS_RE.search(path or "")
+    if not m: return None
+    stem = path[:m.start()]; same = stem + m.group(1)
+    if m.group(0).startswith(".remux.") and not os.path.exists(same):
+        return next((stem + x for x in sorted(VIDEO_EXT) if os.path.exists(stem + x)), same)
+    return same
 def orphan_scan(items, roots, leftovers=None):
     """Walk the arr root folders for video files no arr manages. A half-made copy of one of Auditarr's own repairs that sits beside its
     original is not a video of the library (#J): it is left out and, when `leftovers` is a list, added to it for clean_leftovers()."""

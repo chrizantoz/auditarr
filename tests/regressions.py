@@ -675,8 +675,10 @@ try:
     mj = put16(f"{jdir}/Third - S01E01.mkv", "MANAGED"); tj = put16(f"{jdir}/Third - S01E01.fixsync.tmp.mkv", "HALF MADE")
     tj_sub = put16(f"{jdir}/Third - S01E01.fixheader.tmp.mkv", "HALF MADE 2"); tj_srt = put16(f"{jdir}/Third - S01E01.fixheader.tmp.mkv.eng.srt", "1")
     orphan_tmp = put16(f"{jdir}/Gone - S01E02.subsync.tmp.mkv", "ORIGINAL IS GONE")
-    left_ = []; found_ = audit.orphan_scan([dict(app="sonarr", path=mj, missing=False)], {"sonarr": [root_]}, left_)
-    check("J: a half-made copy beside its original is not reported as a video of the library", not [f for _, _, f, _ in found_ if f in (tj, tj_sub)] and sorted(left_) == sorted([tj, tj_sub]), (found_, left_))
+    mp4_ = put16(f"{jdir}/Third - S01E05.mp4", "MANAGED MP4"); rw_ = put16(f"{jdir}/Third - S01E05.remux.tmp.mkv", "HALF REWRAP")
+    left_ = []; found_ = audit.orphan_scan([dict(app="sonarr", path=mj, missing=False), dict(app="sonarr", path=mp4_, missing=False)], {"sonarr": [root_]}, left_)
+    check("J: a half-made copy beside its original is not reported as a video of the library", not [f for _, _, f, _ in found_ if f in (tj, tj_sub, rw_)] and sorted(left_) == sorted([tj, tj_sub, rw_]), (found_, left_))
+    check("J: a half-made rewrap (.mkv) belongs to the .mp4 it was made from", audit.tmp_original(rw_) == mp4_, audit.tmp_original(rw_))
     check("J: one whose original is gone is still reported (nothing is hidden that someone must look at)", [c for c, _, f, _ in found_ if f == orphan_tmp] == ["ORPHAN_FILE"], found_)
     check("J: the tmp names of every repair map back to the file they copy", audit.tmp_original("/x/A.remux.tmp.mkv") == "/x/A.mkv" and audit.tmp_original("/x/A.fixtag.tmp.mp4") == "/x/A.mp4"
           and audit.tmp_original("/x/A.subsync.tmp.mkv") == "/x/A.mkv" and audit.tmp_original("/x/A.tmp.mkv") is None and audit.tmp_original("/x/A.mkv") is None)
@@ -689,8 +691,8 @@ try:
     check("J: not while Dedupearr is working on the original", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj)); os.remove(mk_)
     audit.READ_ONLY = True; audit.WRITE_LEDGER.clear()
     check("J: a read-only copy leaves them alone and tries no write", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj) and not audit.WRITE_LEDGER, audit.WRITE_LEDGER); audit.READ_ONLY = False
-    n_ = audit.clean_leftovers(conn, left_); r_ = rows16("Third - S01E01.fixsync.tmp.mkv")
-    check("J: stale ones go to the trash (kept like duplicates), never deleted", n_ == 2 and not os.path.exists(tj) and not os.path.exists(tj_sub) and r_ and r_[0]["kind"] == "dedupe" and "half-made copy" in r_[0]["why"], (n_, r_))
+    os.utime(rw_, (old_, old_)); n_ = audit.clean_leftovers(conn, left_); r_ = rows16("Third - S01E01.fixsync.tmp.mkv")
+    check("J: stale ones go to the trash (kept like duplicates), never deleted", n_ == 3 and not os.path.exists(rw_) and open(mp4_).read() == "MANAGED MP4" and not os.path.exists(tj) and not os.path.exists(tj_sub) and r_ and r_[0]["kind"] == "dedupe" and "half-made copy" in r_[0]["why"], (n_, r_))
     check("J: the subtitles a stopped time-bar repair left go with its copy", not os.path.exists(tj_srt) and len(rows16(os.path.basename(tj_srt))) == 1)
     check("J: the original is untouched", open(mj).read() == "MANAGED")
     check("J: the nightly run cleans up what its scan found", "clean_leftovers(conn, leftovers)" in open(os.path.join(ROOT, "audit.py")).read())

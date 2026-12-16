@@ -76,4 +76,25 @@ src = open(os.path.join(ROOT, "audit.py")).read()
 check("the nightly fixes skip a file Dedupearr holds", src.count("if lock_holder(") + src.count("or lock_holder(") >= 4)
 check("both in-place edits (default tracks, subtitle labels) run under the lock", src.count('tok = lock_take(path, "setting the default tracks")') == 1 and src.count('tok = lock_take(path, "labelling the subtitles")') == 1)
 
+# I (2026-12-16 review): at start-up the job workers and the page began before the sweep of old markers, so the sweep could remove a marker
+# a requeued job had just taken - and Dedupearr could then change the same file. Run the real start-up with stand-ins for the threads' work.
+import threading
+gate = threading.Event(); at_sweep = []
+def fake_worker(q=None): gate.wait()
+class NoServer:
+    def __init__(self, *a, **k): pass
+    def serve_forever(self): gate.wait()
+def fake_sweep(): at_sweep.append(sum(1 for t in threading.enumerate() if getattr(t, "_target", None) is fake_worker)); return 0   # job workers already running
+keep = (audit.sub_worker, audit.lock_sweep, audit.ThreadingHTTPServer, audit.guarded_run, audit.latest_release, audit.RUN_AT, os.environ.get("JOBS"), os.environ.get("RUN_ON_START"))
+audit.sub_worker, audit.lock_sweep, audit.ThreadingHTTPServer, audit.guarded_run, audit.latest_release, audit.RUN_AT = fake_worker, fake_sweep, NoServer, (lambda: None), (lambda *a, **k: None), "not-a-time"
+os.environ["JOBS"] = "off"; os.environ["RUN_ON_START"] = "0"
+try: audit.daemon()   # stops at the daily-run clock, which cannot read "not-a-time"
+except ValueError: pass
+finally:
+    gate.set(); audit.sub_worker, audit.lock_sweep, audit.ThreadingHTTPServer, audit.guarded_run, audit.latest_release, audit.RUN_AT = keep[:6]
+    for k_, v_ in (("JOBS", keep[6]), ("RUN_ON_START", keep[7])):
+        if v_ is None: os.environ.pop(k_, None)
+        else: os.environ[k_] = v_
+check("start-up clears old markers once, before any job worker runs", at_sweep == [0], at_sweep)
+
 print(f"\n{sum(results)} of {len(results)} checks passed"); sys.exit(0 if all(results) else 1)

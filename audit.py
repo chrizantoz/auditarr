@@ -4940,6 +4940,7 @@ def daemon():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html")
     if os.path.exists(src):
         import shutil; shutil.copy(src, os.path.join(REPORT_DIR, "ui.html"))
+    lock_sweep()   # markers left from before a restart mean nothing now; cleared before any worker, page press or run can take a fresh one (#I)
     try:
         c0 = db(); load_settings(c0); reconcile_disk_findings(c0); c0.close()
     except Exception as e: log("startup:", repr(e))
@@ -4957,7 +4958,6 @@ def daemon():
     if E("JOBS", "on") != "off": threading.Thread(target=_late_repairs, daemon=True).start()   # the staging copy never queues real work
     for q_ in (SUB_Q, VERIFY_Q, WHISPER_Q, FOLLOW_Q): threading.Thread(target=sub_worker, args=(q_,), daemon=True).start()
     threading.Thread(target=lambda: ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever(), daemon=True).start()
-    lock_sweep()   # markers left from before a restart mean nothing now
     try:
         c_ = db(); n_ = backfill_changed(c_); c_.close()
         if n_: log(f"changed-files list: {n_} files filled in from earlier records")

@@ -31,7 +31,7 @@ Checks (code -> meaning):
   TRUEHD_ONLY       only TrueHD/DTS-HD audio, no lossy fallback track (low)
   DUB_ONLY          anime whose file has no Japanese / original-language audio track (dub-only release)
   MISSING_EPISODE / MISSING_MOVIE   monitored, released >= MISSING_MIN_DAYS ago, no file (medium within a year, low if older)
-  ORPHAN_FILE       video file on disk that no arr knows about
+  ORPHAN_FILE       video file on disk that no arr knows about (folders listed in ORPHAN_SKIP are not walked)
   DUPLICATE_VIDEO   orphan whose SxxEyy matches a managed file in the same folder
   PLEX_MISSING      the arr has the file but Plex never indexed it (folder refresh is triggered automatically)
   DOWNLOAD_STUCK / IMPORT_STUCK   F16: a queue entry not finished after STUCK_DOWNLOAD_DAYS, failed/stalled, or finished but not imported after STUCK_IMPORT_HOURS
@@ -342,6 +342,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "PLEX_REFRESH": ("onoff", "on", "tell Plex to rescan the folder after every file action"), "PLEX_CHECK": ("onoff", "on", "flag arr files that Plex has not indexed (PLEX_MISSING)"),
  "PLEX_MIN_AGE_HOURS": ("num", "12", "ignore files newer than this for PLEX_MISSING"),
  "MISSING_MIN_DAYS": ("int", "3", "flag monitored episodes/movies released at least this many days ago that still have no file (0 = off)"),
+ "ORPHAN_SKIP": ("paths", "", "folders the check for unknown files leaves alone, as full paths the way Auditarr sees them (comma list, e.g. /data/media/tv/Anime): files below them never become an Unknown file or Duplicate file row and the walk does not go into them; every other folder is still checked. A comma inside a folder name is fine (a new folder starts only where ',/' follows)"),
  "STUCK_DOWNLOAD_DAYS": ("num", "3", "F16: a download still not finished this many days after it was grabbed becomes a finding with a 'Take off the queue' button (0 = off)"),
  "STUCK_IMPORT_HOURS": ("num", "24", "F16: a finished download the app could not bring into the library, or one the download client reports as failed, becomes a finding this many hours after it was grabbed (0 = off)"),
  "INDEXER_CHECK": ("onoff", "on", "F16: the apps' own warnings about indexers that keep failing, or none left to search with, become findings"),
@@ -409,7 +410,47 @@ def validate_setting(name, value):
     if kind == "window": value = re.sub(r"\s+", "", value)
     if kind == "url" and value and not re.match(r"^https?://[^\s/]+", value): raise ValueError(f"{name}: must start with http:// or https:// and name a host")
     if kind == "url": value = value.rstrip("/")
+    if kind == "paths":
+        folders, bad = parse_skip(value)
+        if bad: raise ValueError(f"{name}: {bad[0]}")
+        value = ",".join(folders)
     return value
+# ORPHAN_SKIP (#97): folders the walk for unknown files leaves alone. Plain sentences, linted and pinned in tests/plain_language.py.
+SAY_SKIP_FULL_PATH = "Write each folder as a full path that starts with /, for example /data/media/tv/Anime."
+SAY_SKIP_NO_UP = "A folder may not contain .. (one level up); write the full path to it instead."
+SAY_SKIP_NOT_ALL = "Skipping / would leave nothing to check; to stop looking for unknown files everywhere, switch the check off on the container."
+SAY_SKIP_OUTSIDE = "This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."
+SAY_SKIP_WHOLE_ROOT = "This folder holds the whole root folder {root}, so nothing in it is checked for unknown files."
+SAY_SKIP_ADDED = "{folder} is skipped from now on: {rows} left the list, and every other folder is still checked."
+SAY_SKIP_REMOVED = "{folder} is checked for unknown files again: {rows} came back, and the next audit finds any new ones."
+SAY_SKIP_ALREADY = "{folder} was already skipped, so nothing changed."
+SAY_SKIP_NOT_LISTED = "{folder} was not skipped, so nothing changed."
+SAY_SKIP_SAVED = "The check for unknown files now skips {folders}: {closed} left the list and {back} came back."
+def count_of(n, one, many=None): return f"{n} {one if n == 1 else (many or one + 's')}"
+def split_paths(value):
+    """'/a/Anime,/b/Love, Death & Robots' -> ['/a/Anime', '/b/Love, Death & Robots']. Comma-separated like every other list setting; a comma
+    starts a new folder only when a / follows it (every folder is a full path), so a comma inside a folder name stays where it is."""
+    return [p.strip() for p in re.split(r",\s*(?=/)", str(value or "")) if p.strip()]
+def norm_skip(p):
+    """One folder of ORPHAN_SKIP, checked and tidied: a full path, no '..', no doubled, '.' or trailing slash. Raises ValueError in plain words."""
+    p = str(p or "").strip()
+    if not p.startswith("/"): raise ValueError(SAY_SKIP_FULL_PATH)
+    if ".." in p.split("/"): raise ValueError(SAY_SKIP_NO_UP)
+    p = "/" + os.path.normpath(p).lstrip("/")   # '/a//b/./c/' -> '/a/b/c' (normpath keeps a leading '//', POSIX allows it)
+    if p == "/": raise ValueError(SAY_SKIP_NOT_ALL)
+    return p
+def parse_skip(value):
+    """-> (folders, problems): every valid folder once, in the order given, and '<entry>: <why>' for each entry that had to be left out."""
+    out, bad = [], []
+    for p in split_paths(value):
+        try: n = norm_skip(p)
+        except ValueError as e: bad.append(f"{p}: {e}"); continue
+        if n not in out: out.append(n)
+    return out, bad
+def under(path, folder):
+    """Is `path` the folder itself or anything below it? Plain text, case-sensitive, like the paths the walk produces (no symlinks resolved)."""
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+ORPHAN_SKIP = parse_skip(E("ORPHAN_SKIP", ""))[0]   # refresh_globals() keeps it in step with Settings
 def refresh_globals():
     """Re-derive the module globals the checks/actions read from the effective settings."""
     g = globals()
@@ -417,6 +458,7 @@ def refresh_globals():
         v = setting(name); tgt = _NAME_MAP.get(name, name)
         if name in ("PREFERRED_AUDIO", "PREFERRED_SUBS"): g["PREF_AUDIO" if name == "PREFERRED_AUDIO" else "PREF_SUBS"] = set(v.split(","))
         elif kind == "csv": g[tgt] = set(v.split(","))
+        elif kind == "paths": g[tgt] = parse_skip(v)[0]   # an env entry that is not a full path is left out (and named on Setup), never guessed at
         elif kind == "int": g[tgt] = int(v)
         elif kind == "num": g[tgt] = float(v)
         elif kind in ("url", "secret"):
@@ -1570,20 +1612,25 @@ def tmp_original(path):
     if m.group(0).startswith(".remux.") and not os.path.exists(same):
         return next((stem + x for x in sorted(VIDEO_EXT) if os.path.exists(stem + x)), same)
     return same
-def orphan_scan(items, roots, leftovers=None):
+def orphan_scan(items, roots, leftovers=None, skip=None):
     """Walk the arr root folders for video files no arr manages. A half-made copy of one of Auditarr's own repairs that sits beside its
-    original is not a video of the library (#J): it is left out and, when `leftovers` is a list, added to it for clean_leftovers()."""
+    original is not a video of the library (#J): it is left out and, when `leftovers` is a list, added to it for clean_leftovers().
+    #97: a folder in `skip` (default ORPHAN_SKIP) is never entered, so nothing below it becomes a row and its files are not even listed."""
     known = {os.path.normpath(it["path"]) for it in items if it.get("path")}; known_dirs = {}
     for it in items:   # only files that are really there can be a 'twin' - an arr entry whose file is gone is a stale record, not a duplicate
         if it.get("path") and not it.get("missing"): known_dirs.setdefault(os.path.dirname(os.path.normpath(it["path"])), []).append(os.path.basename(it["path"]).lower())
-    out = []; seen_roots = set(); n = 0
+    skip = set(ORPHAN_SKIP if skip is None else skip)
+    out = []; seen_roots = set(); n = 0; n_skip = 0
     for app, rs in roots.items():
         for root in rs:
             root = os.path.normpath(root)
             if root in seen_roots or not os.path.isdir(root): continue
-            seen_roots.add(root); progress("orphans", f"walking {root}")
+            seen_roots.add(root)
+            if any(under(root, s) for s in skip): log(f"orphan scan: {root} is a skipped folder (ORPHAN_SKIP) - not walked"); n_skip += 1; continue
+            progress("orphans", f"walking {root}")
             for d, dirs, files in os.walk(root):
-                dirs[:] = [x for x in dirs if x.lower() not in EXTRAS_DIRS and not x.startswith(".")]
+                kept = [x for x in dirs if x.lower() not in EXTRAS_DIRS and not x.startswith(".")]
+                dirs[:] = [x for x in kept if os.path.join(d, x) not in skip]; n_skip += len(kept) - len(dirs)   # os.walk joins without a trailing slash, the same form ORPHAN_SKIP is kept in
                 for f in files:
                     ext = os.path.splitext(f)[1].lower()
                     if ext not in VIDEO_EXT or f.startswith("."): continue
@@ -1602,7 +1649,62 @@ def orphan_scan(items, roots, leftovers=None):
                     if code == "ORPHAN_FILE" and m and any(re.search(rf"s0*{int(m.group(1))}e0*{int(m.group(2))}\b", k) for k in {os.path.basename(it["path"]).lower() for it in items if it.get("path") and it.get("missing") and os.path.dirname(os.path.normpath(it["path"])) == d}):
                         out.append((code, "low", full, f"{size/1e6:.0f} MB - the arr's record for this episode points at a file that is gone (re-grab in progress / import not finished); this is probably the replacement - leave it, the arr will adopt it on rescan")); continue
                     out.append((code, sev, full, f"{size/1e6:.0f} MB in {app} root {root} - not managed by any arr" + (" (same episode as a managed file)" if code == "DUPLICATE_VIDEO" else "")))
-    log(f"orphan scan: {n} video files on disk, {len(out)} unmanaged"); return out
+    log(f"orphan scan: {n} video files on disk, {len(out)} unmanaged" + (f", {n_skip} skipped folder(s) not walked" if n_skip else "")); return out
+WALK_CODES = ("ORPHAN_FILE", "DUPLICATE_VIDEO")   # the rows only the walk of the root folders makes: the ones ORPHAN_SKIP takes away
+def known_roots(conn):
+    """The arr root folders the last audit was told about (kv arr_roots, app -> [folders]); {} before the first audit."""
+    try: raw = json.loads((conn.execute("SELECT v FROM kv WHERE k='arr_roots'").fetchone() or ["{}"])[0])
+    except Exception: return {}
+    return {a: [os.path.normpath(r) for r in rs if isinstance(r, str) and r] for a, rs in (raw.items() if isinstance(raw, dict) else []) if isinstance(rs, list)}
+def remember_roots(conn, apps, roots):
+    """Keep the root folders each app answered with this run; an app that did not answer keeps last run's list, one no longer set up is dropped."""
+    keep = {a: v for a, v in known_roots(conn).items() if a in apps}; keep.update({a: list(v) for a, v in roots.items()})
+    conn.execute("INSERT OR REPLACE INTO kv VALUES('arr_roots',?)", (json.dumps(keep),)); conn.commit()
+def skip_notes(folders, roots):
+    """{folder: plain sentence} for each skipped folder that does not do what its name suggests: it holds a whole root folder (nothing there is
+    checked), or it is outside every root folder (the walk never goes there anyway). Nothing is said before the first audit: no roots known yet."""
+    flat = sorted({r for rs in roots.values() for r in rs})
+    if not flat: return {}
+    out = {}
+    for f in folders:
+        whole = [r for r in flat if under(r, f)]
+        if whole: out[f] = SAY_SKIP_WHOLE_ROOT.format(root=whole[0])
+        elif not any(under(f, r) for r in flat): out[f] = SAY_SKIP_OUTSIDE
+    return out
+def skip_target(path, roots, detail=""):
+    """The folder 'Skip this folder' suggests for an unknown file: the top folder just below the root folder that holds it (root /data/media/tv,
+    file /data/media/tv/Anime/Show/ep.mkv -> /data/media/tv/Anime). The root named in the row's own detail counts too. None for a file that
+    sits straight in a root folder: skipping that would skip the whole root."""
+    p = os.path.normpath(path or ""); flat = [r for rs in roots.values() for r in rs]
+    m = re.search(r" in \w+ root (/.*?) - not managed", detail or "")
+    if m: flat.append(os.path.normpath(m.group(1)))
+    hits = sorted({r for r in flat if r != "/" and p.startswith(r + "/")}, key=len, reverse=True)
+    if not hits: return None
+    rest = p[len(hits[0]) + 1:].split("/")
+    return os.path.join(hits[0], rest[0]) if len(rest) > 1 else None
+def skip_changed(conn, old, new):
+    """ORPHAN_SKIP was changed on the page. Rows below a folder just added close at once (the next audit would close them anyway); rows that
+    were closed that way come back at once when the folder is taken off the list again, if their file is still there. -> (closed, back)"""
+    try: memo = json.loads((conn.execute("SELECT v FROM kv WHERE k='orphan_skip_closed'").fetchone() or ["{}"])[0])
+    except Exception: memo = {}
+    memo = memo if isinstance(memo, dict) else {}; now = time.time(); closed = back = 0; q = ",".join("?" * len(WALK_CODES))
+    for f in [x for x in new if x not in old]:
+        ids = [i for i, p in conn.execute(f"SELECT id, path FROM finding WHERE resolved_at IS NULL AND app='disk' AND check_code IN ({q})", WALK_CODES) if p and under(os.path.normpath(p), f)]
+        conn.executemany("UPDATE finding SET resolved_at=? WHERE id=?", [(now, i) for i in ids]); closed += len(ids); memo[f] = now   # the time marks exactly the rows this skip closed
+    for f in [x for x in old if x not in new]:
+        t = memo.pop(f, None)
+        if t is None: continue
+        ids = [i for i, p in conn.execute(f"SELECT id, path FROM finding WHERE resolved_at=? AND app='disk' AND check_code IN ({q})", (t, *WALK_CODES))
+               if p and under(os.path.normpath(p), f) and not any(under(os.path.normpath(p), s) for s in new) and os.path.exists(p)]
+        conn.executemany("UPDATE finding SET resolved_at=NULL WHERE id=?", [(i,) for i in ids]); back += len(ids)
+    conn.execute("INSERT OR REPLACE INTO kv VALUES('orphan_skip_closed',?)", (json.dumps(memo),)); conn.commit()
+    if closed or back: log(f"skipped folders: {closed} unknown-file row(s) closed, {back} back")
+    return closed, back
+def orphan_skip_info(conn):
+    """What Setup, About, Settings and the page say about ORPHAN_SKIP, so a skip is never invisible: the folders, where the list comes from,
+    a plain note for a folder that needs one, and env entries that had to be left out."""
+    return dict(scan=ORPHAN_SCAN, folders=list(ORPHAN_SKIP), notes=skip_notes(ORPHAN_SKIP, known_roots(conn)), left_out=parse_skip(setting("ORPHAN_SKIP"))[1],
+                source="saved on the page" if "ORPHAN_SKIP" in SETTINGS else "container env" if E("ORPHAN_SKIP") is not None else "default")
 
 def clean_leftovers(conn, paths, now=None):
     """#J: half-made copies a repair left behind when it was stopped half-way (a restart during a remux). Only one that is older than
@@ -2272,9 +2374,10 @@ def write_reports(conn, run_info):
                         "CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, check_code, label").fetchall()
     acts = conn.execute("SELECT ts,mode,kind,app,label,detail,result FROM action ORDER BY ts DESC LIMIT 100").fetchall()
     now = time.time(); by_code = {}; data = []
-    links = {(a, f): (p, ar) for a, f, p, ar in conn.execute("SELECT app,fid,plex,arr FROM links")}; up = upcoming_map(conn)
+    links = {(a, f): (p, ar) for a, f, p, ar in conn.execute("SELECT app,fid,plex,arr FROM links")}; up = upcoming_map(conn); roots_ = known_roots(conn)
     for r in rows:
         d = dict(id=r[0], app=r[1], check=r[2], name=check_name(r[2]), severity=r[3], sev_name=SEV_NAMES.get(r[3], r[3]), plain=plain_sentence(r[2], r[3], r[4], r[6], r[1]), title=r[4], path=r[5], detail=r[6], first_seen=datetime.datetime.fromtimestamp(r[7]).isoformat(timespec="minutes"), age_days=round((now - r[7]) / 86400, 1), library=lib_of(r[5], r[1]), upcoming=(r[1], r[9]) in up, watching=up.get((r[1], r[9])) == "watching", plex=links.get((r[1], r[9]), (None, None))[0], arr=links.get((r[1], r[9]), (None, None))[1])
+        if r[1] == "disk" and r[2] in WALK_CODES: d["skip_dir"] = skip_target(r[5], roots_, r[6])   # #97: the folder the page's 'Skip this folder' suggests
         data.append(d); by_code.setdefault(r[2], []).append(d)
     act_list = [dict(ts=datetime.datetime.fromtimestamp(a[0]).isoformat(timespec="minutes"), mode=a[1], kind=a[2], app=a[3], title=a[4], detail=a[5], result=a[6]) for a in acts]
     json.dump(dict(generated=datetime.datetime.now().isoformat(timespec="seconds"), run=run_info, counts={k: len(v) for k, v in by_code.items()},
@@ -2317,8 +2420,9 @@ def run_once():
     started = time.time(); os.makedirs(CONFIG_DIR, exist_ok=True); conn = db(); load_settings(conn)
     log(f"run start (ARR_RESCAN={cfg('ARR_RESCAN',ARR_RESCAN)} DEDUPE={cfg('DEDUPE',DEDUPE)} REMEDIATE={cfg('REMEDIATE',REMEDIATE)} PAPERCLIP={cfg('PAPERCLIP',PAPERCLIP)} PLEX={setting('PLEX_CHECK')}/{setting('PLEX_REFRESH')} overrides={OVR} saved={SETTINGS})")
     PROGRESS["actions"] = []; PROGRESS["recent"] = []; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
-    apps = arr_apps(); items, roots = collect(apps)
+    apps = arr_apps(); items, roots = collect(apps); remember_roots(conn, apps, roots)   # #97: Setup and Settings say when a skipped folder lies outside them
     if not items: log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
+    if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
     seen = set(); new = []
@@ -2843,7 +2947,7 @@ def ui_setup(conn):
     runs = conn.execute("SELECT count(*) FROM run WHERE finished IS NOT NULL").fetchone()[0]
     required_ok = all(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr")) and any(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr"))
     roots = [r for x in services for r in x.get("roots", [])]
-    return dict(services=services, first_run_done=runs > 0, runs=runs, complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok,
+    return dict(services=services, first_run_done=runs > 0, runs=runs, complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok, orphan_skip=orphan_skip_info(conn),
                 media_visible=all(r["visible"] for r in roots) if roots else None, roots=roots, data_dir="/data", hint="Mount the folder that holds your media at the same path the arrs use (e.g. -v /mnt/user/media:/data/media), or the audit cannot open the files.")
 def hook_token(conn):
     r = conn.execute("SELECT v FROM kv WHERE k='webhook_token'").fetchone()
@@ -4654,7 +4758,7 @@ def ui_state(conn):
         if f_.get("check") in SUB_CODES: f_["ai"] = aim.get(f_.get("title") or f_.get("label") or "", "")
     latest["jobs"] = {"active": act, "recent": recent, "held": len(HELD), "quiet": (sorted(set(HELD.values())) or [""])[0]}; latest["whisper_live"] = whisper_live(); latest["whisper_engine"] = _WL.get("engine", {}); latest["tests"] = tests_status()
     latest["devices"] = {"available": {k: v[0] for k, v in DEVICE_PROFILES.items()}, "chosen": devices_chosen()}; latest["names"] = CHECK_NAMES; latest["sev_names"] = SEV_NAMES; latest["auth"] = {"enabled": bool(auth_conf(conn)), "user": (auth_conf(conn) or {}).get("user"), "viewer": ((auth_conf(conn) or {}).get("viewer") or {}).get("user"), "local_no_login": local_no_login(conn), "local_no_login_env": LOCAL_NO_LOGIN_ENV in ("0", "1")}
-    latest["sandbox"] = SANDBOX
+    latest["sandbox"] = SANDBOX; latest["orphan_skip"] = orphan_skip_info(conn)
     ab_ = about_info(fetch=False, conn=conn); latest["about"] = {"version": ab_["version"], "update_available": ab_["update_available"], "latest": ab_["latest"]["tag"]}
     try:
         apps_ = arr_apps(); latest["setup"] = dict(arrs=sorted(apps_), bazarr=bool(bazarr_conf()[1]), plex=bool(plex_token()), first_run_done=bool(conn.execute("SELECT 1 FROM run WHERE finished IS NOT NULL LIMIT 1").fetchone()), degraded=degraded())
@@ -4812,6 +4916,11 @@ def ui_settings_get():
         val = setting(name); envv = E(name)
         if kind == "secret": val = ("••••" + val[-4:]) if val else ""; envv = "(set)" if envv else None
         items.append(dict(name=name, kind=kind, default=default, env=envv, saved=bool(SETTINGS.get(name)) if kind == "secret" else SETTINGS.get(name), value=val, source=src, help=help_))
+        if name == "ORPHAN_SKIP":   # #97: the same plain notes Setup shows, under the box where the list is edited
+            c_ = db()
+            try: sk = orphan_skip_info(c_)
+            finally: c_.close()
+            items[-1]["notes"] = [f"{f}: {n}" for f, n in sk["notes"].items()] + [f"Left out: {b}" for b in sk["left_out"]]
     warn = "REMEDIATE=on will be downgraded to dryrun: REMEDIATE_CONFIRM is not set in the container env" if setting("REMEDIATE") == "on" and REMEDIATE_CONFIRM != "I_UNDERSTAND_FILES_WILL_BE_DELETED" else ""
     return {"items": items, "warning": warn, "run_in_progress": RUN_LOCK.locked()}
 def ui_settings_post(conn, body, actor):
@@ -4828,11 +4937,32 @@ def ui_settings_post(conn, body, actor):
             else: new[k] = v
     except ValueError as e: return 400, {"error": str(e)}
     for k in reset: new.pop(k, None)
+    old_skip = list(ORPHAN_SKIP)
     conn.execute("INSERT OR REPLACE INTO kv VALUES('settings',?)", (json.dumps(new),)); conn.commit(); load_settings(conn)
     mask = lambda k, v: ("••••" + str(v)[-4:] if v else v) if SETTABLE[k][0] == "secret" else v   # secrets never leave the database in clear
     diff = {k: mask(k, new.get(k, "(env/default)")) for k in set(changes) | set(reset)}
-    record_action(conn, "on", "settings", "ui", "kv", f"{len(diff)} setting(s)", f"changed by {actor}", json.dumps(diff)[:300]); refresh_reports(conn)
-    return 200, {"ok": True, "saved": {k: mask(k, v) for k, v in new.items()}, "applies": "next run (and immediately for trash retention / Plex / notifications)"}
+    record_action(conn, "on", "settings", "ui", "kv", f"{len(diff)} setting(s)", f"changed by {actor}", json.dumps(diff)[:300])
+    out = {"ok": True, "saved": {k: mask(k, v) for k, v in new.items()}, "applies": "next run (and immediately for trash retention / Plex / notifications)"}
+    if ORPHAN_SKIP != old_skip:   # #97: rows below a newly skipped folder leave the list now, not only after the next audit
+        closed, back = skip_changed(conn, old_skip, ORPHAN_SKIP)
+        out["orphan_skip"] = dict(orphan_skip_info(conn), closed=closed, back=back,
+                                  note=SAY_SKIP_SAVED.format(folders=count_of(len(ORPHAN_SKIP), "folder") if ORPHAN_SKIP else "no folder", closed=count_of(closed, "finding"), back=count_of(back, "finding")))
+    refresh_reports(conn); return 200, out
+def ui_orphan_skip(conn, body, actor):
+    """POST /api/orphan_skip {folder, remove}: put one folder on ORPHAN_SKIP (the 'Skip this folder' button) or take it off again (its Undo).
+    Saved through ui_settings_post, so it is checked, stored and shown exactly like a change made on the Settings tab."""
+    raw = str(body.get("folder") or "").strip(); remove = bool(body.get("remove"))
+    guard_write(f"{'unskip' if remove else 'skip'} folder {raw}")   # a read-only copy changes nothing, this list included
+    try: folder = norm_skip(raw)
+    except ValueError as e: return 400, {"error": str(e)}
+    cur = list(ORPHAN_SKIP)
+    if (folder in cur) != remove: return 200, {"ok": True, "changed": False, "folders": cur, "note": (SAY_SKIP_NOT_LISTED if remove else SAY_SKIP_ALREADY).format(folder=folder)}
+    code, obj = ui_settings_post(conn, {"set": {"ORPHAN_SKIP": ",".join([x for x in cur if x != folder] if remove else cur + [folder])}}, actor)
+    if code != 200: return code, obj
+    sk = obj.get("orphan_skip") or orphan_skip_info(conn); n = sk.get("back" if remove else "closed", 0)
+    record_action(conn, "on", "skipfolder", "disk", folder, os.path.basename(folder) or folder, f"{'taken off' if remove else 'put on'} the skipped folders by {actor}", f"{n} unknown-file row(s) {'back' if remove else 'closed'}")
+    note = (SAY_SKIP_REMOVED if remove else SAY_SKIP_ADDED).format(folder=folder, rows=count_of(n, "finding"))
+    return 200, {"ok": True, "changed": True, "folder": folder, "folders": sk.get("folders", []), "closed": sk.get("closed", 0), "back": sk.get("back", 0), "note": note, "warning": (sk.get("notes") or {}).get(folder, "")}
 START_TS = time.time()
 SANDBOX = E("SANDBOX", "0") == "1"   # U10 playground: fake services, fake files, anyone may click; connections, hooks, passwords and updates stay locked
 SANDBOX_NOTE = {"error": "this is the playground: its connections are fixed and it resets on the hour - install Auditarr to point it at your own apps"}
@@ -4858,8 +4988,9 @@ def about_info(fetch=False, refresh=False, conn=None):
     """Settings → About: what is running, where, for how long, library totals, health messages, links, and whether a newer release exists."""
     import platform, shutil
     lr = latest_release(fetch, refresh); cur, new = _vtuple(APP_VERSION), _vtuple(lr["tag"])
-    c_ = conn or db(); stats = {}
+    c_ = conn or db(); stats = {}; skip_ = dict(scan=ORPHAN_SCAN, folders=list(ORPHAN_SKIP), notes={}, left_out=[])
     try:
+        skip_ = orphan_skip_info(c_)   # #97: About says how many folders the check for unknown files leaves alone
         ri = last_run_info(c_); stats = dict(files=ri.get("files", 0), open_findings=c_.execute("SELECT count(*) FROM finding WHERE resolved_at IS NULL").fetchone()[0], runs=c_.execute("SELECT count(*) FROM run").fetchone()[0],
                                              actions=c_.execute("SELECT count(*) FROM action").fetchone()[0], last_run=ri.get("finished", ""))
     except Exception: pass
@@ -4884,7 +5015,7 @@ def about_info(fetch=False, refresh=False, conn=None):
         if not shutil.which(t): msgs.append(dict(level="error", text=f"{t} is missing from the container - checks that need it are skipped", link=""))
     links = dict(forum="https://forums.unraid.net/topic/201247-support-auditarr-nightly-quality-control-for-your-sonarr-radarr-bazarr-plex-library/", demo="https://auditarr-demo.chrizantoz.com", docs=f"https://github.com/{APP_REPO}/blob/main/docs/USER-GUIDE.md", discussions=f"https://github.com/{APP_REPO}/discussions", issues=f"https://github.com/{APP_REPO}/issues",
                  source=f"https://github.com/{APP_REPO}", sponsors="https://github.com/sponsors/chrizantoz", kofi="https://ko-fi.com/chrizantoz")
-    return dict(version=APP_VERSION, stats=stats, health=msgs, errors=errs, links=links, releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
+    return dict(version=APP_VERSION, stats=stats, orphan_skip=skip_, health=msgs, errors=errs, links=links, releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                 db_mb=round((os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0) / 1e6, 1), config_dir=CONFIG_DIR, media_dir="/data" if os.path.isdir("/data") else "", timezone=E("TZ", "UTC"),
                 uptime_s=int(time.time() - START_TS), tools={t: bool(shutil.which(t)) for t in ("ffmpeg", "ffprobe", "mkvpropedit", "mkvmerge")},
                 latest=dict(tag=lr["tag"], url=lr["url"], name=lr["name"], checked=datetime.datetime.fromtimestamp(lr["ts"]).isoformat(timespec="minutes") if lr["ts"] else "", error=lr["error"]),
@@ -5180,6 +5311,7 @@ class Handler(SimpleHTTPRequestHandler):
             elif p == "/api/settings":
                 locked = [k for k in list((body.get("set") or {})) + ([] if (body.get("reset") or []) == "all" else list(body.get("reset") or [])) if k in SETTABLE and SETTABLE[k][0] in ("url", "secret")]
                 code, obj = (403, SANDBOX_NOTE) if SANDBOX and (locked or body.get("reset") == "all") else ui_settings_post(conn, body, actor)
+            elif p == "/api/orphan_skip": code, obj = ui_orphan_skip(conn, body, actor)   # #97: behind the same checks as every change above (same site, JSON, signed in, not a viewer, home network) + read-only refusal inside
             elif p == "/api/whisper": code, obj = ui_whisper(conn, body, actor)
             elif p == "/api/subsync": code, obj = ui_subsync(conn, body, actor)
             elif p == "/api/retry_job": code, obj = retry_job(conn, int(body.get("id") or 0), actor)

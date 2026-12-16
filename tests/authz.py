@@ -178,5 +178,29 @@ st_, j_, go_ = call("GET", "/api/selftest", headers={"Referer": "http://evil.exa
 st_, j_, go_ = call("GET", "/run", headers={"Sec-Fetch-Site": "none"}); check("D: /run typed into the address bar still starts a run", st_ == 202 and go_ == [{}], (st_, j_, go_))
 audit.TRASH_DIR = real_trash; audit.AUTH["conf"] = conf
 
+# E (#97): 'Skip this folder' changes a setting (ORPHAN_SKIP), so POST /api/orphan_skip stands behind every check a Settings change does
+SK = '{"folder": "/data/media/tv/Anime"}'; skip_now = lambda: list(audit.ORPHAN_SKIP); audit.load_settings(conn)
+st_, j_, _ = call("POST", "/api/orphan_skip", SK, JSON, ip="8.8.8.8"); check("E: skip a folder: not signed in -> refused", st_ == 401 and skip_now() == [], (st_, j_))
+st_, j_, _ = call("POST", "/api/orphan_skip", SK, {**JSON, "Cookie": viewer_c})
+check("E: skip a folder: a look-only account is refused and the list stays as it was", st_ == 403 and "look but not change" in j_.get("error", "") and skip_now() == [], (st_, j_, skip_now()))
+st_, j_, _ = call("POST", "/api/orphan_skip", SK, {**JSON, "Cookie": admin_c, **EVIL})
+check("E: skip a folder: sent by another website -> refused, even signed in", st_ == 403 and j_.get("error") == audit.SAY_OTHER_SITE and skip_now() == [], (st_, j_))
+st_, j_, _ = call("POST", "/api/orphan_skip", SK, {"Content-Type": "text/plain", "Cookie": admin_c})
+check("E: skip a folder: not sent as JSON the way the page sends it -> refused", st_ == 415 and j_.get("error") == audit.SAY_SEND_AS_PAGE and skip_now() == [], (st_, j_))
+audit.READ_ONLY = True; audit.WRITE_LEDGER.clear(); st_, j_, _ = call("POST", "/api/orphan_skip", SK, {**JSON, "Cookie": admin_c})
+check("E: skip a folder: a read-only copy changes nothing, says so plainly, and counts the attempt", st_ == 403 and j_.get("error") == audit.SAY_READ_ONLY and skip_now() == []
+      and audit.setting("ORPHAN_SKIP") == "" and any("skip folder /data/media/tv/Anime" in w for _, w in audit.WRITE_LEDGER), (st_, j_, audit.WRITE_LEDGER))
+st_, j_, _ = call("POST", "/api/orphan_skip", '{"folder": "/data/media/tv/Anime", "remove": true}', {**JSON, "Cookie": admin_c})
+check("E: ...and nor does taking a folder off the list", st_ == 403 and j_.get("error") == audit.SAY_READ_ONLY, (st_, j_)); audit.READ_ONLY = False
+audit.AUTH["conf"] = None; st_, j_, _ = call("POST", "/api/orphan_skip", SK, JSON, ip="8.8.8.8")
+check("E: open page: a public address cannot skip a folder", st_ == 403 and skip_now() == [], (st_, j_)); audit.AUTH["conf"] = conf
+st_, j_, _ = call("POST", "/api/orphan_skip", SK, {**JSON, "Cookie": admin_c})
+check("E: the signed-in main account skips the folder; it is saved like any setting", st_ == 200 and j_.get("changed") and skip_now() == ["/data/media/tv/Anime"] and audit.SETTINGS.get("ORPHAN_SKIP") == "/data/media/tv/Anime", (st_, j_))
+st_, j_, _ = call("POST", "/api/orphan_skip", '{"folder": "/data/media/tv/Anime", "remove": true}', {**JSON, "Cookie": viewer_c})
+check("E: a look-only account cannot take it off again either", st_ == 403 and skip_now() == ["/data/media/tv/Anime"], (st_, j_))
+st_, j_, _ = call("POST", "/api/orphan_skip", '{"folder": "/data/media/tv/Anime/", "remove": true}', {**JSON, "Cookie": admin_c})
+check("E: Undo by the main account takes it off (a trailing slash is the same folder)", st_ == 200 and j_.get("changed") and skip_now() == [], (st_, j_))
+audit.ui_settings_post(conn, {"reset": ["ORPHAN_SKIP"]}, "test")
+
 audit.guarded_run, audit.run_selftest = real_run, real_selftest; srv.shutdown()
 conn.close(); bad_n = results.count(False); print(f"\n{len(results) - bad_n} passed, {bad_n} failed"); sys.exit(1 if bad_n else 0)

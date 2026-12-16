@@ -63,6 +63,7 @@ Three steps. **1 Connect your apps**: press **Find my apps** and Auditarr looks 
 | 🙈 **Ignore** | hides this one finding for good | delete its line in `ignore.txt` |
 | 🔁 **Download a better copy** | moves the file to the trash and tells the arr to download a replacement. Tracked: if nothing arrives in 4 days the original comes back by itself | **Undo** in the toast, or Trash → Put back |
 | 🗑️ **Move to trash** | same, for files no arr manages (duplicates, unknown files, samples) | Undo, or Trash → Put back |
+| 📁 **Skip this folder** | on an unknown file inside a folder of your own (home videos, an anime folder you sort by hand): asks first, naming the exact folder (the top folder just below the root folder) and how many rows it takes away, then the check for unknown files stops looking there. Those rows leave the list at once; every other folder is still checked. Not offered for a file straight in a root folder, or inside a folder an arr lists | **Undo** in the message, or take the folder off *Folders the check for unknown files leaves alone* in Settings |
 | 🏷️ **Set audio language** | the audio really is English (or whatever) but the file says "unknown": writes the correct label. No re-download | the old label is in the Actions log |
 | 💬 **Label subtitle tracks** | reads an unlabelled subtitle track, works out its language and labels it | same |
 | ✅ **xxx is correct** | tells Auditarr this show is supposed to be in that language (a Filipino drama, a Korean show). Clears every language finding for the show and stops future ones | remove the `audit-lang-xxx` tag on the show in Sonarr/Radarr |
@@ -95,6 +96,7 @@ Every section has a **?** button that explains it in a few sentences and links h
 - **Ignore "…" everywhere ×N**: silence that kind of finding for every title. One line in `ignore.txt`, easy to undo. Use it for FYI groups you do not care about.
 - **Ignore "…" here ×N** (grouped by show): silence that kind of finding for this show only.
 - **Search all missing ×N** (grouped by show): one search command to the arr for every missing episode or movie of that title.
+- **Skip "…" ×N** (Unknown file rows): when several unknown files sit in the same folder of your own, skips that folder in one press. Same question and same undo as **Skip this folder** on a row.
 - The other group buttons are the row buttons applied to every matching file in the group (Download a better copy ×12, Find subtitles ×5, ...).
 
 ## 🛠️ The Tools box
@@ -115,7 +117,7 @@ Every section has a **?** button that explains it in a few sentences and links h
 | RUNTIME_SHORT / RUNTIME_LONG | much shorter or longer than TVDB says. Short usually means a truncated file, long is usually an extended cut or ads |
 | TITLE_MISMATCH | the title embedded in the file is a different episode's name |
 | DUPLICATE_VIDEO | two files for the same episode in one folder |
-| ORPHAN_FILE | a video on disk that no arr knows about. If it sits inside a folder an arr lists, the row says so, offers **Rescan the folder** first and never joins a group-wide Move to trash |
+| ORPHAN_FILE | a video on disk that no arr knows about. If it sits inside a folder an arr lists, the row says so, offers **Rescan the folder** first and never joins a group-wide Move to trash. A folder of your own inside a root folder can be left out with **Skip this folder** (setting `ORPHAN_SKIP`) |
 | BAD_DURATION_HEADER | the file claims a wrong length, players show the wrong time bar |
 | AUDIO_OFFSET | the audio starts late; often intentional (a cold open), then fix sync is hidden |
 | PLEX_MISSING | the file exists but Plex does not list it |
@@ -152,6 +154,8 @@ Every section has a **?** button that explains it in a few sentences and links h
 **Can my family open the page without breaking anything?** Yes. Once sign-in is on, Setup → Protect the page has a **read-only account**: give them that user and password. They see everything, every button is hidden, and even a hand-written request to change something is refused by the server.
 
 **The phone push: can it take me straight to the problem?** Tap it. It opens the page on the Findings tab (or the Trash tab when files were moved). If you reach the page through a public address, set `PUBLIC_URL` to it so the link works away from home.
+
+**Thousands of Unknown file rows come from one folder I keep myself.** That folder sits inside a Sonarr or Radarr root folder but no arr manages it, so every video in it is listed. Press **Skip this folder** on one of its rows (or on the group header): the page names the folder and how many rows go, and after you say yes they leave the list and the folder is no longer walked. Every other folder is still checked. Setup step 2 and About say how many folders are skipped; Settings → *Folders the check for unknown files leaves alone* holds the list (full paths as Auditarr sees them, matched exactly: capitals count and links are not followed). A folder outside every root folder is accepted but flagged, because the check never looks there anyway. To stop looking for unknown files everywhere, set `ORPHAN_SCAN=0` on the container.
 
 **Is anything deleted?** No. Moved files sit in the trash for 3 days (duplicates), 14 days (re-grabs) or 30 days (archive) and purge after that. The Trash tab shows the countdown. A file moved twice on one day (two repairs of the same file) keeps both earlier copies. **Put back** brings back the file with the subtitles that were moved with it, never over a newer file in the library. While a better copy is still being downloaded, its original stays in the trash, even past the countdown or after **Delete all now**, so it can come back if nothing arrives.
 

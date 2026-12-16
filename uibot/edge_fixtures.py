@@ -151,4 +151,26 @@ hb = copy.deepcopy(base); why_ = "That address leads to a sign-in page (or somew
 hb["hooks"] = {"hooks": [dict(app=a, connected=True, url_ok=False, same_address=True, reach=False, url="https://192.0.2.7/webhook/" + a, wants="https://192.0.2.7/webhook/" + a) for a in ("sonarr", "radarr")],
                "address": {"url": "https://192.0.2.7", "source": "PUBLIC_URL", "setting": "", "ok": False, "reason": why_}}
 write("hookblocked", hb)
+# orphanskip (#97): a folder of your own inside a root folder makes a pile of Unknown file rows. Rows and group headers offer 'Skip this folder' for
+# the top folder below the root (never for a file straight in the root, never inside a folder an arr lists); Setup says which folders are skipped.
+g = copy.deepcopy(base); tpl = next(f for f in base["state"]["findings"] if f["check"] == "ORPHAN_FILE"); rows = []
+def orphan(id_, path, check="ORPHAN_FILE", detail=None, skip_dir=None, sev="medium"):
+    f = dict(tpl); f.update(id=id_, check=check, name={"ORPHAN_FILE": "Unknown file", "DUPLICATE_VIDEO": "Duplicate file"}[check], severity=sev, sev_name=sev, title=path.rsplit("/", 1)[1], path=path, library="TV",
+                            detail=detail or "900 MB in sonarr root /data/media/tv - not managed by any arr", plex=None, arr=None)
+    if skip_dir is not None: f["skip_dir"] = skip_dir
+    return f
+for i in range(4): rows.append(orphan(f"osk{i}", f"/data/media/tv/Anime/Lantern Tales (2019)/Season 01/Lantern Tales (2019) - S01E0{i + 1} - Episode.mkv", skip_dir="/data/media/tv/Anime"))
+for i in range(2): rows.append(orphan(f"osp{i}", f"/data/media/tv/Anime/Paper Moon (2021)/Paper Moon (2021) - S01E0{i + 1} - Episode.mkv", skip_dir="/data/media/tv/Anime"))
+rows.append(orphan("osdup", "/data/media/tv/Anime/Paper Moon (2021)/Paper Moon (2021) - S01E01 - Episode.other-group.mkv", check="DUPLICATE_VIDEO", skip_dir="/data/media/tv/Anime",
+                   detail="900 MB in sonarr root /data/media/tv - not managed by any arr (same episode as a managed file)"))
+for i in range(2): rows.append(orphan(f"oshv{i}", f"/data/media/tv/Home Videos/Birthday {2019 + i}.mkv", skip_dir="/data/media/tv/Home Videos"))
+rows.append(orphan("osroot", "/data/media/tv/Loose Clip.mkv", skip_dir=None))   # straight in the root folder: skipping it would skip the whole root
+rows.append(orphan("osgap", "/data/media/tv/Harbor Tales/Season 01/Harbor Tales - S01E09.mkv", skip_dir="/data/media/tv/Harbor Tales", sev="low",
+                   detail="900 MB inside sonarr's folder for 'Harbor Tales' (/data/media/tv/Harbor Tales) but the arr did not list this file - probably a reading gap: rescan in sonarr first"))
+g["state"]["findings"] = rows + [f for f in base["state"]["findings"] if f["check"] not in ("ORPHAN_FILE", "DUPLICATE_VIDEO")][:30]
+g["state"]["orphan_skip"] = {"scan": True, "folders": ["/data/media/tv/Downloads", "/srv/elsewhere"], "source": "saved on the page", "left_out": [],
+                             "notes": {"/srv/elsewhere": "This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."}}
+g["settings"]["items"] = g["settings"]["items"] + [{"name": "ORPHAN_SKIP", "kind": "paths", "default": "", "env": None, "saved": "/data/media/tv/Downloads,/srv/elsewhere", "value": "/data/media/tv/Downloads,/srv/elsewhere",
+                                                    "source": "saved in UI", "help": "folders the check for unknown files leaves alone", "notes": ["/srv/elsewhere: This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."]}]
+write("orphanskip", g)
 print("edge fixtures:", ", ".join(sorted(os.listdir(DST))))

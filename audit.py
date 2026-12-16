@@ -133,6 +133,26 @@ def sent_as_json(headers):
     """#D: the page sends every change as application/json. A plain form or text body is what another site can send without asking the
     browser first, so a change in any other form is refused."""
     return (headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json"
+HOME_NETS = ("10.0.0.0/8", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128")   # #E: may change things with no password set (plus the docker host, GATEWAY_IP).
+# 172.16.0.0/12 is left out on purpose: in Docker that is where other containers come from, a reverse proxy that forwards outside visitors included.
+PROXY_NETS = HOME_NETS + ("172.16.0.0/12", "fc00::/7")   # #E: private and loopback addresses, where a reverse proxy can sit: the only places a Remote-User header is believed from
+def _ip(ip):
+    """'192.168.1.5', '::ffff:192.168.1.5', 'fe80::1%eth0' -> an ipaddress object (IPv4 for a mapped address); None for anything else."""
+    import ipaddress
+    try: a = ipaddress.ip_address(str(ip or "").split("%")[0])
+    except ValueError: return None
+    return getattr(a, "ipv4_mapped", None) or a
+def ip_in(ip, nets):
+    import ipaddress
+    a = _ip(ip); return bool(a) and any(a.version == n.version and a in n for n in map(ipaddress.ip_network, nets))
+def home_writer(ip):
+    """#E: an address that may make changes on an open page (no password): home network, tailnet (100.64.0.0/10, not all of 100/8), this machine, the docker host."""
+    a = _ip(ip); return bool(a) and (ip_in(a, HOME_NETS) or bool(GATEWAY_IP and str(a) == GATEWAY_IP))
+def proxy_user(ip, headers):
+    """#E: the user a reverse proxy says it signed in (Remote-User, as Authelia or Authentik set it). Believed only with TRUST_PROXY_AUTH=1 and only from
+    a private or loopback address, where such a proxy sits: from anywhere else anyone can type that header."""
+    if not TRUST_PROXY_AUTH or not ip_in(ip, PROXY_NETS): return None
+    return (headers.get("Remote-User") or headers.get("X-Remote-User") or "").strip()[:80] or None
 def auth_conf(conn=None):
     """{"user","salt","hash","secret"} once a password is set (Setup page or AUTH_USER/AUTH_PASSWORD env); None = open page (LAN model)."""
     if AUTH["loaded"]: return AUTH["conf"]
@@ -4748,10 +4768,12 @@ class Handler(SimpleHTTPRequestHandler):
     def _json(self, code, obj):
         body = json.dumps(obj).encode(); self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def _actor(self):
-        """Writes are allowed from the LAN / tailnet / the docker host itself, or through NPM when Authelia has set Remote-User."""
-        ip = self.client_address[0]; user = self.headers.get("Remote-User") or self.headers.get("X-Remote-User")
+        """Who makes a change on an open page (no password): the home network, tailnet or docker host by address, or - with TRUST_PROXY_AUTH=1 - a user
+        a reverse proxy on a private address has signed in (Remote-User). None = not allowed. (#E: the header used to count from any address.)"""
+        ip = self.client_address[0]
         if SANDBOX: return f"visitor:{(self.headers.get('X-Forwarded-For') or ip).split(',')[0].strip()}"   # the playground: anyone may click; its locks and write budget do the guarding
-        if ip.startswith(("192.168.", "10.", "100.", "127.")) or ip == "::1" or ip == GATEWAY_IP: return user or f"lan:{ip}"
+        user = proxy_user(ip, self.headers)
+        if home_writer(ip): return user or f"lan:{ip}"
         if user: return f"{user}@{ip}"
         return None
     def _auth(self):
@@ -4763,7 +4785,8 @@ class Handler(SimpleHTTPRequestHandler):
         if u: return True, u[0], u[1]
         if ip in ("127.0.0.1", "::1"): return True, "local", "admin"
         if direct_local(ip, self.headers) and local_no_login(): return True, "lan", "admin"
-        if TRUST_PROXY_AUTH and (self.headers.get("Remote-User") or self.headers.get("X-Remote-User")): return True, self.headers.get("Remote-User") or self.headers.get("X-Remote-User"), "admin"
+        user = proxy_user(ip, self.headers)   # #E: TRUST_PROXY_AUTH=1 and a private address only
+        if user: return True, user, "admin"
         return False, None, None
     def _login_page(self, bad=False):
         body = LOGIN_HTML.replace("__ERR__", '<p class="err">Wrong user or password.</p>' if bad else "").encode()

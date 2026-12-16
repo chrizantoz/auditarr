@@ -1,5 +1,5 @@
 """Authorization rules (Q19), tested directly on the request handler's decision functions with fake requests.
-Open mode (no password): writes only from private networks or through a proxy that sets Remote-User.
+Open mode (no password): writes only from the home network, tailnet or docker host, or (only with TRUST_PROXY_AUTH=1) through a proxy on a private address that sets Remote-User.
 Sign-in mode: a valid session cookie, the container itself, or (only with TRUST_PROXY_AUTH=1) the proxy header.
 Run: python tests/authz.py   Exit 1 on failure."""
 import os, sys, tempfile
@@ -18,7 +18,19 @@ actor = audit.Handler._actor; auth = audit.Handler._auth
 # ---- open mode (no password set)
 audit.AUTH["loaded"] = True; audit.AUTH["conf"] = None
 check("open mode: public address without proxy header cannot write", actor(Fake("8.8.8.8")) is None)
-check("open mode: public address with a proxy Remote-User header can write", actor(Fake("8.8.8.8", {"Remote-User": "alice"})) == "alice@8.8.8.8")
+# E (2026-12-16 review): this line used to pin that a public address with a typed-in Remote-User header could write - anyone can send that header
+check("open mode: public address with a Remote-User header cannot write (anyone can type that header)", actor(Fake("8.8.8.8", {"Remote-User": "alice"})) is None)
+check("open mode: ...not even with TRUST_PROXY_AUTH=1: a reverse proxy sits on a private address", (setattr(audit, "TRUST_PROXY_AUTH", True), actor(Fake("8.8.8.8", {"X-Remote-User": "alice"})))[1] is None); audit.TRUST_PROXY_AUTH = False
+check("open mode: a proxy container's address with Remote-User cannot write unless TRUST_PROXY_AUTH=1", actor(Fake("172.25.0.9", {"Remote-User": "alice"})) is None)
+audit.TRUST_PROXY_AUTH = True
+check("open mode: TRUST_PROXY_AUTH=1 keeps the old way for a proxy on a private address (Authelia behind NPM)", actor(Fake("172.25.0.9", {"Remote-User": "alice"})) == "alice@172.25.0.9"
+      and actor(Fake("fd00::9", {"Remote-User": "bob"})) == "bob@fd00::9" and actor(Fake("192.168.1.10", {"Remote-User": "carol"})) == "carol")
+audit.TRUST_PROXY_AUTH = False
+check("open mode: without TRUST_PROXY_AUTH a LAN writer is named by address, not by a header it typed", actor(Fake("192.168.1.20", {"Remote-User": "admin"})) == "lan:192.168.1.20")
+for ip_, want in (("100.0.0.1", None), ("100.63.255.255", None), ("100.64.0.9", "lan:"), ("100.127.255.254", "lan:"), ("100.128.0.1", None), ("100.200.1.2", None),
+                  ("10.1.2.3", "lan:"), ("192.168.0.1", "lan:"), ("192.169.0.1", None), ("127.0.0.5", "lan:"), ("::1", "lan:"), ("::ffff:192.168.1.5", "lan:"), ("::ffff:8.8.8.8", None),
+                  ("2001:db8::1", None), ("fe80::1%eth0", None), ("10.evil.example", None), ("", None)):
+    got_ = actor(Fake(ip_)); check(f"open mode: {ip_ or 'no address'} {'can' if want else 'cannot'} write (exact ranges, the tailnet is 100.64.0.0/10)", (got_ or "").startswith(want) if want else got_ is None, got_)
 check("open mode: LAN address can write", (actor(Fake("192.168.1.20")) or "").startswith("lan:"))
 check("open mode: tailnet address can write", (actor(Fake("100.64.0.9")) or "").startswith("lan:"))
 check("open mode: docker bridge address (not the gateway) cannot write", actor(Fake("172.25.0.7")) is None)
@@ -34,6 +46,9 @@ check("sign-in: container itself (self-test, hooks) is allowed", auth(Fake("127.
 check("sign-in: proxy header is ignored unless TRUST_PROXY_AUTH=1", auth(Fake("10.0.0.5", {"Remote-User": "alice"})) == (False, None, None))
 audit.TRUST_PROXY_AUTH = True
 check("sign-in: with TRUST_PROXY_AUTH=1 the proxy header counts", auth(Fake("10.0.0.5", {"Remote-User": "alice"})) == (True, "alice", "admin"))
+check("sign-in: ...from a proxy container's address too", auth(Fake("172.25.0.9", {"Remote-User": "alice"})) == (True, "alice", "admin"))
+check("sign-in: ...but never from a public address (E)", auth(Fake("8.8.8.8", {"Remote-User": "alice"})) == (False, None, None) and auth(Fake("100.1.2.3", {"Remote-User": "alice"})) == (False, None, None))
+check("sign-in: an empty header is no sign-in", auth(Fake("10.0.0.5", {"Remote-User": "  "})) == (False, None, None))
 audit.TRUST_PROXY_AUTH = False
 check("passwords are not stored in clear", "correct horse battery" not in open(os.path.join(os.environ["CONFIG_DIR"], "state.db"), "rb").read().decode("latin1"))
 check("wrong password is rejected, right one accepted", not audit.check_password(conf, "owner", "nope") and audit.check_password(conf, "owner", "correct horse battery"))

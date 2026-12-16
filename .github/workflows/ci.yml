@@ -26,6 +26,8 @@ jobs:
       - run: cd uibot && npx playwright install chromium-headless-shell >/dev/null && node browser_bot.js ../ui.html fixtures
       - run: sudo mkdir -p /data && sudo chown $USER /data && python tests/e2e_stack.py
       - run: python tests/e2e_chaos.py
+      - name: "base images: Docker Hub, else the official mirror on AWS (Docker Hub sometimes refuses GitHub's shared runners)"
+        run: for img in $(awk 'toupper($1)=="FROM"{print $2}' Dockerfile uibot/Dockerfile | sort -u); do docker pull -q "$img" || { docker pull -q "public.ecr.aws/docker/library/$img" && docker tag "public.ecr.aws/docker/library/$img" "$img"; }; done
       - run: docker build -q -t auditarr:ci . && docker build -q -t auditarr-uibot:ci uibot
       - uses: aquasecurity/trivy-action@v0.36.0
         with: { image-ref: "auditarr:ci", severity: "CRITICAL,HIGH", ignore-unfixed: true, exit-code: "1", format: "table" }
@@ -63,6 +65,8 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=GPL-3.0
+      - name: "base images: Docker Hub, else the official mirror on AWS (Docker Hub sometimes refuses GitHub's shared runners)"
+        run: for img in $(awk 'toupper($1)=="FROM"{print $2}' Dockerfile uibot/Dockerfile | sort -u); do docker pull -q "$img" || { docker pull -q "public.ecr.aws/docker/library/$img" && docker tag "public.ecr.aws/docker/library/$img" "$img"; }; done
       - uses: docker/build-push-action@v7
         with: { context: ., push: true, provenance: false, sbom: false, tags: "${{ steps.meta.outputs.tags }}", labels: "${{ steps.meta.outputs.labels }}", build-args: "VERSION=${{ steps.ver.outputs.v }}\nREVISION=${{ github.sha }}" }
       - uses: docker/build-push-action@v7

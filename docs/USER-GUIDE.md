@@ -128,6 +128,7 @@ Every section has a **?** button that explains it in a few sentences and links h
 - When a whole season is consistently in one language, accepts that language for the show.
 - Re-grabs files that are truly broken, if **REMEDIATE** is on: only high findings of the kinds listed in `REMEDIATE_CHECKS`, only after the finding has survived two nights, at most 5 a night, and each item only once. The file goes to the trash first.
 - Learns from re-grabs: if the replacement shows the same finding, two releases agree and the finding drops to low.
+- Moves a half-made copy that a stopped repair left beside a file (a restart in the middle of a fix) to the trash, once nothing has touched it for 6 hours.
 - Reconciles with Plex, checks that tracked re-grabs arrived, backs up its own database, runs its self-test, sends the digest.
 
 ## 💬 Frequently asked
@@ -148,7 +149,7 @@ Every section has a **?** button that explains it in a few sentences and links h
 
 **The phone push: can it take me straight to the problem?** Tap it. It opens the page on the Findings tab (or the Trash tab when files were moved). If you reach the page through a public address, set `PUBLIC_URL` to it so the link works away from home.
 
-**Is anything deleted?** No. Moved files sit in the trash for 3 days (duplicates), 14 days (re-grabs) or 30 days (archive) and purge after that. The Trash tab shows the countdown.
+**Is anything deleted?** No. Moved files sit in the trash for 3 days (duplicates), 14 days (re-grabs) or 30 days (archive) and purge after that. The Trash tab shows the countdown. A file moved twice on one day (two repairs of the same file) keeps both earlier copies. **Put back** brings back the file with the subtitles that were moved with it, never over a newer file in the library. While a better copy is still being downloaded, its original stays in the trash, even past the countdown or after **Delete all now**, so it can come back if nothing arrives.
 
 ## FAQ
 

@@ -1049,7 +1049,7 @@ def restore_file(dest, orig):
             except OSError as e: log(f"restore: {sd} stays in the trash ({e!r})"); kept.append(os.path.basename(so))
         ts = datetime.datetime.now().isoformat(timespec='seconds')
         with open(os.path.join(TRASH_DIR, "LOG.txt"), "a", encoding="utf-8", errors="surrogateescape") as f: f.write("".join(f"{ts}\trestore\t{a}\t->\t{b}\n" for a, b in back))
-    return (f"{', '.join(kept)} stayed in the trash because a newer file of that name is in the library now" if kept else "")
+    return SAY_RESTORE_KEPT.format(names=", ".join(kept)) if kept else ""
 CHANGED_WORDS = {"fixdefaults": "set the default audio and subtitle tracks", "subtag": "labelled the subtitles", "fixtag": "labelled the audio", "remuxmkv": "rewrapped the file",
                  "fixheader": "repaired the time bar", "fixsync": "fixed the audio delay"}   # the kinds of change that rewrite bytes of a media file
 def note_changed(conn, path, kind, ts=None):
@@ -1107,7 +1107,7 @@ def check_regrabs(conn, apps, items, found, started):
         status = note = None; norm = os.path.normpath(orig or "")
         if conn.execute("SELECT 1 FROM regrab WHERE orig_path=? AND id<? AND status='restored' AND checked_at>=?", (orig, rid, ts)).fetchone():
             # #A: the same file was re-grabbed twice before anything was decided, and the older original is back already: that one wins
-            status, note = "restored", "the file from before the first re-download was put back; this later copy stays in the trash until it is purged"
+            status, note = "restored", SAY_LATER_COPY
         elif cur and not cur.get("missing") and cur.get("path"):
             same_path = os.path.normpath(cur["path"]) == norm
             trash_exists = bool(dest and os.path.isfile(dest))      # a restore moves the trash copy back, so if it is still there the arr imported something
@@ -1522,6 +1522,9 @@ def quarantine(conn, path, why, kind="regrab", sidecars=True):
     guard_write(f"move to trash {path}"); tok = lock_take(path, "moving it to the trash")
     try: return _quarantine(conn, path, why, kind, sidecars)
     finally: lock_drop(tok)
+SAY_RESTORE_KEPT = "{names} stayed in the trash because a newer file of that name is in the library now"   # plain sentences of the trash, linted in tests/plain_language.py
+SAY_LATER_COPY = "the file from before the first re-download was put back; this later copy stays in the trash until it is purged"
+SAY_PURGE_KEPT = "{n} file(s) stay in the trash while a re-download is still waiting: they come back if nothing arrives."
 MEDIA_ROOT = "/data"   # a trashed file keeps its path below this root, so its place in the library can be read from its place in the trash
 SIDECAR_EXT = SUB_EXT | {".nfo", ".jpg", ".png"}
 _TRASH_GUARD = threading.RLock()   # one move into or out of the trash at a time, so two moves can never pick the same free place
@@ -1597,9 +1600,21 @@ def backup_state(conn, keep=14):
             if os.path.exists(ig): os.remove(ig)
         return os.path.join(d, f"state-{stamp}.db")
     except Exception as e: log("backup:", repr(e)); return None
+def regrab_keeps(conn):
+    """#F: what a re-download that is still waiting needs from the trash: its original and the sidecars moved with it (normalised paths).
+    Neither the nightly purge nor 'Delete all now' removes these while it waits, whatever the retention says (the wait may be longer
+    than the retention); once the re-download is decided (replacement imported, original put back, given up) the retention applies again."""
+    keep = set(); logmap = trash_log()
+    for dest, orig in conn.execute("SELECT trash_dest, orig_path FROM regrab WHERE status='pending'").fetchall():
+        if not dest: continue
+        keep.add(os.path.normpath(dest)); keep.update(os.path.normpath(p) for p, _ in moved_with(dest, orig or "", logmap))
+        if not (logmap.get(dest) or {}).get("move"):   # a move from before #A: every sidecar beside it that continues its name (keeping too much is the safe side)
+            try: keep.update(os.path.normpath(os.path.join(os.path.dirname(dest), n)) for n in sidecar_names(os.listdir(os.path.dirname(dest)), os.path.basename(dest)))
+            except OSError: pass
+    return keep
 def purge_trash(conn):
     if not os.path.isdir(TRASH_DIR): return 0
-    today = datetime.date.today(); n = 0; freed = 0
+    today = datetime.date.today(); n = 0; freed = 0; keep = regrab_keeps(conn); kept = 0
     for d, dirs, files in os.walk(TRASH_DIR, topdown=False):
         parts = os.path.relpath(d, TRASH_DIR).split(os.sep)
         kind, day = (parts[0], parts[1]) if len(parts) > 1 and parts[0] in TRASH_KEEP else ("regrab", parts[0])   # legacy <date>/ dirs = 14 days
@@ -1608,6 +1623,7 @@ def purge_trash(conn):
         for f in files:
             p = os.path.join(d, f)
             if f == "LOG.txt": continue
+            if os.path.normpath(p) in keep: kept += 1; continue   # #F: a re-download still waits for it
             try:
                 st = os.stat(p)
                 if os.path.realpath(p).startswith(os.path.realpath(TRASH_DIR) + os.sep): os.remove(p); n += 1; freed += st.st_size
@@ -1615,7 +1631,8 @@ def purge_trash(conn):
         if d != TRASH_DIR and not os.listdir(d):
             try: os.rmdir(d)
             except OSError: pass
-    if n: record_action(conn, "on", "purge", "trash", TRASH_DIR, f"{n} files", f"past retention (dedupe {TRASH_DAYS_DEDUPE} d, regrab {TRASH_DAYS} d)", f"freed {freed/1e9:.1f} GB")
+    if kept: log(f"purge: kept {kept} file(s) a re-download still waits for")
+    if n: record_action(conn, "on", "purge", "trash", TRASH_DIR, f"{n} files", f"past retention (dedupe {TRASH_DAYS_DEDUPE} d, regrab {TRASH_DAYS} d)", f"freed {freed/1e9:.1f} GB" + (f"; kept {kept} file(s) a re-download still waits for" if kept else ""))
     return n
 def trash_stats():
     tot = 0; n = 0
@@ -4246,16 +4263,19 @@ def ui_restore(conn, body, actor):
 def ui_purge(conn, body, actor):
     kind = body.get("kind"); n = 0; freed = 0
     if kind not in TRASH_KEEP and kind != "all": return 400, {"error": "kind must be dedupe, regrab or all"}
+    keep = regrab_keeps(conn); kept = 0
     for t in trash_list():
         if kind != "all" and t["kind"] != kind: continue
-        try: freed += t["size"]; os.remove(t["dest"]); n += 1
+        if os.path.normpath(t["dest"]) in keep: kept += 1; continue   # #F: a re-download still waits for it
+        try: os.remove(t["dest"]); n += 1; freed += t["size"]
         except OSError as e: log("purge:", e)
     for d, dirs, files in os.walk(TRASH_DIR, topdown=False):
         if d != TRASH_DIR and not os.listdir(d):
             try: os.rmdir(d)
             except OSError: pass
-    record_action(conn, "on", "purge", "trash", kind, f"{n} files", f"purge-now ({kind}) by {actor}", f"freed {freed/1e9:.1f} GB"); refresh_reports(conn)
-    return 200, {"ok": True, "deleted": n, "freed_gb": round(freed / 1e9, 1)}
+    note = SAY_PURGE_KEPT.format(n=kept) if kept else ""
+    record_action(conn, "on", "purge", "trash", kind, f"{n} files", f"purge-now ({kind}) by {actor}", f"freed {freed/1e9:.1f} GB" + (f"; kept {kept} file(s) a re-download still waits for" if kept else "")); refresh_reports(conn)
+    return 200, {"ok": True, "deleted": n, "freed_gb": round(freed / 1e9, 1), "kept": kept, "note": note}
 def reconcile_disk_findings(conn):
     n = 0
     for fid, path, code in conn.execute("SELECT id, path, check_code FROM finding WHERE resolved_at IS NULL AND app='disk'").fetchall():

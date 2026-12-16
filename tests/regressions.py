@@ -615,5 +615,31 @@ try:
 except Exception as e:
     import traceback; traceback.print_exc(); check("B: restore case runs", False, repr(e))
 
+# F: the re-grab wait (4 days) and the trash retention are set separately; with a retention shorter than the wait, or 'Delete all now',
+# the original of a re-download that was still waiting was deleted, and the re-grab then ended as 'lost'.
+try:
+    back = trash16(); audit.REGRAB_WAIT_DAYS = 4.0; sdir = "media/tv/Show/Season 01"
+    p = put16(f"{sdir}/Show - S01E03.mkv", "ORIGINAL 3"); s_ = put16(f"{sdir}/Show - S01E03.en.srt", "SUBS 3")
+    d1, _ = audit.quarantine(conn, p, "regrab WRONG_LANGUAGE sonarr:Show S01E03", "regrab"); audit.record_regrab(conn, "sonarr", "series", 7, 703, [73], "Show S01E03", p, d1, "WRONG_LANGUAGE", "nightly")
+    conn.execute("UPDATE regrab SET ts=ts-5*86400"); conn.commit()
+    o_ = put16(f"{sdir}/Show - S01E09.mkv", "NO ONE WAITS"); do_, _ = audit.quarantine(conn, o_, "ui fixheader by test", "regrab", sidecars=False)
+    audit.TRASH_KEEP["regrab"] = -1   # today's folder is past its retention
+    n_ = audit.purge_trash(conn)
+    check("F: the nightly purge keeps the original and subtitles a waiting re-download needs, and purges the rest", n_ == 1 and os.path.exists(d1) and len(rows16("Show - S01E03.en.srt")) == 1 and not os.path.exists(do_), (n_, os.path.exists(d1), os.path.exists(do_)))
+    out_ = audit.check_regrabs(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, time.time())
+    check("F: nothing imported after the wait: the original comes back instead of being 'lost'", open(p).read() == "ORIGINAL 3" and open(s_).read() == "SUBS 3" and out_ and ": restored - " in out_[0], out_)
+    p4 = put16(f"{sdir}/Show - S01E04.mkv", "ORIGINAL 4"); put16(f"{sdir}/Show - S01E04.en.srt", "SUBS 4")
+    d4, _ = audit.quarantine(conn, p4, "ui regrab by test", "regrab"); audit.record_regrab(conn, "sonarr", "series", 7, 704, [74], "Show S01E04", p4, d4, "WRONG_LANGUAGE", "test")
+    dd_, _ = audit.quarantine(conn, put16(f"{sdir}/Show.S01E04.720p.mkv", "DUP"), "dedupe", "dedupe")
+    c_, o_ = audit.ui_purge(conn, {"kind": "all"}, "test")
+    check("F: 'Delete all now' keeps what a waiting re-download needs and says so in plain words", c_ == 200 and o_["kept"] == 2 and o_["deleted"] == 1 and os.path.exists(d4) and not os.path.exists(dd_)
+          and o_["note"] == audit.SAY_PURGE_KEPT.format(n=2), o_)
+    conn.execute("UPDATE regrab SET status='imported' WHERE trash_dest=?", (d4,)); conn.commit()
+    c_, o_ = audit.ui_purge(conn, {"kind": "all"}, "test")
+    check("F: once the re-download is decided, the trash empties as usual", c_ == 200 and o_["deleted"] == 2 and o_["kept"] == 0 and not audit.trash_list(), o_)
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("F: purge case runs", False, repr(e))
+
 conn.close(); failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

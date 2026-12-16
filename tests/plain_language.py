@@ -110,5 +110,10 @@ for l in labels: lint(f"button '{l}'", l + ".", max_words=5)
 for key, title in re.findall(r"(\w+):\['[^']+','([^']*)'", m.group(1) if m else ""):
     check(f"button {key} has a tooltip explaining it", len(title) > 15)
 
+# the trash's own sentences (2026-12-16 review): what stayed behind after Put back, a later copy, what Delete all now kept
+lint("trash: a sidecar stayed in the trash", audit.SAY_RESTORE_KEPT.format(names="Show - S01E01.en.srt") + ".")
+lint("trash: a later copy of a re-downloaded file", audit.SAY_LATER_COPY[0].upper() + audit.SAY_LATER_COPY[1:] + ".")
+lint("trash: Delete all now kept files", audit.SAY_PURGE_KEPT.format(n=2))
+
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

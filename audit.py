@@ -4153,8 +4153,11 @@ def recent_subtitle_paths(paths, days):
     for path in paths:
         d = os.path.dirname(path)
         if d not in dirs:
-            try: dirs[d] = {n.lower(): os.stat(os.path.join(d, n)).st_mtime for n in os.listdir(d) if os.path.splitext(n)[1].lower() in (".srt", ".ass", ".ssa", ".vtt")}
-            except OSError: dirs[d] = {}
+            dirs[d] = {}
+            try:
+                for n in os.listdir(d):   # two names that differ only in upper and lower case: the newer one counts, whichever the disk lists last (tests/scan_order.py)
+                    if os.path.splitext(n)[1].lower() in (".srt", ".ass", ".ssa", ".vtt"): dirs[d][n.lower()] = max(dirs[d].get(n.lower(), 0), os.stat(os.path.join(d, n)).st_mtime)
+            except OSError: pass
         stem = os.path.splitext(os.path.basename(path))[0].lower()
         if any(n.startswith(stem) and mt >= cut for n, mt in dirs[d].items()): out.add(path)
     return out
@@ -4351,7 +4354,7 @@ def trash_list():
             try: purge_on = (datetime.date.fromisoformat(day) + datetime.timedelta(days=keep)).isoformat()
             except ValueError: purge_on = "?"
             out.append(dict(dest=p, kind=kind, day=day, name=fn, size=size, original=orig, why=why, quarantined=ts, purge_on=purge_on, original_exists=os.path.exists(orig)))
-    out.sort(key=lambda x: (x["kind"], x["day"], x["name"])); return out
+    out.sort(key=lambda x: (x["kind"], x["day"], x["name"], x["dest"])); return out   # dest last: the same file name from two folders keeps one order, however the disk lists them (tests/scan_order.py)
 def ui_restore(conn, body, actor):
     dest = body.get("dest") or ""
     dest = os.path.realpath(dest); root_ = os.path.realpath(TRASH_DIR)   # normalise first, then check, then use only the normalised path

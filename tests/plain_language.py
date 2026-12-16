@@ -1,6 +1,7 @@
 """Plain-language guard: the sentences and names people see must stay human.
 1. Golden tests: known detail strings produce the pinned sentence (a changed template is a deliberate change, update the table).
 2. Lint: every check name, every sentence for every check, and every button label in ui.html is code-free, jargon-free, short, and a sentence.
+3. The guided first visit (U11): its three steps are pinned word for word and linted the same way.
 Run: python tests/plain_language.py   Exit 1 on failure."""
 import os, re, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -115,6 +116,29 @@ lint("trash: a sidecar stayed in the trash", audit.SAY_RESTORE_KEPT.format(names
 lint("trash: a later copy of a re-downloaded file", audit.SAY_LATER_COPY[0].upper() + audit.SAY_LATER_COPY[1:] + ".")
 lint("trash: Delete all now kept files", audit.SAY_PURGE_KEPT.format(n=2))
 lint("refused: sent from another website", audit.SAY_OTHER_SITE); lint("refused: not sent the way the page sends it", audit.SAY_SEND_AS_PAGE); lint("refused: read-only copy", audit.SAY_READ_ONLY)
+
+# U11 the guided first visit: its sentences are pinned word for word, and held to the same rules (two short sentences per step, no codes, no jargon, no setting names)
+TOUR_GOLDEN = [
+ ("today", "Start with Today", "Auditarr checks your shows and movies every night and lists what it found on this page.",
+  "“Needs you” means the few things only you can decide; everything else can wait."),
+ ("row", "One row is one problem", "Each row is one file with a problem, or one episode that is missing.",
+  "The coloured word says how bad it is, and the sentence says what is wrong and what fixes it."),
+ ("buttons", "These buttons are safe to press", "Each button says what it does and asks “sure?” before anything happens.",
+  "Nothing is ever deleted: a file that is moved waits in the Trash tab, and every button can be undone."),
+]
+TOUR_EMPTY_GOLDEN = "Nothing is listed right now; when a problem is found, it shows up below as a row with buttons to fix it."
+mt = re.search(r"const TOUR=\[(.*?)\]\];", ui, re.S); tour = [tuple(re.findall(r'"([^"]*)"', part)) for part in mt.group(1).split("],")] if mt else []
+me = re.search(r'const TOUR_EMPTY="([^"]*)";', ui)
+check("tour: the three steps in ui.html are the pinned ones, in order", tour == TOUR_GOLDEN, tour)
+check("tour: the nothing-listed sentence is the pinned one", bool(me) and me.group(1) == TOUR_EMPTY_GOLDEN, me.group(1) if me else "not found")
+for key, head, one, two in tour:
+    lint(f"tour {key} heading", head + ".", max_words=7)
+    for i, sentence in enumerate((one, two), 1):
+        lint(f"tour {key} sentence {i}", sentence, max_words=22)
+        check(f"tour {key} sentence {i} is one sentence", len(re.findall(r"[.!?](?:\s|$)", sentence)) == 1 and not re.search(r"[a-z]+_[a-z]+|[A-Z]{3,}", sentence), sentence)
+if me: lint("tour nothing-listed sentence", me.group(1), max_words=22)
+for b in re.findall(r'<button class="tb[^"]*" id="tour-[a-z]+">([^<]+)</button>', ui): lint(f"tour button '{b}'", b + ".", max_words=5)
+check("tour: Skip, Back, Next and Show the tour again are on the page", set(re.findall(r'<button class="tb[^"]*" id="(tour-[a-z]+)">', ui)) == {"tour-skip", "tour-back", "tour-next", "tour-again"})
 
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

@@ -20,6 +20,7 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
     if (u.includes("api/run")) return body("{}"); return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
   };
   w.setInterval = () => 0; // no background polling in the test
+  w.localStorage.setItem("auditarr.tour", "1");   // U11: this page has already seen the guided first visit, like every returning visitor; tourPersona() below opens fresh pages of its own to test the tour
   w.HTMLElement.prototype.scrollIntoView = function () {}; w.scrollTo = () => {};   // jsdom has no layout; the live page scrolls on some clicks
 } });
 const w = dom.window, d = w.document, $ = s => d.querySelector(s), $$ = s => [...d.querySelectorAll(s)];
@@ -159,8 +160,80 @@ async function edgeChecks(S) {
   let bad = 0; for (const [ok, name, info] of results) { console.log((ok ? "PASS " : "FAIL ") + name + (info ? `  [${info}]` : "")); if (!ok) bad++; }
   console.log(`\n${bad} failure(s) of ${results.length} (edge case: ${EDGE})`); process.exit(bad ? 1 : 0);
 }
+// U11 the guided first visit. Every other check in this file runs on a page that has seen the tour already (the storage line above); this persona opens fresh pages of its own:
+// a first open, the walk through the steps pointing at real elements, Skip on every step, never again on the next load, Show the tour again, Escape, and the cases where it must stay away.
+async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false } = {}) {
+  const errs = []; const vc2 = new VirtualConsole(); vc2.on("jsdomError", e => errs.push(String(e.message || e))); vc2.on("error", m => errs.push(String(m)));
+  const dm = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true, url: "http://auditarr.test/" + hash, virtualConsole: vc2, beforeParse(pw) {
+    pw.fetch = async (url, opts) => {
+      const u = String(url); const body = (t) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(t), text: async () => t });
+      if (opts && opts.method === "POST") return body("{}");
+      if (u.includes("api/state")) return body(state); if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
+      if (u.includes("api/setup")) return body(JSON.stringify({ services: [], first_run_done: true, runs: 1, complete: true, roots: [] }));
+      return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
+    };
+    pw.setInterval = () => 0; pw.HTMLElement.prototype.scrollIntoView = function () {}; pw.scrollTo = () => {};
+    if (demo) pw.DEMO = {};   // what uibot/make_demo.py defines on the static demo page
+    if (!storage) Object.defineProperty(pw, "localStorage", { get() { throw new Error("storage refused"); } });   // a private window
+    else if (seen) pw.localStorage.setItem("auditarr.tour", seen);
+  } });
+  const pw = dm.window, pd = pw.document; for (let i = 0; i < 100 && !pd.querySelector("#f-count").textContent; i++) await sleep(50);   // a 2,000-row world takes a moment to draw
+  await sleep(250);
+  return { w: pw, d: pd, q: sel => pd.querySelector(sel), errs, on: () => !!pd.querySelector("#tour"), step: () => (pd.querySelector("#tour") || { dataset: {} }).dataset.step || "", n: () => (pd.querySelector("#tour-n") || {}).textContent || "",
+    press: async sel => { pd.querySelector(sel).click(); await sleep(40); }, stored: () => { try { return pw.localStorage.getItem("auditarr.tour"); } catch (e) { return null; } }, close: () => pw.close() };
+}
+async function tourPersona() {
+  const S0 = JSON.parse(data.state), st = S0.setup || {}, viewer = !!(S0.auth && S0.auth.role === "viewer");
+  const waits = (Array.isArray(st.arrs) && st.arrs.length === 0) || st.first_run_done === false;   // setup or the first audit still ahead: the Setup page leads, the tour waits
+  let p = await openPage(); const rows = p.d.querySelectorAll("#findings tr[id^=r-]").length, onFindings = !p.q("#tab-findings").classList.contains("hidden");
+  const expect = rows > 0 && !waits && !S0.sandbox && onFindings;
+  check(`tour: a first open ${expect ? "starts the guided visit" : "shows no guided visit (" + (S0.sandbox ? "the playground" : waits ? "setup comes first" : rows ? "another tab is open" : "no row to point at") + ")"}`, p.on() === expect, `tour ${p.on()} · rows ${rows} · waits ${waits}`);
+  check("tour: a first open raises no JavaScript error", p.errs.length === 0, p.errs.slice(0, 2).join(" | "));
+  if (!expect || EDGE) { p.close(); return; }   // the edge worlds check only whether it appears; the full walk runs on the main fixtures and on the live page
+  const total = viewer ? 2 : 3, card = p.q("#tour-card"), label = p.d.getElementById(card.getAttribute("aria-labelledby") || "x"), desc = p.d.getElementById(card.getAttribute("aria-describedby") || "x");
+  check("tour: the card is a dialog with a label and a description, and focus moved into it", card.getAttribute("role") === "dialog" && card.getAttribute("aria-modal") === "true" && !!label && !!label.textContent.trim() && !!desc && !!desc.textContent.trim() && card.contains(p.d.activeElement), `focus on ${p.d.activeElement && (p.d.activeElement.id || p.d.activeElement.tagName)}`);
+  check("tour: step 1 points at Today and says what 'needs you' means", p.step() === "today" && /Needs you/.test(desc.textContent) && p.n() === `1 of ${total}` && p.q("#tour-back").classList.contains("hidden") && !!p.q("#tour-skip"), `${p.step()} · ${p.n()}`);
+  await p.press("#tour-next"); const rowId = p.w.eval("TOURROW"), row = p.d.getElementById(rowId);
+  check("tour: step 2 points at one real row of the list, with its group opened so the row can be seen", p.step() === "row" && !!row && !!row.closest("#findings") && row.closest("details").open && !!row.querySelector(".plain") && p.n() === `2 of ${total}`, `${p.step()} · row ${rowId}`);
+  await p.w.eval("load()"); await sleep(60);
+  check("tour: a redraw of the list under the tour keeps the step, the row and the focus", p.on() && p.step() === "row" && p.w.eval("TOURROW") === rowId && card.contains(p.d.activeElement));
+  await p.press("#tour-back"); check("tour: Back returns to the step before", p.step() === "today" && card.contains(p.d.activeElement), p.step());
+  await p.press("#tour-next");
+  if (!viewer) { await p.press("#tour-next"); check("tour: step 3 points at that row's buttons and ends with Done", p.step() === "buttons" && !!row.querySelector("td.act button") && p.q("#tour-next").textContent === "Done" && /Nothing is ever deleted/.test(desc.textContent) && /undone/.test(desc.textContent), `${p.step()} · ${p.q("#tour-next").textContent}`); }
+  else check("tour: a view-only account gets two steps, none about buttons it does not have", p.q("#tour-next").textContent === "Done" && p.step() === "row", p.step());
+  await p.press("#tour-next"); const mark = p.stored();
+  check("tour: Done closes it and remembers that it was seen", !p.on() && mark === "1", `stored ${mark}`); p.close();
+  p = await openPage({ seen: mark }); check("tour: it does not appear on the next load", !p.on());
+  p.q("nav button[data-tab=trash]").click(); await p.press("nav button.help");
+  check("tour: the ? help panel offers Show the tour again", !p.q("#helpbox").classList.contains("hidden") && !!p.q("#tour-again"));
+  await p.press("#tour-again");
+  check("tour: Show the tour again brings it back on the Findings tab and puts the help panel away", p.on() && p.step() === "today" && p.q("#helpbox").classList.contains("hidden") && !p.q("#tab-findings").classList.contains("hidden"));
+  p.d.dispatchEvent(new p.w.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })); const afterTab = p.d.activeElement;
+  check("tour: Tab stays inside the card", p.q("#tour-card").contains(afterTab), afterTab && (afterTab.id || afterTab.tagName));
+  p.d.dispatchEvent(new p.w.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await sleep(30);
+  check("tour: Escape closes it and focus returns to the ? that opened the help", !p.on() && p.d.activeElement === p.q("nav button.help"), p.d.activeElement && (p.d.activeElement.id || p.d.activeElement.className)); p.close();
+  for (let i = 0; i < total; i++) {
+    p = await openPage(); for (let k = 0; k < i; k++) await p.press("#tour-next"); const at = p.n(); await p.press("#tour-skip"); const kept = p.stored(); p.close();
+    const again = await openPage({ seen: kept }); check(`tour: Skip the tour works on step ${i + 1} and it stays away on the next load`, at === `${i + 1} of ${total}` && kept === "1" && !again.on(), `${at} · stored ${kept}`); again.close();
+  }
+  p = await openPage({ storage: false }); const shown = p.on(); if (shown) await p.press("#tour-skip"); await p.w.eval("load()"); await sleep(80);
+  check("tour: where the browser refuses storage (a private window) it still shows once, and does not come back while the page stays open", shown && !p.on() && p.errs.length === 0, p.errs.slice(0, 2).join(" | ")); p.close();
+  const world = f => { const o = JSON.parse(data.state); f(o); return JSON.stringify(o); };
+  p = await openPage({ state: world(o => { o.sandbox = true; }) }); check("tour: the playground does not start it by itself", !p.on());
+  await p.press("nav button.help"); await p.press("#tour-again"); check("tour: but Show the tour again works in the playground too", p.on()); p.close();
+  p = await openPage({ demo: true }); const demoQuiet = !p.on(); await p.press("nav button.help"); await p.press("#tour-again"); check("tour: the static demo does not start it by itself either, and offers it in the help", demoQuiet && p.on()); p.close();
+  p = await openPage({ state: world(o => { o.setup = { arrs: ["sonarr"], bazarr: false, plex: false, first_run_done: false, degraded: [] }; }) }); check("tour: it waits while the first audit has not finished, even with rows already listed", !p.on()); p.close();
+  p = await openPage({ state: world(o => { o.setup = { arrs: [], bazarr: false, plex: false, first_run_done: false, degraded: [] }; }) }); check("tour: it never sits on top of the Setup page of a blank install", !p.on() && !p.q("#tab-setup").classList.contains("hidden")); p.close();
+  p = await openPage({ hash: "#setup" }); const away = !p.on(); await p.press("nav button[data-tab=findings]"); check("tour: opened on another tab it waits, and starts when Findings is shown", away && p.on() && p.step() === "today"); p.close();
+  p = await openPage({ state: world(o => { o.findings = []; }) }); const quiet = !p.on(); await p.press("nav button.help"); await p.press("#tour-again");
+  check("tour: with nothing listed it does not start by itself; asked for, it is one step that says where findings will appear", quiet && p.on() && p.n() === "1 of 1" && /Nothing is listed right now/.test(p.q("#tour-p").textContent) && p.q("#tour-next").textContent === "Done", p.n());
+  await p.press("#tour-next"); check("tour: and its Done closes it", !p.on()); p.close();
+  if (!viewer) { p = await openPage({ state: world(o => { o.auth = { enabled: true, user: "owner", viewer: "guest", via: "login", role: "viewer" }; }) }); await p.press("#tour-next");
+    check("tour: a view-only account is shown two steps and no step about buttons", p.n() === "2 of 2" && p.step() === "row" && p.q("#tour-next").textContent === "Done", p.n()); p.close(); }
+}
 (async () => {
   await sleep(400);
+  await tourPersona();
   const S = JSON.parse(data.state), F = S.findings;
   const FL = F.filter(f => !(f.busy || /^\[working: .+? \d\d:\d\d\]/.test(f.detail || "")));   // rows in the list: being-fixed rows sit in their own box (2026-11-13: 8 AI-subtitle redos running made the live check fail)
   if (EDGE && !["tidy", "livebusy", "agreed"].includes(EDGE)) return edgeChecks(S);   // tidy = a clean library, livebusy = every row of some kinds being fixed (seen live 2026-11-13), agreed = a re-grab hidden because two releases agree (seen live 2026-11-24): all must pass the full suite

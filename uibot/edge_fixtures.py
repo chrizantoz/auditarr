@@ -141,4 +141,10 @@ for fid_, title_, lib_, det_ in (
                      plain="10-bit H.264 video: normal for anime, but TVs and consoles cannot play it directly, so Plex transcodes.", first_seen="2026-11-18T05:00", age_days=6, library=lib_, upcoming=False, watching=False, plex=None, arr="http://radarr.test/movie/1"))
 g["state"]["findings"] = rows + base["state"]["findings"][:30]
 write("agreed", g)
+# hookblocked (2026-12-16): the import hook's address led to a sign-in page in front of Auditarr. The apps showed the hook as fine (their Test got the
+# login page's 200), Setup said "connected", and no import message arrived for 17 days. Setup must say they do not arrive, why, and offer the address field.
+hb = copy.deepcopy(base); why_ = "That address leads to a sign-in page (or somewhere else), so the apps' messages never arrive. Set the hook address to one they can reach directly."
+hb["hooks"] = {"hooks": [dict(app=a, connected=True, url_ok=False, same_address=True, reach=False, url="https://192.0.2.7/webhook/" + a, wants="https://192.0.2.7/webhook/" + a) for a in ("sonarr", "radarr")],
+               "address": {"url": "https://192.0.2.7", "source": "PUBLIC_URL", "setting": "", "ok": False, "reason": why_}}
+write("hookblocked", hb)
 print("edge fixtures:", ", ".join(sorted(os.listdir(DST))))

@@ -51,7 +51,7 @@ DB_PATH      = os.path.join(CONFIG_DIR, "state.db"); IGNORE_FILE = os.path.join(
 ARR_DIR      = E("ARR_CONFIG_DIR", "/arr")
 HOST_IP      = E("HOST_IP", "")   # the docker host where the arrs answer; blank = every address must be given explicitly (Setup tab or *_URL env)
 PREF_AUDIO   = set(E("PREFERRED_AUDIO", "eng").split(",")); PREF_SUBS = set(E("PREFERRED_SUBS", "eng").split(","))
-PROBE_WORKERS= int(E("PROBE_WORKERS", "4")); PROBE_MAX = int(E("PROBE_MAX", "20000")); PROBE_VERSION = 2
+PROBE_WORKERS= int(E("PROBE_WORKERS", "4")); PROBE_MAX = int(E("PROBE_MAX", "20000")); PROBE_VERSION = 3   # 3: the track flags (default, forced, cover picture) are really read
 RUN_AT       = E("RUN_AT", "05:00"); HTTP_PORT = int(E("HTTP_PORT", "3091"))
 NTFY_URL     = E("NTFY_URL", ""); NTFY_TOKEN_FILE = E("NTFY_TOKEN_FILE", ""); NTFY_MIN_SEV = E("NTFY_MIN_SEVERITY", "medium")
 REPORT_URL   = E("REPORT_URL", f"http://{HOST_IP}:{HTTP_PORT}/latest.html")
@@ -308,7 +308,7 @@ PLEX_URL = E("PLEX_URL", f"http://{HOST_IP}:32400" if HOST_IP else ""); PLEX_TOK
 PLEX_PATH_MAP = E("PLEX_PATH_MAP", "/data/media=/data")   # audit-side prefix = plex-side prefix, comma-separated pairs
 PLEX_REFRESH = E("PLEX_REFRESH", "on"); PLEX_CHECK = E("PLEX_CHECK", "on"); PLEX_MIN_AGE_H = float(E("PLEX_MIN_AGE_HOURS", "12")); PLEX_REFRESH_MAX = int(E("PLEX_REFRESH_MAX", "25"))
 REGRAB_WAIT_DAYS = float(E("REGRAB_WAIT_DAYS", "4")); STALE_HOURS = float(E("STALE_HOURS", "30"))
-SUBGEN_URLS = [u for u in E("SUBGEN_URLS", "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000").split(",") if u]   # router = desktop GPU first, shinra CPU as backup
+SUBGEN_URLS = [u for u in E("SUBGEN_URLS", "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000").split(",") if u]   # router = a GPU box first, the server's CPU as backup
 WHISPER_GPU_URL = E("WHISPER_GPU_URL", ""); WHISPER_GPU_NAME = E("WHISPER_GPU_NAME", "GPU transcriber"); WHISPER_CPU_NAME = E("WHISPER_CPU_NAME", "CPU transcriber")   # optional: a faster-whisper/subgen endpoint on a GPU box
 ENGINE_NAMES = {"subgen": WHISPER_CPU_NAME, "subgen-verify": "CPU · content-check clips", "subgen-gpu (desktop)": WHISPER_GPU_NAME}
 DOCKER_API = E("DOCKER_API", "http://dockersocket:2375")                      # wollomatic socket-proxy: GET /containers/(subgen|subgen-verify)/logs only
@@ -328,6 +328,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "BAZARR_URL": ("url", "", "Bazarr address, e.g. http://192.168.1.10:6767"), "BAZARR_APIKEY": ("secret", "", "Bazarr API key (Settings > General); blank = env or the mounted config.yaml"),
  "DEDUPEARR_URL": ("url", "", "Dedupearr address, e.g. http://192.168.1.10:3092 (optional): its summary of the disk joins the daily phone message"), "DEDUPEARR_KEY": ("secret", "", "Dedupearr key (optional): only when Dedupearr asks for a sign-in. The same text as DIGEST_KEY on its container"),
  "PLEX_URL": ("url", "", "Plex address, e.g. http://192.168.1.10:32400"), "PLEX_TOKEN": ("secret", "", "Plex token (X-Plex-Token); blank = env or the mounted Preferences.xml"),
+ "HOOK_URL": ("url", "", "the address Sonarr and Radarr use to reach Auditarr for the import hook, e.g. http://192.168.1.10:3091 - one they can open directly, with no sign-in page in front (blank = http://HOST_IP:HTTP_PORT, else PUBLIC_URL)"),
  "DEVICES": ("csv", "", "players you own, comma list of keys (ps5, shield, lg-tv, ...): compatibility notes then name the affected player or disappear; blank = generic notes"),
  "DEDUPE": ("mode", "off", "quarantine unmanaged duplicate files next to the arr-managed copy"),
  "DEDUPE_MAX": ("int", "50", "max duplicates quarantined per run"), "DEDUPE_MIN_RUNS": ("int", "2", "a duplicate must be seen this many runs first"),
@@ -398,6 +399,9 @@ def validate_setting(name, value):
         try: float(value)
         except ValueError: raise ValueError(f"{name}: must be a number")
     if kind == "csv": value = ",".join(p.strip() for p in value.split(",") if p.strip()) or SETTABLE[name][1]
+    if name == "HOOK_URL":
+        value = value.rstrip("/")
+        if value and not re.fullmatch(r"https?://[^/\s?#]+(/[^\s?#]*)?", value): raise ValueError("HOOK_URL: an address like http://192.168.1.10:3091 (starting with http:// or https://)")
     if name == "DEVICES":
         unknown = [d for d in value.split(",") if d and d not in DEVICE_PROFILES]
         if unknown: raise ValueError(f"DEVICES: unknown player key(s) {unknown}; choose from {', '.join(DEVICE_PROFILES)}")
@@ -1191,7 +1195,8 @@ def record_action(conn, mode, kind, app, target, label, detail, result):
 
 # ---------- ffprobe ----------
 PROBE_ENTRIES = ("format=duration,size,format_name:format_tags=title:"
-    "stream=index,codec_type,codec_name,profile,pix_fmt,color_transfer,field_order,start_time,width,height,channels,disposition:"
+    "stream=index,codec_type,codec_name,profile,pix_fmt,color_transfer,field_order,start_time,width,height,channels:"
+    "stream_disposition=default,forced,hearing_impaired,attached_pic,comment,visual_impaired:"   # a section of its own: 'disposition' inside stream= returns no flags at all (ffmpeg 7 and later)
     "stream_tags=language,title:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id")
 def ffprobe(path):
     try: p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", path], capture_output=True, text=True, timeout=120)
@@ -1255,9 +1260,22 @@ def sniff_sub(path, stream_index, seconds=300):
 def is_signs(st):
     """Forced / signs & songs tracks are not dialogue subtitles."""
     return bool((st.get("disposition") or {}).get("forced")) or bool(re.search(r"sign|song|forced", (st.get("tags") or {}).get("title") or "", re.I))
+# ---------- files shared with a download (hard links) ----------
+SHARED_NOTE = "skipped: shared with a download that is still seeding (hard link) - Plex picks the track instead"
+SHARED_REFUSAL = ("This file is also the copy your download client is still sharing, so changing it here would change that download too. "
+                  "Nothing was changed. Once the download is removed from your download client, this works again.")
+def shared_with_download(path):
+    """True when the file has a second name on disk (a hard link). Sonarr and Radarr import torrents that way, so the library file IS the file the
+    download client is seeding. An in-place edit (mkvpropedit) changes the torrent's data: the client finds a bad piece, downloads it again, the file's
+    time changes and the night edits it once more (one file was edited 35 nights in a row). Fixes that build a new file and swap it in are safe.
+    A file that cannot be looked at counts as shared: an in-place edit is never worth that risk. Checked again every time, so a file whose
+    download has been removed (one name left) is handled again."""
+    try: return os.stat(path).st_nlink > 1
+    except OSError: return True
 def tag_subs(path, streams=None):
     """Tag every untagged text subtitle track in an mkv with the language sniffed from its text. Returns (changes, note)."""
     if not path.lower().endswith(".mkv"): return [], "not an mkv"
+    if shared_with_download(path): return [], SHARED_NOTE
     ok, pr = ffprobe(path)
     if not ok: return [], f"ffprobe failed: {pr}"
     subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle"]; cmd = ["mkvpropedit", path]; changes = []
@@ -1269,6 +1287,7 @@ def tag_subs(path, streams=None):
         if per_min < 4 and not is_signs(st): cmd += ["--set", "flag-forced=1"]; what += " (sparse -> forced/signs)"
         changes.append(what)
     if len(cmd) == 2: return [], "; ".join(changes) or "no untagged text subtitle tracks"
+    if shared_with_download(path): return [], SHARED_NOTE   # again right before the edit: the sniffing above takes a while
     guard_write(f"{cmd[0]} on a media file"); tok = lock_take(path, "labelling the subtitles")
     try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     finally: lock_drop(tok)
@@ -1832,12 +1851,15 @@ def do_subtag(conn, items, found):
     mode = gate(setting("SUBTAG"), "SUBTAG"); mx = int(setting("SUBTAG_MAX"))
     if mode == "off": return 0
     seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM subtag_seen")}; done = 0; looked = 0
+    was_shared = {r[0] for r in conn.execute("SELECT path FROM subtag_seen WHERE result LIKE 'skipped: shared%'")}
     for it in items:
         if done >= mx or looked >= mx * 3: break
         if not it.get("und_subs") or not (it.get("path") or "").lower().endswith(".mkv") or it["intent"]["ignore"]: continue
         if not (found.get((it["app"], it["fid"]), set()) & {"NO_SUBS", "UND_AUDIO_NO_SUBS"}): continue
-        if abs((seen.get(it["path"]) or 0) - (it.get("mtime") or 0)) < 1: continue      # already judged this exact file
+        if abs((seen.get(it["path"]) or 0) - (it.get("mtime") or 0)) < 1 and not (it["path"] in was_shared and not shared_with_download(it["path"])): continue   # already judged this exact file (one skipped as shared: again once the download lets go of it)
         if fix_wait(conn, "subtag", it["path"], it.get("mtime")) or lock_holder(it["path"]): continue   # Dedupearr has the file right now: tomorrow night
+        if shared_with_download(it["path"]):   # the download client is still seeding this very file: labelling it in place would change the torrent's data
+            conn.execute("INSERT OR REPLACE INTO subtag_seen VALUES(?,?,?,?)", (it["path"], it.get("mtime"), SHARED_NOTE, time.time())); continue
         looked += 1
         if mode == "dryrun": record_action(conn, "dryrun", "subtag", it["app"], it["fid"], it["label"], f"{it['und_subs']} untagged subtitle track(s)", "would sniff + tag"); done += 1; continue
         try:
@@ -1980,11 +2002,18 @@ def wanted_langs(it):
 def _sub_rank(st):
     t = ((st.get("tags") or {}).get("title") or "").lower(); d = st.get("disposition") or {}
     return (1 if (d.get("forced") or "forced" in t or "sign" in t or "song" in t) else 0) + (1 if ("sdh" in t or "cc" in t or d.get("hearing_impaired")) else 0) + (1 if "weeb" in t or "honorific" in t else 0)
+def flags_known(streams):
+    """True when the probe says, for every one of these tracks, which flags it carries (default, forced...). Until 2026-12-16 the probe asked for them
+    the wrong way and every track looked flagless, so the night rewrote thousands of files whose default tracks were already right.
+    A track whose flags are unknown must never lead to a write."""
+    return all(isinstance(st.get("disposition"), dict) and "default" in st["disposition"] for st in streams)
 def plan_defaults(it):
-    """Which audio/subtitle track should be default. Returns (audio_pos, sub_pos, reason) with 1-based positions among audio / subtitle tracks, or None."""
+    """Which audio/subtitle track should be default. Returns (audio_pos, sub_pos, reason) with 1-based positions among audio / subtitle tracks, or None.
+    None as well when the probe does not say which tracks are default now (an old cached probe): nothing is planned on a guess."""
     pr = it.get("probe") or {}
     if not it.get("probe_ok") or not pr: return None
     a = [st for st in pr.get("streams", []) if st.get("codec_type") == "audio"]; subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle"]
+    if not flags_known(a + subs): return None
     want_a, want_s = wanted_langs(it)
     ap = None
     for w in want_a:
@@ -2013,6 +2042,7 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
         for i in range(1, n_audio + 1): cmd += ["--edit", f"track:a{i}", "--set", f"flag-default={1 if i == ap else 0}"]
     if sp is not None:
         for i in range(1, n_subs + 1): cmd += ["--edit", f"track:s{i}", "--set", f"flag-default={1 if i == sp else 0}"]
+    if shared_with_download(path): return False, SHARED_NOTE   # last line of defence; the night skips such files before it gets here
     guard_write(f"{cmd[0]} on a media file"); tok = lock_take(path, "setting the default tracks")
     try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     finally: lock_drop(tok)
@@ -2020,25 +2050,31 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
 def do_track_prefs(conn, items):
     mode = gate(setting("TRACK_PREFS"), "TRACK_PREFS")
     if mode == "off": return 0, 0
-    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0
+    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0
     failed = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'failed:%'")}   # a failure follows the shared back-off (#40) instead of the 'seen' rule
+    was_shared = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'skipped: shared%'")}
     for it in items:
         if done >= mx: break
         pth = it.get("path") or ""
         if not pth.lower().endswith(".mkv") or it.get("missing") or it["intent"]["ignore"] or it["app"] == "whisparr": continue
         if pth in failed:
             if fix_wait(conn, "fixdefaults", pth, it.get("mtime")): continue
-        elif abs((seen.get(pth) or 0) - (it.get("mtime") or 0)) < 1: continue
+        elif abs((seen.get(pth) or 0) - (it.get("mtime") or 0)) < 1 and not (pth in was_shared and not shared_with_download(pth)): continue   # judged already; one skipped as shared gets another look once the download lets go of it
         if lock_holder(pth): continue   # Dedupearr has the file right now: tomorrow night
         if not is_matroska(it):   # an MP4 saved with a .mkv name: mkvpropedit cannot edit it, so remember and skip instead of failing every night
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "skipped: MP4 inside a .mkv name")); continue
+        if not flags_known([st for st in (it.get("probe") or {}).get("streams", []) if st.get("codec_type") in ("audio", "subtitle")]): continue   # probed before the flags were read: decide on a later night, never on a guess
         plan = plan_defaults(it)
         if not plan:
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "ok")); continue
+        if shared_with_download(pth):   # the download client is still seeding this very file: an edit would change the torrent's data. Plex's own choice (do_plex_select) still applies
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
         ap, sp, why = plan; planned += 1
         if mode == "dryrun": record_action(conn, "dryrun", "fixdefaults", it["app"], it["fid"], it["label"], why, "would set flags"); done += 1; continue
         pr = it.get("probe") or {}; na = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "audio"); ns = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "subtitle")
         ok, msg = apply_defaults(pth, ap, sp, na, ns)
+        if not ok and msg == SHARED_NOTE:   # it became shared after the check above: same as a skip, not a failure
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
         if ok:
             try: mt = os.stat(pth).st_mtime
             except OSError: mt = it.get("mtime")
@@ -2049,6 +2085,7 @@ def do_track_prefs(conn, items):
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), f"failed: {msg[-120:]}")); fix_failed(conn, "fixdefaults", pth, msg, it.get("mtime"))
     conn.commit()
     if done or planned: log(f"track prefs: {done} files' default flags set ({planned} needed it)")
+    if shared: log(f"track prefs: {shared} file(s) left alone: shared with a download that is still seeding (Plex picks the tracks for them instead)")
     return done, planned
 def do_plex_select(conn, items):
     """Make Plex (owner account) pick the wanted audio/subtitle stream per episode/movie. Budgeted; remembered per item."""
@@ -2788,15 +2825,62 @@ def hook_token(conn):
     r = conn.execute("SELECT v FROM kv WHERE k='webhook_token'").fetchone()
     if r: return r[0]
     import secrets; t = secrets.token_hex(16); conn.execute("INSERT OR REPLACE INTO kv VALUES('webhook_token',?)", (t,)); conn.commit(); return t
-def hook_url(app, conn): return f"{(E('PUBLIC_URL') or f'http://{HOST_IP}:{HTTP_PORT}').rstrip('/')}/webhook/{app}?token={hook_token(conn)}"
-def hook_status(conn):
-    """Does each arr have the Auditarr webhook connection, pointing at the right URL?"""
-    apps = arr_apps(); out = []
+def hook_base():
+    """The address Sonarr and Radarr use to reach Auditarr, and where it comes from: HOOK_URL (Setup or the container) > http://HOST_IP:HTTP_PORT
+    > PUBLIC_URL > as before. PUBLIC_URL comes last: it is the address people open, often behind a sign-in page the apps cannot pass."""
+    v = str(conn_value("HOOK_URL") or "").strip().rstrip("/")
+    if v: return v, "HOOK_URL"
+    if HOST_IP: return f"http://{HOST_IP}:{HTTP_PORT}", "HOST_IP"
+    if E("PUBLIC_URL"): return E("PUBLIC_URL").rstrip("/"), "PUBLIC_URL"
+    return f"http://{HOST_IP}:{HTTP_PORT}", "default"
+def hook_url(app, conn): return f"{hook_base()[0]}/webhook/{app}?token={hook_token(conn)}"
+HOOK_MARK = "auditarr"   # Auditarr's answer to a Test event names it, so the address check can tell it from a sign-in page or another app
+HOOK_REACH_TTL = 120; _HOOK_REACH = {}   # hook address -> (checked at, ok, reason): the Setup page stays fast
+HOOK_WHY = {
+    "redirect": "That address leads to a sign-in page (or somewhere else), so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "page": "That address answers with a web page (probably a sign-in page) instead of Auditarr, so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "signin": "That address asks for a sign-in, so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "other": "Something other than Auditarr answers at that address, so the apps' messages never arrive. Set the hook address to Auditarr's own address and port.",
+    "unreachable": "Auditarr could not reach that address itself, so the apps probably cannot either. Set the hook address to one they can reach directly.",
+}
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k): return None   # a redirect is the answer to look at, not one to follow
+def hook_reach(url, timeout=3):
+    """Does the address the apps use really reach Auditarr? Sends it a harmless Test event (what Sonarr's own Test button sends) and accepts only
+    Auditarr's own answer. A sign-in proxy in front answers with a redirect or a login page instead; Sonarr's Test passes on that (the login page
+    says 200), the Setup page said 'connected', and no import message ever arrived. Cached for two minutes per address. -> (ok, reason)"""
+    hit = _HOOK_REACH.get(url)
+    if hit and time.time() - hit[0] < HOOK_REACH_TTL: return hit[1], hit[2]
+    ok, why = _hook_reach(url, timeout); _HOOK_REACH[url] = (time.time(), ok, why); return ok, why
+def _hook_reach(url, timeout):
+    req = urllib.request.Request(url, data=json.dumps({"eventType": "Test"}).encode(), method="POST", headers={"Content-Type": "application/json", "User-Agent": "Auditarr hook check"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r: code, ctype, raw = r.status, r.headers.get("Content-Type") or "", r.read(65536)
+    except urllib.error.HTTPError as e:
+        code, ctype = e.code, (e.headers.get("Content-Type") if e.headers else "") or ""
+        try: raw = e.read(65536)
+        except Exception: raw = b""
+    except Exception: return False, HOOK_WHY["unreachable"]
+    try: j = json.loads(raw)
+    except Exception: j = None
+    if code == 200 and isinstance(j, dict) and j.get("hook") == HOOK_MARK: return True, ""
+    if 300 <= code < 400: return False, HOOK_WHY["redirect"]
+    if "html" in ctype.lower() or raw.lstrip()[:1] == b"<": return False, HOOK_WHY["page"]
+    if code in (401, 403, 407) and not isinstance(j, dict): return False, HOOK_WHY["signin"]
+    return False, HOOK_WHY["other"]
+def hook_address(conn):
+    """The hook address, where it comes from, the saved HOOK_URL (for the Setup field) and whether it really reaches Auditarr (ok None = not checked:
+    the playground's hooks are locked)."""
+    base, src = hook_base(); ok, why = (None, "") if SANDBOX else hook_reach(hook_url("sonarr", conn))
+    return dict(url=base, source=src, setting=str(conn_value("HOOK_URL") or ""), ok=ok, reason=why)
+def hook_status(conn, addr=None):
+    """Does each arr have the Auditarr webhook connection, pointing at the right address - and does that address really reach Auditarr?"""
+    apps = arr_apps(); out = []; reach = (addr or hook_address(conn))["ok"] if apps else None
     for app, (base, key, kind) in apps.items():
         try:
             mine = [n for n in api(base, key, "notification") or [] if (n.get("name") or "").lower() == "auditarr"]
-            url = next((f.get("value") for n in mine for f in n.get("fields", []) if f.get("name") == "url"), None)
-            out.append(dict(app=app, connected=bool(mine), url_ok=url == hook_url(app, conn), url=url, wants=hook_url(app, conn).split("?")[0]))
+            url = next((f.get("value") for n in mine for f in n.get("fields", []) if f.get("name") == "url"), None); same = url == hook_url(app, conn)
+            out.append(dict(app=app, connected=bool(mine), url_ok=same and reach is not False, same_address=same, reach=reach, url=(url or "").split("?")[0] or None, wants=hook_url(app, conn).split("?")[0]))   # the token stays out of the page
         except Exception as e: out.append(dict(app=app, connected=False, error=repr(e)[:120]))
     return out
 def ensure_hook(conn, app):
@@ -2812,7 +2896,9 @@ def ensure_hook(conn, app):
     if mine: body["id"] = mine[0]["id"]; r = api(base, key, f"notification/{mine[0]['id']}", "PUT", body); what = "updated"
     else: r = api(base, key, "notification", "POST", body); what = "created"
     record_action(conn, "on", "hook", app, (r or {}).get("id"), app, f"import hook {what}", url.split("?")[0])
-    return 200, {"ok": True, "what": what, "url": url.split("?")[0], "note": f"{app.capitalize()} now tells Auditarr about every import and upgrade; the new file is checked within a minute"}
+    _HOOK_REACH.pop(url, None); ok_, why_ = hook_reach(url)   # connected is not the same as arriving: say so now (freshly checked), not after weeks of silence
+    if not ok_: return 200, {"ok": True, "what": what, "url": url.split("?")[0], "reach": False, "note": f"{app.capitalize()} is connected, but its messages will not arrive yet. {why_}"}
+    return 200, {"ok": True, "what": what, "url": url.split("?")[0], "reach": True, "note": f"{app.capitalize()} now tells Auditarr about every import and upgrade; the new file is checked within a minute"}
 def whisper_followup(app, afid, path, label, minutes, since=0):
     """F14: a new download had no subtitles; Bazarr has had `minutes` to find some. If it still lists the item as wanted, make AI subtitles now instead of waiting for the nightly rule."""
     conn = db()
@@ -2965,6 +3051,24 @@ def ui_search_show(conn, body, actor):
         r = api(base, key, "command", "POST", cmd, timeout=60); out[app_] = {"items": len(ids), "command": (r or {}).get("id")}
         record_action(conn, "on", "search", app_, len(ids), show, f"{cmd['name']} for every missing item via UI by {actor}", f"{len(ids)} item(s); command {(r or {}).get('id')} {(r or {}).get('status')}")
     return 200, {"ok": True, "searched": out, "note": f"{sum(v['items'] for v in out.values())} missing item(s) searched - results land in the arr's queue; titles that stay unfound show up in the Today digest"}
+# ---------- rewrites that build a new file and swap it in ----------
+SWAP_CHANGED = ("The file changed while Auditarr was making the repaired copy (probably a new download arrived under the same name), "
+                "so the copy was thrown away and nothing was changed. The next check looks at the new file.")
+def file_sig(path):
+    """Which file is at this path right now: device, inode, size and modification time. A rewrite notes it when it starts."""
+    st = os.stat(path); return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+def changed_since(path, sig):
+    """True when the file at path is no longer the one a rewrite started from. A rewrite takes up to an hour; Sonarr or Radarr may import an
+    upgrade under the same name meanwhile, and swapping the stale copy in would send that new download to the trash."""
+    try: return file_sig(path) != sig
+    except OSError: return True
+def swap_refused(conn, kind, f, actor, tmps):
+    """Throw the new copy away, leave the file at the path alone, say so in Actions and on the page."""
+    for t in tmps:
+        try: os.remove(t)
+        except OSError: pass
+    record_action(conn, "on", kind, f["app"], f["fid"], f["label"], f"{kind} via UI by {actor}", "REFUSED: the file changed while the new copy was made (a new download under the same name?) - copy thrown away, nothing swapped")
+    return 409, {"error": SWAP_CHANGED}
 def remux_to_mkv(conn, f, apps, actor):
     """MP4_IN_MKV: rewrap an MP4 that carries a .mkv name into a real Matroska file with mkvmerge (no re-encode; MP4 text subtitles become
     SRT tracks). The new file is built beside the old one and checked (Matroska, same video and audio tracks, same length) before the
@@ -2973,7 +3077,7 @@ def remux_to_mkv(conn, f, apps, actor):
     path = f["path"]
     if not path or not path.lower().endswith(".mkv"): return 400, {"error": "Rewrap the file is for files with a .mkv name"}
     if not os.path.exists(path): return 404, {"error": "file not on disk"}
-    ok, pr = ffprobe(path)
+    sig0 = file_sig(path); ok, pr = ffprobe(path)
     if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
     if is_matroska({"path": path, "probe": pr}):
         resolve_finding(conn, f["id"]); refresh_reports(conn); return 200, {"ok": True, "already_gone": True, "note": "already a real MKV; finding cleared"}
@@ -2996,6 +3100,7 @@ def remux_to_mkv(conn, f, apps, actor):
         record_action(conn, "on", "remuxmkv", f["app"], f["fid"], f["label"], f"mkvmerge remux via UI by {actor}", f"ERROR {str(e)[-160:]}")
         return 500, {"error": f"remux failed, original untouched: {e}"}
     lost = k0["subtitle"] - k1["subtitle"]
+    if changed_since(path, sig0): return swap_refused(conn, "remuxmkv", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
     dest, moved = quarantine(conn, path, f"ui remuxmkv by {actor}: MP4 inside .mkv rewrapped as Matroska", "regrab", sidecars=False); os.rename(tmp, path)
     try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
     except OSError: pass
@@ -3145,7 +3250,7 @@ def _ui_act(conn, body, actor):
         ext = os.path.splitext(path or "")[1].lower()
         if ext not in (".mkv", ".mp4", ".m4v", ".mov"): return 400, {"error": "tag fixing works on .mkv and .mp4 (AVI has no language field - use ignore)"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         audio = [st for st in pr.get("streams", []) if st.get("codec_type") == "audio"]
         if not audio: return 400, {"error": "no audio streams"}
@@ -3153,6 +3258,7 @@ def _ui_act(conn, body, actor):
         targets = [i + 1 for i, st in enumerate(audio) if canon((st.get("tags") or {}).get("language", "und") or "und") in ("und", "") or canon((st.get("tags") or {}).get("language")) not in DUB_LANGS]
         if not targets: return 400, {"error": "every audio track already has a plausible language tag; refusing to overwrite"}
         if ext == ".mkv":
+            if shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # an in-place edit would change the download the client is still seeding
             cmd = ["mkvpropedit", path]
             for t in targets: cmd += ["--edit", f"track:a{t}", "--set", f"language={lang}"]
             guard_write(f"{cmd[0]} on a media file"); p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -3166,6 +3272,7 @@ def _ui_act(conn, body, actor):
                 try: os.remove(tmp)
                 except OSError: pass
                 return 500, {"error": "mp4 remux failed, original untouched", "detail": (p.stderr or p.stdout)[-300:]}
+            if changed_since(path, sig0): return swap_refused(conn, "fixtag", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
             sig_tmp = sample_hash(tmp); dest, _ = quarantine(conn, path, f"ui fixtag mp4 remux by {actor}", "regrab", sidecars=False); os.rename(tmp, path)
             try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
             except OSError: pass
@@ -3205,8 +3312,9 @@ def _ui_act(conn, body, actor):
         return 200, {"ok": True, "queued": True, "note": "verifying: 3 dialogue samples vs the episode descriptions (movies: the synopsis) - seconds with subtitles, ~1-2 min via Whisper; result appears on the row and in Actions"}
     if action == "subtag":
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
+        if path.lower().endswith(".mkv") and shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # labelling edits the file in place
         changes, note = tag_subs(path)
-        if not changes: return 400, {"error": note}
+        if not changes: return (409, {"error": SHARED_REFUSAL}) if note == SHARED_NOTE else (400, {"error": note})
         conn.execute("DELETE FROM probe WHERE path=?", (path,)); resolve_finding(conn, fid)
         resc = rescan_for_path(apps, path) if f["app"] in apps else ""; plx = plex_refresh(path)
         record_action(conn, "on", "subtag", f["app"], f["fid"], f["label"], f"tag subs via UI by {actor}", f"{note}; {resc}; {plx}")
@@ -3214,7 +3322,7 @@ def _ui_act(conn, body, actor):
     if action == "fixheader":
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "header fixing works on .mkv only"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         hdr = float((pr.get("format") or {}).get("duration") or 0); rd = real_duration(path)
         if not rd or abs(rd - hdr) <= 60: return 400, {"error": f"header ({hdr/60:.1f} min) already matches the streams ({(rd or 0)/60:.1f} min) - nothing to fix"}
@@ -3294,6 +3402,7 @@ def _ui_act(conn, body, actor):
         for g_ in __import__("glob").glob(tmp + ".*.srt") + __import__("glob").glob(tmp + ".*.ass"):
             try: os.remove(g_)
             except OSError: pass
+        if changed_since(path, sig0): return swap_refused(conn, "fixheader", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, moved = quarantine(conn, path, f"ui fixheader by {actor}: header {hdr/60:.1f} min -> {rd/60:.1f} min", "regrab", sidecars=False); os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
         except OSError: pass
@@ -3306,6 +3415,7 @@ def _ui_act(conn, body, actor):
         return remux_to_mkv(conn, f, apps, actor)
     if action == "langdetect":
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
+        if path.lower().endswith(".mkv") and shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # the label it ends with is an in-place edit: say so before Whisper listens
         if not SUBGEN_URLS: return 400, {"error": "no Whisper endpoint configured (SUBGEN_URLS)"}
         enqueue(dict(type="langdetect", finding=fid, app=f["app"], fid=f["fid"], path=path, label=f["label"], actor=actor, prio=3))
         return 200, {"ok": True, "queued": True, "note": "listening to a short sample (about 20 seconds on the GPU); the audio is labelled with the language heard, and the row clears if it is English"}
@@ -3319,7 +3429,7 @@ def _ui_act(conn, body, actor):
         """Lossless mkvmerge remux that removes a container-level audio delay (the AUDIO_OFFSET case). Original goes to the trash."""
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "sync fixing works on .mkv only"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         v = [s for s in pr.get("streams", []) if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
         a = [s for s in pr.get("streams", []) if s.get("codec_type") == "audio"]
@@ -3351,6 +3461,7 @@ def _ui_act(conn, body, actor):
             try: os.remove(tmp)
             except OSError: pass
             return 500, {"error": f"remux failed, original untouched: {e}"}
+        if changed_since(path, sig0): return swap_refused(conn, "fixsync", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, moved = quarantine(conn, path, f"ui fixsync {f['check']} by {actor}: audio shifted {shifts} ms", "regrab", sidecars=False)
         os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)   # look exactly like the original to Plex/arr
@@ -3898,7 +4009,9 @@ def decide_sync(windows):
     good = [w for w in windows if w[1] is not None and w[2] >= 0.5 and w[3] >= 3]
     if len(good) < 2: return "unknown", None, f"too little speech or subtitle text to judge ({len(good)}/{len(windows)} usable samples)"
     offs = [w[1] for w in good]; spread = max(offs) - min(offs); med = sorted(offs)[len(offs) // 2]
-    if spread > 0.7: return "drift", med, f"drift: {good[0][1]:+.1f}s at {good[0][0]:.0%} -> {good[-1][1]:+.1f}s at {good[-1][0]:.0%} ({len(good)}/{len(windows)} samples)"
+    if spread > 0.7:   # name the two samples that set the spread (in file order); first and last alone read like a false alarm ("-0.1s -> +0.1s")
+        a_, b_ = sorted((min(good, key=lambda w: w[1]), max(good, key=lambda w: w[1])), key=lambda w: w[0])
+        return "drift", med, f"drift: {a_[1]:+.1f}s at {a_[0]:.0%} -> {b_[1]:+.1f}s at {b_[0]:.0%} ({len(good)}/{len(windows)} samples)"
     if abs(med) < SUBSYNC_MIN_S: return "in sync", med, f"within {abs(med):.1f}s ({len(good)}/{len(windows)} samples agree)"
     return ("late" if med > 0 else "early"), med, f"{abs(med):.1f}s {'late' if med > 0 else 'early'} ({len(good)}/{len(windows)} samples agree)"
 def _usable(w): return w[1] is not None and w[2] >= 0.5 and w[3] >= 3
@@ -4115,14 +4228,15 @@ def subsync_fix(conn, f, apps, actor, body):
     seconds = float(off_m.group(1)) * (1 if off_m.group(2) == "late" else -1)
     if kind == "sidecar":
         if not os.path.exists(ref): return 404, {"error": "the subtitle file is gone"}
-        tmp = ref + ".retimed.tmp"; shift_subtitle_file(ref, seconds, tmp)
+        sig0 = file_sig(ref); tmp = ref + ".retimed.tmp"; shift_subtitle_file(ref, seconds, tmp)
+        if changed_since(ref, sig0): return swap_refused(conn, "subsync-fix", f, actor, [tmp])   # Bazarr wrote a new subtitle file meanwhile: keep it
         dest, _ = quarantine(conn, ref, f"ui subsync_fix by {actor}: moved {-seconds:+.2f}s", "regrab", sidecars=False); os.rename(tmp, ref)
         try: st0 = os.stat(dest); os.chmod(ref, st0.st_mode & 0o777); os.chown(ref, st0.st_uid, st0.st_gid)
         except OSError: pass
         how = f"external file rewritten, every line moved {-seconds:+.2f}s; original -> {dest}"
     else:
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "embedded subtitles can only be re-timed inside .mkv files"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         try: mk = json.loads(subprocess.run(["mkvmerge", "-J", path], capture_output=True, text=True, timeout=120).stdout)
         except Exception as e: return 500, {"error": f"mkvmerge -J failed: {e!r}"}
@@ -4139,6 +4253,7 @@ def subsync_fix(conn, f, apps, actor, body):
             try: os.remove(tmp)
             except OSError: pass
             return 500, {"error": f"remux failed, original untouched: {e}"}
+        if changed_since(path, sig0): return swap_refused(conn, "subsync-fix", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, _ = quarantine(conn, path, f"ui subsync_fix by {actor}: subtitle track {tid} moved {-seconds:+.2f}s", "regrab", sidecars=False); os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
         except OSError: pass
@@ -4265,6 +4380,7 @@ def do_auto_audiolang(conn, plan=None):
     for fid_, app_, afid_, label_, path_ in rows:
         if n >= mx: break
         if label_ in tried or not path_ or not os.path.exists(path_): continue
+        if path_.lower().endswith(".mkv") and shared_with_download(path_): continue   # the label is an in-place edit of a file the download client still seeds: not tonight (looked at again each night)
         if plan is not None: plan.append(dict(label=label_, why="the audio has no language label - listen and label it")); n += 1; continue
         if mode == "dryrun": record_action(conn, "dryrun", "langdetect", app_, afid_, label_, "would detect the spoken language", "dryrun"); n += 1; continue
         enqueue(dict(type="langdetect", finding=fid_, app=app_, fid=afid_, path=path_, label=label_, actor="nightly")); n += 1
@@ -4726,8 +4842,9 @@ def whisper_live():
     if WHISPER_GPU_URL:
         try: urllib.request.urlopen(f"{WHISPER_GPU_URL.rstrip('/')}/status", timeout=2).read(); gpu_ok = True
         except Exception: gpu_ok = False
-    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME,
-                         note="desktop GPU online - new AI-subtitle jobs go there" if gpu_ok else "desktop offline - jobs fall back to shinra's CPU (about 5x slower)")
+    note = ((f"{WHISPER_GPU_NAME} is online - new AI-subtitle jobs go there" if gpu_ok else f"{WHISPER_GPU_NAME} is offline - jobs fall back to {WHISPER_CPU_NAME} (about 5x slower)")
+            if WHISPER_GPU_URL else f"AI subtitles are made by {WHISPER_CPU_NAME}")   # names come from the settings: never one person's server
+    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME, note=note)
     _WL.update(ts=time.time(), data=out); return out
 def health_info():
     """ok | running | stale | failed. Stale = last finished run older than STALE_HOURS (fresh containers get STALE_HOURS of grace)."""
@@ -4829,7 +4946,7 @@ class Handler(SimpleHTTPRequestHandler):
             finally: c_.close()
         if p == "/api/hooks":
             c_ = db()
-            try: return self._json(200, {"hooks": hook_status(c_)})
+            try: addr_ = hook_address(c_); return self._json(200, {"hooks": hook_status(c_, addr_), "address": addr_})
             finally: c_.close()
         if p == "/api/plan":
             c_ = db()
@@ -4888,7 +5005,7 @@ class Handler(SimpleHTTPRequestHandler):
             try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except Exception: return self._json(400, {"error": "bad json"})
             app = p.split("/")[2] if len(p.split("/")) > 2 else "sonarr"; ev = body.get("eventType") or ""
-            if ev == "Test": return self._json(200, {"ok": True, "note": "Auditarr hears you"})
+            if ev == "Test": return self._json(200, {"ok": True, "hook": HOOK_MARK, "note": "Auditarr hears you"})   # the marker lets the Setup page tell Auditarr from a sign-in page
             if ev not in ("Download", "Upgrade"): return self._json(200, {"ok": True, "ignored": ev})
             pid = (body.get("series") or body.get("movie") or {}).get("id"); path = (body.get("episodeFile") or body.get("movieFile") or {}).get("path")
             if not pid: return self._json(400, {"error": "no series/movie id in the payload"})

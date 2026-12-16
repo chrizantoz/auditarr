@@ -99,7 +99,7 @@ try:
     audit.apply_defaults = lambda *a: (calls.append(a[0]), (False, "Error: not a Matroska file"))[1]
     audit.setting = lambda k: {"TRACK_PREFS": "on", "TRACK_PREFS_MAX": "50"}.get(k, real_setting(k)); audit.gate = lambda v, n: v
     audit.plan_defaults = lambda it: (1, 1, "audio default None->1 (eng)")
-    item = {"path": mkv, "mtime": 1000.0, "missing": False, "intent": {"ignore": False}, "app": "sonarr", "fid": 1, "label": "Show S01E01", "probe": {"streams": [{"codec_type": "audio"}]}}
+    item = {"path": mkv, "mtime": 1000.0, "missing": False, "intent": {"ignore": False}, "app": "sonarr", "fid": 1, "label": "Show S01E01", "probe": {"streams": [{"codec_type": "audio", "disposition": {"default": 0}}]}}   # flags known (a probe that reads them)
     audit.do_track_prefs(conn, [item]); audit.do_track_prefs(conn, [item]); audit.do_track_prefs(conn, [item])
     check("a failed default-flags edit is not retried on every pass (one try, then a day's wait)", len(calls) == 1, calls)
     conn.execute("UPDATE fixfail SET last=last-90000 WHERE kind='fixdefaults' AND path=?", (mkv,)); audit.do_track_prefs(conn, [item])

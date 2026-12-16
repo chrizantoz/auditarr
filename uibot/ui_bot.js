@@ -17,6 +17,7 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
     if (u.includes("api/state")) { if (DEEP) await new Promise(r => setTimeout(r, 80)); return body(data.state); } if (u.includes("api/history")) return body(data.history);
     if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
     if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media" }));
+    if (u.includes("api/hooks") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "hooks.json"))) return body(fs.readFileSync(path.join(dataDir, "hooks.json"), "utf8"));   // edge worlds that bring their own hook status
     if (u.includes("api/run")) return body("{}"); return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
   };
   w.setInterval = () => 0; // no background polling in the test
@@ -135,6 +136,18 @@ async function edgeChecks(S) {
       check("busy: pressing yes moves the row to Being fixed now at once, before the server answers", !$(`#r-${free}`) && !!$(`#busyf #b-${free}`) && !posts.some(p => p.url.includes("api/act")), txt("#busyf").slice(0, 300));
       await sleep(400);
       check("busy: after the answer it stays there while the server reports the job", !$(`#r-${free}`) && /checking the subtitle timing/.test(txt(`#b-${free}`)) && /waiting its turn/.test(txt(`#b-${free}`)), txt("#busyf").slice(0, 300));
+    }
+  }
+  if (EDGE === "hookblocked") {   // 2026-12-16: the hook address led to a sign-in page; Setup said "connected" for 17 days while no import message arrived
+    $("nav button[data-tab=setup]").click(); await sleep(250); const hk = txt("#hooks");
+    check("hookblocked: each app says its messages do not arrive, not just 'connected'", ($("#hooks").innerHTML.match(/connected, but nothing arrives/g) || []).length === 2 && !/chip low">connected</.test($("#hooks").innerHTML), hk.slice(0, 160));
+    check("hookblocked: the reason is shown in plain words, with the address the apps use", /sign-in page/.test(txt("#hook-why")) && /192\.0\.2\.7/.test(hk), hk.slice(0, 200));
+    const inp = $("#hook-url"); check("hookblocked: there is a field for the hook address, showing the automatic one as a hint", !!inp && inp.value === "" && /192\.0\.2\.7/.test(inp.placeholder));
+    if (inp) {
+      let n0 = posts.length; inp.value = "  http://192.168.1.10:3091/  "; $("#hook-save").click(); await sleep(120); const sv = posts.slice(n0).find(p => p.url.includes("api/settings"));
+      check("hookblocked: Save address posts the typed address", !!sv && JSON.parse(sv.body).set && JSON.parse(sv.body).set.HOOK_URL === "http://192.168.1.10:3091/", sv ? sv.body : posts.slice(n0).map(p => p.url).join(","));
+      n0 = posts.length; $("#hook-url").value = ""; $("#hook-save").click(); await sleep(120); const rs = posts.slice(n0).find(p => p.url.includes("api/settings"));
+      check("hookblocked: an empty field puts the automatic address back", !!rs && JSON.stringify(JSON.parse(rs.body).reset) === '["HOOK_URL"]', rs ? rs.body : "no post");
     }
   }
   if (EDGE === "signin") {
@@ -318,7 +331,7 @@ async function tourPersona() {
   const rg = $("#findings button[data-act=regrab]"); if (rg) { rg.click(); await sleep(30); $(".confirm button.primary").click(); await sleep(150); check("file moves offer Undo in the toast", /Undo/.test($("#toast").textContent) && !!$("#toast button"), $("#toast").textContent.slice(0, 80)); }
   // Q32: press every button once. The Save-connections bug lived in a button no test ever pressed. Confirm boxes are accepted; nothing may throw.
   const HOOKS = ["data-act", "data-bulk", "data-archive", "data-restore", "data-jump", "data-hook", "data-test", "data-use", "data-retry", "data-searchshow", "data-igncheck", "data-ignshow", "data-ign", "data-purge"];
-  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "save-setup", "save-settings", "adv-toggle"];
+  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "save-setup", "save-settings", "adv-toggle", "hook-save"];
   const NAVIGATES = new Set(["logout", "update-now"]);   // these leave or reload the page, which jsdom cannot do; covered by tests/authz.py and the deploy drill
   const errorsBefore = errors.length; const pressedHooks = new Set(), pressedIdSet = new Set(); let pressedTotal = 0;
   for (const tab of ["findings", "trash", "actions", "space", "history", "settings", "setup", "about"]) {

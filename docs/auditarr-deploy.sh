@@ -25,6 +25,14 @@ wait_idle(){ # never recreate production while a UI action (remux, re-grab) or a
   while [ $i -lt 180 ]; do busy=$(curl -s --max-time 5 http://127.0.0.1:3091/health | python3 -c 'import json,sys; print(json.load(sys.stdin).get("busy", 0))' 2>/dev/null || echo 0); [ "${busy:-0}" = "0" ] && return 0; [ $i -eq 0 ] && log "production busy ($busy in flight) - waiting before the swap"; sleep 10; i=$((i+1)); done
   log "still busy after 30 min - swapping anyway"
 }
+record_previous(){ # $1 = the image id production runs now; writes the rollback target to $STATE
+  # A container has no RepoDigests (only its image has), so asking the container wrote "previous=" and rollback found nothing (#95).
+  # Keep the image's registry digest (docker pulls it back even after a prune) and a local :previous tag for an image that never came from a registry.
+  local prevd; prevd=$(docker image inspect "$1" --format '{{index .RepoDigests 0}}' 2>/dev/null | head -n1)
+  docker tag "$1" "$IMG_REPO:previous" >/dev/null 2>&1 || true
+  echo "previous=${prevd:-$IMG_REPO:previous}" > "$STATE"
+  grep -q '^previous=..' "$STATE" || notify "Auditarr: rollback target not recorded" "the deploy state has no previous image - rollback would fail" high
+}
 run_prod(){ # $1 = image
   local img="$1"; wait_idle; docker rm -f media-audit >/dev/null 2>&1
   docker run -d --name media-audit --restart unless-stopped -p 3091:3091 $(common_args | tr '\n' ' ') \
@@ -131,7 +139,7 @@ case "${1:-}" in
     [ "$new" = "$cur" ] && { log "no new image"; exit 0; }
     tag="$IMG_REPO@$(docker inspect $IMG_REPO:latest --format '{{index .RepoDigests 0}}' | cut -d@ -f2)"
     if stage "$IMG_REPO:latest"; then
-      echo "previous=$(docker inspect media-audit --format '{{index .RepoDigests 0}}' 2>/dev/null || echo $cur)" > $STATE
+      record_previous "$cur"
       run_prod "$IMG_REPO:latest" && notify "Auditarr updated" "new image passed staging and is live: ${tag:0:60}" || notify "Auditarr update FAILED to start" "$tag" high
     else notify "Auditarr update held back" "new image failed staging - production unchanged. See /var/log/auditarr-deploy.log" high; fi ;;
   drill)   # fault drill: the running production image, staged read-only with services pointed at dead ports; rotates weekly (all three / bazarr / plex / whisparr / slow sonarr)

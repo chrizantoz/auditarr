@@ -36,6 +36,11 @@ check("verdict: in sync", audit.decide_sync(W([0.1, -0.2, 0.3]))[0] == "in sync"
 st, off, note = audit.decide_sync(W([2.4, 2.5, 2.3])); check("verdict: late, with a plain note", st == "late" and abs(off - 2.4) < 0.2 and "2.4s late" in note, (st, off, note))
 check("verdict: early", audit.decide_sync(W([-1.6, -1.5, -1.7]))[0] == "early")
 st, off, note = audit.decide_sync(W([0.3, 1.4, 2.9])); check("verdict: drift when the offset grows through the file", st == "drift" and "drift:" in note and "85%" in note, (st, note))
+# 2026-12-16: the note named only the first and the last sample. A file far off in the middle read "-0.1s at 9% -> +0.1s at 77%", which looks like a false alarm.
+st, off, note = audit.decide_sync([(0.09, -0.1, 1.0, 8), (0.4, 1.0, 1.0, 8), (0.77, 0.1, 1.0, 8)])
+check("drift note names the two samples that set the spread, in file order", st == "drift" and note.startswith("drift: -0.1s at 9% -> +1.0s at 40%"), (st, note))
+st, off, note = audit.decide_sync([(0.1, 2.0, 1.0, 8), (0.5, 0.3, 1.0, 8), (0.9, 1.9, 1.0, 8)])
+check("...also when the largest offset comes first", st == "drift" and note.startswith("drift: +2.0s at 10% -> +0.3s at 50%"), (st, note))
 check("verdict: unknown with one usable sample", audit.decide_sync([(0.15, 2.0, 1.0, 8), (0.5, None, 0, 0), (0.85, None, 0, 0)])[0] == "unknown")
 check("verdict: unknown when matches are thin", audit.decide_sync(W([2.0, 2.0, 2.0], sup=0.3, n=2))[0] == "unknown")
 # 2026-11-13: one noisy sample made a third of the open timing rows 'drift'; Bazarr's re-time then changed nothing, pressed 5 times

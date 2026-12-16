@@ -4009,7 +4009,9 @@ def decide_sync(windows):
     good = [w for w in windows if w[1] is not None and w[2] >= 0.5 and w[3] >= 3]
     if len(good) < 2: return "unknown", None, f"too little speech or subtitle text to judge ({len(good)}/{len(windows)} usable samples)"
     offs = [w[1] for w in good]; spread = max(offs) - min(offs); med = sorted(offs)[len(offs) // 2]
-    if spread > 0.7: return "drift", med, f"drift: {good[0][1]:+.1f}s at {good[0][0]:.0%} -> {good[-1][1]:+.1f}s at {good[-1][0]:.0%} ({len(good)}/{len(windows)} samples)"
+    if spread > 0.7:   # name the two samples that set the spread (in file order); first and last alone read like a false alarm ("-0.1s -> +0.1s")
+        a_, b_ = sorted((min(good, key=lambda w: w[1]), max(good, key=lambda w: w[1])), key=lambda w: w[0])
+        return "drift", med, f"drift: {a_[1]:+.1f}s at {a_[0]:.0%} -> {b_[1]:+.1f}s at {b_[0]:.0%} ({len(good)}/{len(windows)} samples)"
     if abs(med) < SUBSYNC_MIN_S: return "in sync", med, f"within {abs(med):.1f}s ({len(good)}/{len(windows)} samples agree)"
     return ("late" if med > 0 else "early"), med, f"{abs(med):.1f}s {'late' if med > 0 else 'early'} ({len(good)}/{len(windows)} samples agree)"
 def _usable(w): return w[1] is not None and w[2] >= 0.5 and w[3] >= 3

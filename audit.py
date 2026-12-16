@@ -507,6 +507,8 @@ def plain_sentence(code, sev, label, detail, app=None):
     if d.startswith("[working:"):
         what = d[9:d.find("]")].strip() if "]" in d else "work"
         return f"{what[0].upper()}{what[1:]}. This row clears by itself when it is done; nothing to do."
+    if d.startswith(VERIFY_SLOW_MARK):   # #98: the content check ran out of time - not a verdict
+        return say_verify_slow() + (" The night tries again later, or press 'Check the episode'." if setting("AUTO_VERIFY") == "on" else " 'Check the episode' tries again.")
     if d.startswith("[verified"):
         v = d.split("]")[0][1:]; verdicts = (("CONTENT MATCHES", "Checked: the dialogue matches this episode. Safe to ignore."), ("CONSISTENT", "Checked: the dialogue fits this episode."),
             ("NOT A COPY", "Checked: this is not a copy of another episode."), ("PROBABLY CORRECT", "Checked: probably the right episode."), ("DUPLICATE CONTENT", "Checked: this file has the same dialogue as another episode. One of them is the wrong file."),
@@ -647,6 +649,7 @@ def arr_apps():
         elif key: log(f"{name}: no address - set {name.upper()}_URL or HOST_IP, or use the Setup page")
     return apps
 def api(base, key, path, method="GET", body=None, timeout=180):
+    timeout = budget_left(timeout)   # #98: inside a content check, never past its budget
     data = json.dumps(body).encode() if body is not None else None
     if (method or "GET").upper() not in ("GET", "HEAD") or data is not None: guard_write(f"{method or 'POST'} {base}/api/v3/{path}")
     req = urllib.request.Request(f"{base}/api/v3/{path}", data=data, method=method, headers={"X-Api-Key": key, "Content-Type": "application/json"})
@@ -1199,7 +1202,7 @@ PROBE_ENTRIES = ("format=duration,size,format_name:format_tags=title:"
     "stream_disposition=default,forced,hearing_impaired,attached_pic,comment,visual_impaired:"   # a section of its own: 'disposition' inside stream= returns no flags at all (ffmpeg 7 and later)
     "stream_tags=language,title:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id")
 def ffprobe(path):
-    try: p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", path], capture_output=True, text=True, timeout=120)
+    try: p = run_capped(["ffprobe", "-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", path], 120, text=True)   # #98: killed and reaped on a timeout; inside a content check, never past its budget
     except subprocess.TimeoutExpired: return False, {"error": "ffprobe timeout"}
     if p.returncode != 0: return False, {"error": (p.stderr or "ffprobe failed").strip()[:300]}
     try: return True, json.loads(p.stdout)
@@ -1352,7 +1355,7 @@ def real_duration(path, mtime=None, conn=None):
     best = 0.0
     for sel in ("a:0", "v:0"):
         try:
-            o = subprocess.run(["ffprobe", "-v", "error", "-select_streams", sel, "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-read_intervals", "99999", path], capture_output=True, text=True, timeout=120).stdout.strip().splitlines()
+            o = run_capped(["ffprobe", "-v", "error", "-select_streams", sel, "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-read_intervals", "99999", path], 120, text=True).stdout.strip().splitlines()
             if o: best = max(best, float(o[-1]))
         except Exception: pass
     REALDUR_CACHE[path] = (mt, best or None)
@@ -1820,7 +1823,7 @@ def do_dedupe(conn, items, run_started):
 # #40 (lesson of #35: one season failed the same nightly fix every pass, 88 errors a day). One back-off for every nightly fix:
 # after a failure the file waits 1 day, then 3, then 7; after the 3rd failure the night gives up on it until the file changes, and Today says so.
 BACKOFF_DAYS = (1, 3, 7); GIVE_UP_AFTER = 3
-FIX_WORDS = {"fixheader": "fix the time bar", "subtag": "label the subtitles", "fixdefaults": "set the default tracks", "whisper": "make AI subtitles", "dedupe": "move the duplicate to the trash"}
+FIX_WORDS = {"fixheader": "fix the time bar", "subtag": "label the subtitles", "fixdefaults": "set the default tracks", "whisper": "make AI subtitles", "dedupe": "move the duplicate to the trash", "verify": "check what the file really is"}
 def _mt(path, mtime=None):
     if mtime is not None: return float(mtime)
     try: return os.stat(path).st_mtime
@@ -2413,6 +2416,7 @@ def run_once():
             if fid_ in {json.loads(r[0]).get("finding") for r in conn.execute("SELECT job FROM jobs WHERE status IN ('queued','running')")}: continue
             it_ = next((x for x in items if x["app"] == app_ and x["fid"] == afid_), None)
             if not it_ or not it_["ep_ids"] or not it_.get("path") or it_.get("missing"): continue
+            if fix_wait(conn, "verify", it_["path"], it_.get("mtime")): continue   # #98: a check that ran out of time waits 1, then 3, then 7 days; never every night
             enqueue(dict(type="verify", finding=fid_, app=app_, fid=afid_, path=it_["path"], parent_id=it_["parent_id"], ep_ids=it_["ep_ids"], label=label_, actor="nightly")); auto_verified += 1
     if auto_fixed or auto_verified: log(f"night automation: {auto_fixed} headers repaired, {auto_verified} content checks queued")
     try: auto_sync = do_auto_subsync(conn, apps, items); auto_sync and log(f"night automation: {auto_sync} subtitle timing check(s) queued")
@@ -2691,7 +2695,8 @@ def plan_tonight(conn):
     al = []; do_auto_audiolang(conn, plan=al); out["audio_lang"] = al
     a = []; do_auto_acceptlang(conn, apps, plan=a); out["accept_language"] = a
     out["fix_headers"] = [dict(label=l, why="repair the wrong time bar") for (l,) in conn.execute("SELECT label FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen LIMIT 10")] if gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off" else []
-    out["verify"] = [dict(label=l, why=f"check it is the right {'movie' if a_ == 'radarr' else 'episode'} ({check_name(c)})") for l, c, a_ in conn.execute("SELECT label, check_code, app FROM finding WHERE resolved_at IS NULL AND check_code IN ('RUNTIME_LONG','RUNTIME_SHORT','TITLE_MISMATCH') AND detail NOT LIKE '[verified%' AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC LIMIT ?", (int(setting("AUTO_VERIFY_MAX")),))] if gate(setting("AUTO_VERIFY"), "AUTO_VERIFY") == "on" else []
+    out["verify"] = [dict(label=l, why=f"check it is the right {'movie' if a_ == 'radarr' else 'episode'} ({check_name(c)})") for l, c, a_, p_ in conn.execute("SELECT label, check_code, app, path FROM finding WHERE resolved_at IS NULL AND check_code IN ('RUNTIME_LONG','RUNTIME_SHORT','TITLE_MISMATCH') AND detail NOT LIKE '[verified%' AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC LIMIT 300").fetchall()
+                     if not fix_wait(conn, "verify", p_ or "")][:int(setting("AUTO_VERIFY_MAX"))] if gate(setting("AUTO_VERIFY"), "AUTO_VERIFY") == "on" else []   # #98: a check waiting after running out of time is not planned
     rg = []
     if gate(setting("REMEDIATE"), "REMEDIATE") != "off":
         allowed = set(setting("REMEDIATE_CHECKS").split(",")); min_age = float(setting("REMEDIATE_MIN_AGE_HOURS")); min_runs = int(setting("REMEDIATE_MIN_RUNS"))
@@ -3769,13 +3774,86 @@ def enqueue(job):
 def requeue_jobs():
     if E("JOBS", "on") == "off": log("JOBS=off: queued subtitle/verify jobs are left for production (staging never talks to Bazarr/Whisper)"); return
     conn = db()
-    try: rows = conn.execute("SELECT id, job FROM jobs WHERE status IN ('queued','running') ORDER BY id").fetchall()
+    try:
+        # #98: a job that was running when the process stopped did not finish: it waits its turn again. Left 'running' with its old start time,
+        # the page counted every minute it then waited (behind other jobs, or while Plex played) as running time.
+        conn.execute("UPDATE jobs SET status='queued', started_at=NULL WHERE status='running'"); conn.commit()
+        rows = conn.execute("SELECT id, job FROM jobs WHERE status='queued' ORDER BY id").fetchall()
     finally: conn.close()
     n = 0
     for jid, raw in rows:
         try: j = json.loads(raw); j["_id"] = jid; n += 1 if _put(j) else 0
         except Exception: pass
     if n: log(f"re-queued {n} subtitle job(s) from before the restart")
+# ---------- #98: a total time budget for the content check ----------
+# urllib's timeout counts per read, not per request: a busy speech-to-text engine that keeps the connection open, or answers a little at a
+# time, held one content check for hours. Every step of the check now takes its time from one budget, and the check stops when it is spent.
+VERIFY_BUDGET_S = 1800   # three 90-second clips = 4.5 minutes of speech; a CPU engine with a large model needs about 10-20 minutes for that. Half an
+                         # hour also covers seeks on a slow disk and a short wait behind another job. Slower than that, the engine needs a GPU or a smaller model
+VERIFY_SLOW_MARK = "[check took too long"   # the row's detail starts with this after a check ran out of time (never a verdict)
+def say_verify_slow():
+    """The plain sentence for a content check that ran out of time."""
+    return f"The content check took over {VERIFY_BUDGET_S // 60} minutes, so nothing was decided. A GPU or a smaller speech-to-text model makes it quick."
+class TooSlow(BaseException):
+    """The content check spent its time budget. A BaseException on purpose, like a cancellation: the `except Exception` blocks inside the check
+    (a failed clip, an unreadable neighbour file) must not swallow it and go on to a verdict built from half the evidence."""
+_BUDGET = threading.local()   # .until = when the running content check must stop (per worker thread; unset outside a content check)
+def budget_spent(): u = getattr(_BUDGET, "until", None); return u is not None and time.time() >= u
+def budget_left(cap):
+    """How long the next step may take: `cap` seconds, or less when the content check's budget ends sooner. Outside a content check: `cap`.
+    Raises TooSlow once the budget is spent, so no new step starts."""
+    u = getattr(_BUDGET, "until", None)
+    if u is None: return cap
+    left = u - time.time()
+    if left <= 0: raise TooSlow()
+    return min(cap, left)
+def run_capped(cmd, cap, text=False):
+    """subprocess.run(capture_output=True) that keeps to the budget. On a timeout the child is killed and reaped, waiting at most 10 s more:
+    a process stuck on a dead network share cannot be reaped, and is left to the system rather than holding the job for good."""
+    t = budget_left(cap); p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text)
+    try: out, err = p.communicate(timeout=t)
+    except BaseException as e:
+        p.kill()
+        try: p.communicate(timeout=10)
+        except Exception: log(f"{os.path.basename(cmd[0])} (pid {p.pid}) did not stop after a kill; left to the system")
+        if isinstance(e, subprocess.TimeoutExpired) and budget_spent(): raise TooSlow() from e
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+import http.client, socket
+class _WatchedConn:
+    """An HTTP(S) connection that hands its socket to a watchdog, so a request can be cut off at a total deadline."""
+    def __init__(self, host, box=None, **kw): super().__init__(host, **kw); self._box = box
+    def connect(self):
+        super().connect()
+        if self._box is not None: self._box.append(self.sock)
+class _WatchedHTTP(_WatchedConn, http.client.HTTPConnection): pass
+class _WatchedHTTPS(_WatchedConn, http.client.HTTPSConnection): pass
+class _WatchedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, box): super().__init__(); self.box = box
+    def http_open(self, req): return self.do_open(_WatchedHTTP, req, box=self.box)
+class _WatchedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, box): super().__init__(); self.box = box
+    def https_open(self, req): return self.do_open(_WatchedHTTPS, req, box=self.box, context=self._context)
+def post_within(url, body, headers, cap):
+    """POST and read the whole answer within `cap` seconds in all (and within the content check's budget) -> the answer text. A timer shuts the
+    connection when the time is up, so neither a silent engine nor one that answers a byte at a time can hold the request any longer."""
+    t = budget_left(cap); box = []; t0 = time.time()
+    def cut():
+        for s_ in box:
+            try: s_.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+    timer = threading.Timer(t, cut); timer.daemon = True; timer.start()
+    try:
+        opener = urllib.request.build_opener(_WatchedHTTPHandler(box), _WatchedHTTPSHandler(box))
+        with opener.open(urllib.request.Request(url, data=body, method="POST", headers=headers), timeout=t) as r: raw = r.read()
+        if time.time() - t0 < t - 0.2: return raw.decode("utf-8", "replace")
+        err = None   # the answer ended because the time was up: it may be cut short
+    except Exception as e: err = e
+    finally:
+        timer.cancel(); cut()
+    if time.time() - t0 < t - 0.2: raise err
+    if budget_spent(): raise TooSlow() from err
+    raise TimeoutError(f"no full answer within {t:.0f} s") from err
 # ---------- verify content: does the dialogue match the episode? ----------
 STOP = {"the", "and", "that", "this", "with", "have", "from", "they", "their", "them", "will", "what", "when", "where", "which", "while", "about", "after", "before", "into", "than", "then",
         "there", "here", "been", "being", "were", "was", "are", "his", "her", "she", "him", "you", "your", "but", "not", "for", "who", "how", "all", "one", "two", "out", "has", "had", "can",
@@ -3785,7 +3863,7 @@ def _names(text): return {w.lower() for w in re.findall(r"\b[A-Z][a-z]{2,}\b", t
 def _dialogue_sample(path, start, dur, sub_stream=None, sidecar=None, lang2="en", translate=False, audio_stream=None):
     """Text spoken between start and start+dur: embedded English subs, else sidecar srt, else Whisper via subgen."""
     if sub_stream is not None:
-        o = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(dur), "-i", path, "-map", f"0:{sub_stream}", "-f", "srt", "-"], capture_output=True, text=True, timeout=180).stdout
+        o = run_capped(["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(dur), "-i", path, "-map", f"0:{sub_stream}", "-f", "srt", "-"], 180, text=True).stdout
         txt = " ".join(re.sub(r"<[^>]*>|\{[^}]*\}|\\N", " ", "\n".join(b.split("\n")[2:])) for b in o.split("\n\n") if "-->" in b)
         if len(txt) > 80: return txt, "subs"
     if sidecar and os.path.exists(sidecar):
@@ -3797,15 +3875,12 @@ def _dialogue_sample(path, start, dur, sub_stream=None, sidecar=None, lang2="en"
         if len(txt) > 80: return txt, "sidecar"
     wav = os.path.join(CONFIG_DIR, f"verify-{os.getpid()}-{int(start)}.wav")
     try:
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], capture_output=True, timeout=300)
+        run_capped(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], 300)
         import uuid; bnd = uuid.uuid4().hex; body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(wav, "rb").read() + f"\r\n--{bnd}--\r\n".encode()
         q = f"task={'translate' if translate else 'transcribe'}&output=txt&encode=false" + (f"&language={lang2}" if lang2 else "")
         last = None
-        for base_url in SUBGEN_URLS:
-            try:
-                req = urllib.request.Request(f"{base_url.rstrip('/')}/asr?{q}", data=body, method="POST", headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
-                with urllib.request.urlopen(req, timeout=900) as r: txt = r.read().decode("utf-8", "replace")
-                return txt, "whisper"
+        for base_url in SUBGEN_URLS:   # #98: 900 s for the whole answer, never past the check's budget; TooSlow (budget spent) skips the other engines
+            try: return post_within(f"{base_url.rstrip('/')}/asr?{q}", body, {"Content-Type": f"multipart/form-data; boundary={bnd}"}, 900), "whisper"
             except Exception as e: last = e; log("verify whisper:", base_url, repr(e))
         raise last or RuntimeError("no whisper endpoint")
     finally:
@@ -3820,7 +3895,7 @@ def _file_sub_text(path):
     subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle" and st.get("codec_name") in TEXT_SUB_CODECS and canon((st.get("tags") or {}).get("language", "und") or "und") in ("eng", "und") and not is_signs(st)]
     best = ""
     for st in subs:
-        o = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", f"0:{st['index']}", "-f", "srt", "-"], capture_output=True, text=True, timeout=300).stdout
+        o = run_capped(["ffmpeg", "-v", "error", "-i", path, "-map", f"0:{st['index']}", "-f", "srt", "-"], 300, text=True).stdout
         if o.count("-->") > best.count("-->"): best = o
     if best:
         o = best
@@ -3895,7 +3970,7 @@ def verify_content(app, fid, path, parent_id, ep_ids, apps):
     if rd and abs(rd - dur) > 60: dur = rd
     subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle" and st.get("codec_name") in TEXT_SUB_CODECS and canon((st.get("tags") or {}).get("language", "und") or "und") in ("eng", "und") and not is_signs(st)]
     def _density(st):   # cues in the first 6 minutes: a signs/karaoke track has a handful, dialogue has hundreds
-        try: o_ = subprocess.run(["ffmpeg", "-v", "error", "-t", "360", "-i", path, "-map", f"0:{st['index']}", "-f", "srt", "-"], capture_output=True, text=True, timeout=120).stdout; return o_.count("-->")
+        try: o_ = run_capped(["ffmpeg", "-v", "error", "-t", "360", "-i", path, "-map", f"0:{st['index']}", "-f", "srt", "-"], 120, text=True).stdout; return o_.count("-->")
         except Exception: return 0
     if len(subs) > 1: subs.sort(key=lambda st: -_density(st))
     sub_stream = subs[0]["index"] if subs else None
@@ -4386,13 +4461,23 @@ def do_auto_audiolang(conn, plan=None):
         enqueue(dict(type="langdetect", finding=fid_, app=app_, fid=afid_, path=path_, label=label_, actor="nightly")); n += 1
     return n
 def _verify_job(job):
-    t0 = time.time()
-    try: concl, det = verify_content(job["app"], job["fid"], job["path"], job["parent_id"], job["ep_ids"], arr_apps())
-    except Exception as e: concl, det = err_result(e), ""
+    t0 = time.time(); slow = False; _BUDGET.until = t0 + VERIFY_BUDGET_S   # #98: the whole check, every clip and every engine, shares one budget
+    try:
+        try: concl, det = verify_content(job["app"], job["fid"], job["path"], job["parent_id"], job["ep_ids"], arr_apps())
+        except TooSlow: slow = True
+        except Exception as e: concl, det = err_result(e), ""
+        slow = slow or budget_spent()   # a step that swallowed its own timeout returned an answer built from part of the evidence: it does not count
+    finally: _BUDGET.until = None
     conn = db()
     try:
         row = conn.execute("SELECT detail FROM finding WHERE id=?", (job["finding"],)).fetchone()
-        base_detail = re.sub(r"^(\[verified [^\]]*\]\s*(\|\|\s*)?)+", "", row[0]) if row else ""
+        base_detail = re.sub(r"^(\[(?:verified|check took too long) [^\]]*\]\s*(\|\|\s*)?)+", "", row[0]) if row else ""
+        if slow:   # no verdict, no change of severity; the night tries again after a pause that grows each time (1, 3, then 7 days)
+            conn.execute("UPDATE finding SET detail = ? WHERE id=? AND resolved_at IS NULL", (f"{VERIFY_SLOW_MARK} {datetime.datetime.now():%H:%M}] || {base_detail}", job["finding"]))
+            record_action(conn, "on", "verify", job["app"], job["fid"], job["label"], f"content check by {job['actor']} ({(time.time()-t0):.0f}s)", f"FAILED {say_verify_slow()}")
+            fix_failed(conn, "verify", job.get("path") or "", f"took over {VERIFY_BUDGET_S // 60} min"); conn.commit(); refresh_reports(conn)
+            return "failed"
+        if not concl.startswith("ERROR"): fix_ok(conn, "verify", job.get("path") or "")
         conn.execute("UPDATE finding SET detail = ? WHERE id=? AND resolved_at IS NULL", (f"[verified {datetime.datetime.now():%H:%M}: {concl}] || {base_detail}", job["finding"]))
         record_action(conn, "on", "verify", job["app"], job["fid"], job["label"], f"content check by {job['actor']} ({(time.time()-t0):.0f}s)", f"{concl} | {det}"[:400])
         chk = (conn.execute("SELECT check_code FROM finding WHERE id=?", (job["finding"],)).fetchone() or [""])[0]
@@ -4431,29 +4516,39 @@ def _followup_job(job, sleep=time.sleep):
     try: record_action(conn, "on", "followup", job.get("app", ""), job.get("fid", 0), job.get("label", ""), f"checked after {job.get('after', 'the fix')}", f"not yet: {no} after {sum(job.get('waits') or FOLLOW_WAITS) // 60} min - the row stays; the next audit looks again"); refresh_reports(conn)
     finally: conn.close()
     return "not yet"
+RUNNING = {}   # job id -> when a worker of this process started it. #98: the page's timer counts only these, so a job nobody runs never looks busy
+def _job_status(jid, **cols):
+    """Save a job's status. A busy database is tried again and never ends the worker (#98: a failed write ended the thread; its job stayed
+    'running' for good and nothing else in that lane ran until a restart). -> saved?"""
+    sets = ", ".join(f"{k}=?" for k in cols)
+    for i in range(3):
+        try:
+            conn = db()
+            try: conn.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*cols.values(), jid)); conn.commit(); return True
+            finally: conn.close()
+        except Exception as e: log(f"job {jid}: could not save its status, try {i + 1} of 3: {e!r}"); time.sleep(2 * (i + 1))
+    return False
 def sub_worker(q=None):
     q = q or SUB_Q; held_run = 0
     while True:
         item = q.get(); job = item[2] if isinstance(item, tuple) else item; jid = job.get("_id")
-        why_ = job_waits(job) if E("JOBS", "on") != "off" else ""
+        try: why_ = job_waits(job) if E("JOBS", "on") != "off" else ""
+        except Exception as e: log("quiet hours:", repr(e)); why_ = ""
         if why_:   # F21: back in line behind everything else waiting; pause only once every waiting job is on hold, then look again
             HELD[jid] = why_; held_run += 1; q.task_done()
             q.put((item[0], next(_SEQ), job) if isinstance(item, tuple) else item)
             if held_run > q.qsize() - 1: time.sleep(QUIET_RECHECK_S); held_run = 0
             continue
-        held_run = 0; HELD.pop(jid, None)
-        conn = db()
-        try: conn.execute("UPDATE jobs SET status='running', started_at=? WHERE id=?", (time.time(), jid)); conn.commit()
-        finally: conn.close()
+        held_run = 0; HELD.pop(jid, None); RUNNING[jid] = time.time(); st = "failed"
+        _job_status(jid, status="running", started_at=RUNNING[jid])
         try:
             if E("JOBS", "on") == "off": st = "skipped"   # staging copy: record, never run (would hit the real Bazarr/Whisper)
-            else: ({"whisper": _whisper_job, "verify": _verify_job, "subsync": _subsync_job, "bazarrsync": _bazarrsync_job, "langdetect": _langdetect_job, "followup": _followup_job}.get(job.get("type"), _subsearch))(job); st = "done"
+            else:
+                res = ({"whisper": _whisper_job, "verify": _verify_job, "subsync": _subsync_job, "bazarrsync": _bazarrsync_job, "langdetect": _langdetect_job, "followup": _followup_job}.get(job.get("type"), _subsearch))(job)
+                st = "failed" if res == "failed" else "done"   # 'failed': the job ended on purpose without a result (a content check out of time)
         except Exception as e: note_error("sub worker:", repr(e)); st = "failed"
         finally:
-            conn = db()
-            try: conn.execute("UPDATE jobs SET status=?, done_at=? WHERE id=?", (st, time.time(), jid)); conn.commit()
-            finally: conn.close()
-            q.task_done()
+            RUNNING.pop(jid, None); _job_status(jid, status=st, done_at=time.time()); q.task_done()
 def trash_list():
     out = []; logmap = trash_log()
     for d, _, files in os.walk(TRASH_DIR) if os.path.isdir(TRASH_DIR) else []:
@@ -4518,19 +4613,23 @@ def ui_state(conn):
                               checked=datetime.datetime.fromtimestamp(r[7]).isoformat(timespec="minutes") if r[7] else "", orig=r[8], wait_days=float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)))
                          for r in conn.execute("SELECT ts,app,label,code,status,note,actor,checked_at,orig_path FROM regrab ORDER BY ts DESC LIMIT 100")]
     latest["health"] = health_info(); latest["sub_queue"] = SUB_Q.qsize()
-    act = {}; recent = []
-    rows_ = conn.execute("SELECT status, job, ts, done_at, started_at FROM jobs WHERE status IN ('queued','running') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id").fetchall() \
-          + conn.execute("SELECT status, job, ts, done_at, started_at FROM jobs WHERE status NOT IN ('queued','running') AND done_at > ? ORDER BY done_at DESC LIMIT 12", (time.time() - 6 * 3600,)).fetchall()
-    for st_, raw, ts_, done_, started_ in rows_:   # active jobs first (all of them), then the last 12 finished
-        try: jb = json.loads(raw)
-        except Exception: continue
-        kind = jb.get("type", "subsearch")
-        if st_ in ("queued", "running"):
-            e_ = act.setdefault(kind, {"queued": 0, "running": 0, "running_for": 0}); e_[st_] += 1
-            if st_ == "running" and started_: e_["running_for"] = max(e_.get("running_for", 0), int(time.time() - started_))
-        res_ = conn.execute("SELECT result FROM action WHERE kind=? AND label=? AND ts>=? ORDER BY ts DESC LIMIT 1", (kind, jb.get("label", ""), (started_ or ts_) - 1)).fetchone() if st_ not in ("queued", "running") else None   # the outcome, so the jobs table does not say only DONE
-        recent.append(dict(type=kind, status=st_, label=jb.get("label", ""), result=(res_[0] if res_ else ""), queued=datetime.datetime.fromtimestamp(ts_).isoformat(timespec="minutes"), done=datetime.datetime.fromtimestamp(done_).isoformat(timespec="minutes") if done_ else "", running_for=int(time.time() - started_) if (st_ == "running" and started_) else None))
-    busy_marks(latest.get("findings") or [], [(st_, _jload(raw), started_ or ts_) for st_, raw, ts_, _d, started_ in rows_ if st_ in ("queued", "running")], PRESSING)
+    act = {}; recent = []; active_ = []; now_ = time.time()
+    rows_ = conn.execute("SELECT id, status, job, ts, done_at, started_at FROM jobs WHERE status IN ('queued','running') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id").fetchall() \
+          + conn.execute("SELECT id, status, job, ts, done_at, started_at FROM jobs WHERE status NOT IN ('queued','running') AND done_at > ? ORDER BY done_at DESC LIMIT 12", (now_ - 6 * 3600,)).fetchall()
+    for jid_, st_, raw, ts_, done_, started_ in rows_:   # active jobs first (all of them), then the last 12 finished
+        jb = _jload(raw)
+        if not jb: continue
+        kind = jb.get("type", "subsearch"); live = st_ in ("queued", "running"); waiting = run_for = None
+        if live:   # #98: 'running' is what a worker of this process runs right now, timed from when it started; a job on hold says why it waits
+            if jid_ in HELD: st_, waiting = "waiting", HELD[jid_]
+            elif jid_ in RUNNING: st_, run_for = "running", int(now_ - RUNNING[jid_])
+            else: st_ = "queued"
+            e_ = act.setdefault(kind, {"queued": 0, "running": 0, "waiting": 0, "running_for": 0}); e_[st_] += 1
+            if run_for is not None: e_["running_for"] = max(e_["running_for"], run_for)
+            active_.append((st_, jb, RUNNING.get(jid_) or ts_))
+        res_ = conn.execute("SELECT result FROM action WHERE kind=? AND label=? AND ts>=? ORDER BY ts DESC LIMIT 1", (kind, jb.get("label", ""), (started_ or ts_) - 1)).fetchone() if not live else None   # the outcome, so the jobs table does not say only DONE
+        recent.append(dict(type=kind, status=st_, label=jb.get("label", ""), result=(res_[0] if res_ else ""), queued=datetime.datetime.fromtimestamp(ts_).isoformat(timespec="minutes"), done=datetime.datetime.fromtimestamp(done_).isoformat(timespec="minutes") if done_ else "", running_for=run_for, waiting=waiting))
+    busy_marks(latest.get("findings") or [], active_, PRESSING)
     aim = ai_made_map(conn)   # #53: the page offers 'Make AI subtitles' once, then 'again in pieces' once, then neither
     for f_ in latest.get("findings") or []:
         if f_.get("check") in SUB_CODES: f_["ai"] = aim.get(f_.get("title") or f_.get("label") or "", "")

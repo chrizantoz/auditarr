@@ -101,6 +101,10 @@ for i, (extra, det) in enumerate([({"busy": {"what": "making AI subtitles", "sta
     f = dict(tpl); f.update(id=f"busy{i}", check="SUBS_OUT_OF_SYNC", name="Subtitles out of sync", severity="medium", sev_name="waiting", library="Anime", title=f"Harbor Tales S00E3{i}",
              path=f"/data/media/anime/Harbor Tales/Season 00/Harbor Tales - S00E3{i}.mkv", show="Harbor Tales", detail=det, plain="The subtitles run late through the whole file.", **extra); rows.append(f)
 g["state"]["findings"] = rows + [f for f in base["state"]["findings"] if f["check"] != "SUBS_OUT_OF_SYNC"][:30]
+# #98: one content check runs (with its timer), one waits because Plex is playing - waiting is never shown as running
+g["state"]["jobs"] = {"active": {"verify": {"queued": 0, "running": 1, "waiting": 1, "running_for": 125}}, "held": 1, "quiet": "someone is watching on Plex (1 stream)",
+                      "recent": [dict(type="verify", status="running", label="Harbor Tales S00E30", result="", queued="2026-11-18T21:00", done="", running_for=125, waiting=None),
+                                 dict(type="verify", status="waiting", label="Harbor Tales S00E31", result="", queued="2026-11-18T21:00", done="", running_for=None, waiting="someone is watching on Plex (1 stream)")] + base["state"]["jobs"]["recent"][:3]}
 write("busy", g)
 # subsgroup (2026-11-13): a show's subtitle rows get group buttons - AI subtitles, Re-time and Check timing again for all of them at once
 g = copy.deepcopy(base); tpl = next(f for f in base["state"]["findings"] if f["app"] == "sonarr"); rows = []

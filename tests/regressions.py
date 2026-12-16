@@ -4,6 +4,7 @@ Run: python tests/regressions.py   Exit 1 on failure."""
 import datetime, json, os, sys, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="auditarr-reg-"); os.environ["CONFIG_DIR"] = TMP; os.environ["REPORT_DIR"] = os.path.join(TMP, "reports"); os.makedirs(os.environ["REPORT_DIR"])
+os.environ["LOCK_DIR"] = os.path.join(TMP, "locks")   # never the default beside /data/media (a machine running the stack test has one)
 sys.path.insert(0, ROOT)
 import audit  # noqa: E402
 results = []
@@ -666,6 +667,36 @@ try:
     audit.ffprobe = real_probe; audit.DEDUPE = real_dedupe; back()
 except Exception as e:
     import traceback; traceback.print_exc(); check("H: dedupe case runs", False, repr(e))
+
+# J: a restart in the middle of a remux left 'Show.fixsync.tmp.mkv' beside the file; the scan reported it as an unknown or duplicate video
+# (with a Move to trash button, even while a repair was still writing it) and nothing ever cleaned it up.
+try:
+    back = trash16(); jdir = "media/tv/Third/Season 01"; root_ = os.path.join(MEDIA16, "media", "tv")
+    mj = put16(f"{jdir}/Third - S01E01.mkv", "MANAGED"); tj = put16(f"{jdir}/Third - S01E01.fixsync.tmp.mkv", "HALF MADE")
+    tj_sub = put16(f"{jdir}/Third - S01E01.fixheader.tmp.mkv", "HALF MADE 2"); tj_srt = put16(f"{jdir}/Third - S01E01.fixheader.tmp.mkv.eng.srt", "1")
+    orphan_tmp = put16(f"{jdir}/Gone - S01E02.subsync.tmp.mkv", "ORIGINAL IS GONE")
+    left_ = []; found_ = audit.orphan_scan([dict(app="sonarr", path=mj, missing=False)], {"sonarr": [root_]}, left_)
+    check("J: a half-made copy beside its original is not reported as a video of the library", not [f for _, _, f, _ in found_ if f in (tj, tj_sub)] and sorted(left_) == sorted([tj, tj_sub]), (found_, left_))
+    check("J: one whose original is gone is still reported (nothing is hidden that someone must look at)", [c for c, _, f, _ in found_ if f == orphan_tmp] == ["ORPHAN_FILE"], found_)
+    check("J: the tmp names of every repair map back to the file they copy", audit.tmp_original("/x/A.remux.tmp.mkv") == "/x/A.mkv" and audit.tmp_original("/x/A.fixtag.tmp.mp4") == "/x/A.mp4"
+          and audit.tmp_original("/x/A.subsync.tmp.mkv") == "/x/A.mkv" and audit.tmp_original("/x/A.tmp.mkv") is None and audit.tmp_original("/x/A.mkv") is None)
+    check("J: fresh half-made copies stay (a repair may still be writing them)", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj) and os.path.exists(tj_sub))
+    old_ = time.time() - 7 * 3600
+    for f_ in (tj, tj_sub, tj_srt): os.utime(f_, (old_, old_))
+    tok_ = audit.lock_take(mj, "fixing the audio delay")
+    check("J: not while this app is working on the original", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj)); audit.lock_drop(tok_)
+    os.makedirs(audit.LOCK_DIR, exist_ok=True); mk_ = os.path.join(audit.LOCK_DIR, f"{os.stat(mj).st_ino}.lock"); json.dump(dict(app="Dedupearr", what="x", path=mj, since=time.time()), open(mk_, "w"))
+    check("J: not while Dedupearr is working on the original", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj)); os.remove(mk_)
+    audit.READ_ONLY = True; audit.WRITE_LEDGER.clear()
+    check("J: a read-only copy leaves them alone and tries no write", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj) and not audit.WRITE_LEDGER, audit.WRITE_LEDGER); audit.READ_ONLY = False
+    n_ = audit.clean_leftovers(conn, left_); r_ = rows16("Third - S01E01.fixsync.tmp.mkv")
+    check("J: stale ones go to the trash (kept like duplicates), never deleted", n_ == 2 and not os.path.exists(tj) and not os.path.exists(tj_sub) and r_ and r_[0]["kind"] == "dedupe" and "half-made copy" in r_[0]["why"], (n_, r_))
+    check("J: the subtitles a stopped time-bar repair left go with its copy", not os.path.exists(tj_srt) and len(rows16(os.path.basename(tj_srt))) == 1)
+    check("J: the original is untouched", open(mj).read() == "MANAGED")
+    check("J: the nightly run cleans up what its scan found", "clean_leftovers(conn, leftovers)" in open(os.path.join(ROOT, "audit.py")).read())
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("J: leftover case runs", False, repr(e))
 
 conn.close(); failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

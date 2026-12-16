@@ -1468,8 +1468,13 @@ def check(it, bz_eps, bz_movs, profile=None, rt_profile=None):
             F("TRUEHD_ONLY", "low", f"only lossless audio ({', '.join(sorted({(s.get('profile') or s.get('codec_name') or '?') for s in a}))}) - no AC3/EAC3 fallback track, PS5/Shield transcode")
     return apply_device_profiles(out)
 
-def orphan_scan(items, roots):
-    """Walk the arr root folders for video files no arr manages."""
+TMP_KINDS_RE = re.compile(r"\.(?:remux|fixtag|fixheader|fixsync|subsync)\.tmp(\.[A-Za-z0-9]+)$")   # the new copy a repair writes beside the file before the swap
+def tmp_original(path):
+    """'Show.fixsync.tmp.mkv' -> 'Show.mkv': the file one of Auditarr's own repairs was making a new copy of; None for any other name."""
+    m = TMP_KINDS_RE.search(path or ""); return path[:m.start()] + m.group(1) if m else None
+def orphan_scan(items, roots, leftovers=None):
+    """Walk the arr root folders for video files no arr manages. A half-made copy of one of Auditarr's own repairs that sits beside its
+    original is not a video of the library (#J): it is left out and, when `leftovers` is a list, added to it for clean_leftovers()."""
     known = {os.path.normpath(it["path"]) for it in items if it.get("path")}; known_dirs = {}
     for it in items:   # only files that are really there can be a 'twin' - an arr entry whose file is gone is a stale record, not a duplicate
         if it.get("path") and not it.get("missing"): known_dirs.setdefault(os.path.dirname(os.path.normpath(it["path"])), []).append(os.path.basename(it["path"]).lower())
@@ -1486,6 +1491,9 @@ def orphan_scan(items, roots):
                     if ext not in VIDEO_EXT or f.startswith("."): continue
                     full = os.path.normpath(os.path.join(d, f)); n += 1
                     if full in known: continue
+                    if tmp_original(full) and os.path.exists(tmp_original(full)):
+                        if leftovers is not None: leftovers.append(full)
+                        continue
                     lf = f.lower()
                     if "-trailer" in lf or re.search(r"\b(trailer|featurette|deleted scene|behind the scenes)\b", lf): continue
                     try: size = os.path.getsize(full)
@@ -1497,6 +1505,30 @@ def orphan_scan(items, roots):
                         out.append((code, "low", full, f"{size/1e6:.0f} MB - the arr's record for this episode points at a file that is gone (re-grab in progress / import not finished); this is probably the replacement - leave it, the arr will adopt it on rescan")); continue
                     out.append((code, sev, full, f"{size/1e6:.0f} MB in {app} root {root} - not managed by any arr" + (" (same episode as a managed file)" if code == "DUPLICATE_VIDEO" else "")))
     log(f"orphan scan: {n} video files on disk, {len(out)} unmanaged"); return out
+
+def clean_leftovers(conn, paths, now=None):
+    """#J: half-made copies a repair left behind when it was stopped half-way (a restart during a remux). Only one that is older than
+    LOCK_STALE_H hours, whose original is still in place and that nobody is working on goes to the trash (kept like a duplicate, never
+    deleted here). A read-only copy leaves them alone. -> how many moved"""
+    if READ_ONLY:
+        if paths: log(f"read-only: {len(paths)} half-made cop{'y' if len(paths) == 1 else 'ies'} left where they are")
+        return 0
+    now = now or time.time(); n = 0
+    for p in paths:
+        orig = tmp_original(p)
+        try: age = now - os.stat(p).st_mtime
+        except OSError: continue
+        if not orig or not os.path.exists(orig) or age < LOCK_STALE_H * 3600: continue   # still being written, or the original is not there
+        mk = _lock_marker(orig)
+        with _LOCKS_GUARD: mine = bool(mk and _LOCKS.get(mk))
+        if mine or lock_holder(orig) or lock_holder(p): continue   # a repair (here or in Dedupearr) is working on that file right now
+        why = f"a half-made copy left behind by a repair that was stopped; {os.path.basename(orig)} itself is still in place"
+        try:
+            dest, moved = quarantine(conn, p, why, "dedupe"); n += 1
+            record_action(conn, "on", "leftover", "disk", p, os.path.basename(p), f"half-made copy, untouched for {age / 3600:.0f} hours", f"moved {len(moved)} file(s) to {dest}")
+        except Exception as e: record_action(conn, "on", "leftover", "disk", p, os.path.basename(p), "half-made copy", err_result(e))
+    if n: log(f"leftovers: {n} half-made cop{'y' if n == 1 else 'ies'} moved to the trash")
+    return n
 
 ARR_GAP = "the arr did not list this file"   # marker in the detail: no bulk Move to trash, Rescan in the arr comes first (#30)
 def arr_folder_of(path, folders=None):
@@ -2228,10 +2260,13 @@ def run_once():
                     fresh[(app_, pid_)] = {os.path.normpath(r_.get("path") or "") for r_ in rows_}
                 except Exception: fresh[(app_, pid_)] = set()
             return os.path.normpath(full) in fresh[(app_, pid_)]
-        for code, sev, full, detail in orphan_scan(items, roots):
+        leftovers = []
+        for code, sev, full, detail in orphan_scan(items, roots, leftovers):
             if arr_has_now(full): log(f"orphan scan: {os.path.basename(full)[:70]} - the arr imported it while this run was going; not an orphan"); continue
             sev, detail = gap_detail(code, sev, full, detail)
             upsert("disk", int(hashlib.sha1(full.encode()).hexdigest()[:8], 16), code, sev, os.path.basename(full), full, detail)
+        try: clean_leftovers(conn, leftovers)
+        except Exception as e: note_error("leftover clean-up:", repr(e))
     # Plex reconciliation: files the arr has but Plex never indexed
     skip_codes = set(); plex_missing_dirs = []
     if setting("PLEX_CHECK") == "on" and plex_token():

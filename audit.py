@@ -104,6 +104,55 @@ def direct_local(ip, headers):
     except ValueError: return False
     if getattr(a, "ipv4_mapped", None): a = a.ipv4_mapped
     return a.is_private or a.is_loopback or (a.version == 4 and a in ipaddress.ip_network("100.64.0.0/10"))
+SAY_OTHER_SITE = "Auditarr takes changes only from its own page, not from another website."   # plain sentences of the request checks, linted in tests/plain_language.py
+SAY_SEND_AS_PAGE = "Auditarr takes changes only in the form its own page sends them."
+SAY_READ_ONLY = "This copy of Auditarr is set to read-only, so it changes nothing."
+def _site(netloc):
+    """'Box.lan:3091' -> 'box.lan:3091', 'example.com:443' -> 'example.com' (the usual web ports are left out on both sides); None if unreadable."""
+    from urllib.parse import urlsplit
+    try: u = urlsplit("//" + (netloc or "").strip()); host, port = (u.hostname or ""), u.port
+    except ValueError: return None
+    return (host + (f":{port}" if port not in (None, 80, 443) else "")) if host else None
+def cross_site(headers):
+    """#D: True when the browser says another website's page sent this request (a hidden form or script on a page you visit). Browsers say
+    so in Sec-Fetch-Site; older ones only in Origin/Referer, which must then name this page's own address (the Host the browser used, the
+    host a reverse proxy passes on, or PUBLIC_URL). A request without any of these browser headers (a script, curl, the stack test) is not
+    refused here: the sign-in and the content-type rule still apply to it."""
+    fs = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if fs in ("same-origin", "none"): return False   # the page itself, or an address typed or bookmarked in the browser
+    if fs == "cross-site": return True
+    src = (headers.get("Origin") or "").strip() or (headers.get("Referer") or "").strip()
+    if not src: return bool(fs)   # 'same-site' (another page of the same domain) must show where it came from
+    from urllib.parse import urlsplit
+    try: u = urlsplit(src)
+    except ValueError: return True
+    if u.scheme not in ("http", "https") or not u.netloc: return True   # includes Origin: null (a sandboxed frame, a file, a redirect)
+    ours = {_site(headers.get("Host"))} | {_site(h) for h in (headers.get("X-Forwarded-Host") or "").split(",")} | {_site(urlsplit(E("PUBLIC_URL") or "").netloc)}
+    ours.discard(None); return _site(u.netloc) not in ours
+def sent_as_json(headers):
+    """#D: the page sends every change as application/json. A plain form or text body is what another site can send without asking the
+    browser first, so a change in any other form is refused."""
+    return (headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json"
+HOME_NETS = ("10.0.0.0/8", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128")   # #E: may change things with no password set (plus the docker host, GATEWAY_IP).
+# 172.16.0.0/12 is left out on purpose: in Docker that is where other containers come from, a reverse proxy that forwards outside visitors included.
+PROXY_NETS = HOME_NETS + ("172.16.0.0/12", "fc00::/7")   # #E: private and loopback addresses, where a reverse proxy can sit: the only places a Remote-User header is believed from
+def _ip(ip):
+    """'192.168.1.5', '::ffff:192.168.1.5', 'fe80::1%eth0' -> an ipaddress object (IPv4 for a mapped address); None for anything else."""
+    import ipaddress
+    try: a = ipaddress.ip_address(str(ip or "").split("%")[0])
+    except ValueError: return None
+    return getattr(a, "ipv4_mapped", None) or a
+def ip_in(ip, nets):
+    import ipaddress
+    a = _ip(ip); return bool(a) and any(a.version == n.version and a in n for n in map(ipaddress.ip_network, nets))
+def home_writer(ip):
+    """#E: an address that may make changes on an open page (no password): home network, tailnet (100.64.0.0/10, not all of 100/8), this machine, the docker host."""
+    a = _ip(ip); return bool(a) and (ip_in(a, HOME_NETS) or bool(GATEWAY_IP and str(a) == GATEWAY_IP))
+def proxy_user(ip, headers):
+    """#E: the user a reverse proxy says it signed in (Remote-User, as Authelia or Authentik set it). Believed only with TRUST_PROXY_AUTH=1 and only from
+    a private or loopback address, where such a proxy sits: from anywhere else anyone can type that header."""
+    if not TRUST_PROXY_AUTH or not ip_in(ip, PROXY_NETS): return None
+    return (headers.get("Remote-User") or headers.get("X-Remote-User") or "").strip()[:80] or None
 def auth_conf(conn=None):
     """{"user","salt","hash","secret"} once a password is set (Setup page or AUTH_USER/AUTH_PASSWORD env); None = open page (LAN model)."""
     if AUTH["loaded"]: return AUTH["conf"]
@@ -239,7 +288,9 @@ def lock_drop(marker):
         try: os.remove(marker)
         except OSError: pass
 def lock_sweep():
-    """At start-up: markers this app left behind when it was stopped mean nothing any more."""
+    """At start-up: markers this app left behind when it was stopped mean nothing any more. A read-only copy (a staged update) never takes a
+    marker, and the folder it sees may be the running copy's (same name beside its own trash folder): it clears nothing."""
+    if READ_ONLY: return 0
     try: names = os.listdir(LOCK_DIR)
     except OSError: return 0
     n = 0
@@ -1014,17 +1065,42 @@ def sample_hash(path, chunk=4 << 20):
         for off in (0, max(0, size // 2 - chunk // 2), max(0, size - chunk)):
             fh.seek(off); h.update(fh.read(chunk))
     return h.hexdigest()
+def moved_with(dest, orig, logmap=None):
+    """#B: the sidecars that went to the trash in the same move as `dest`, as [(place in the trash, place in the library)].
+    Moves since #A are written in LOG.txt; for an older move: subtitle/info files beside it whose name continues its own (sidecar_names),
+    that nothing logged as moved on its own, stamped into the trash within two minutes of it. A sidecar itself comes back alone."""
+    logmap = trash_log() if logmap is None else logmap; e = logmap.get(dest)
+    if e and e["move"]:
+        if e["main"]: return []
+        return sorted((p, x["orig"]) for p, x in logmap.items() if x["move"] == e["move"] and x["main"] == dest)
+    d = os.path.dirname(dest)
+    try: names = os.listdir(d); t0 = os.stat(dest).st_mtime
+    except OSError: return []
+    out = []
+    for n in sidecar_names(names, os.path.basename(dest)):
+        p = os.path.join(d, n)
+        if p in logmap: continue
+        try:
+            if abs(os.stat(p).st_mtime - t0) <= 120: out.append((p, os.path.join(os.path.dirname(orig), n)))
+        except OSError: pass
+    return out
 def restore_file(dest, orig):
-    """Move a quarantined file (and sidecars) back to its original path."""
+    """Move a quarantined file back to its original path, with the sidecars that went to the trash in the same move (#B) and nothing else.
+    Never replaces a file in the library: the file itself refuses (FileExistsError); a sidecar whose place is taken again (a newer subtitle
+    arrived) stays in the trash, where Put back still reaches it. -> a sentence naming what stayed in the trash, '' when everything came back."""
     guard_write(f"restore {dest}")
-    if os.path.exists(orig): raise FileExistsError(orig)
-    os.makedirs(os.path.dirname(orig), exist_ok=True); os.rename(dest, orig)
-    stem = os.path.splitext(os.path.basename(dest))[0]
-    for n in os.listdir(os.path.dirname(dest)):
-        if n.startswith(stem + ".") and n != os.path.basename(dest):
-            try: os.rename(os.path.join(os.path.dirname(dest), n), os.path.join(os.path.dirname(orig), n))
-            except OSError: pass
-    with open(os.path.join(TRASH_DIR, "LOG.txt"), "a") as f: f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}\trestore\t{dest}\t->\t{orig}\n")
+    with _TRASH_GUARD:
+        if os.path.lexists(orig): raise FileExistsError(orig)
+        side = moved_with(dest, orig)
+        os.makedirs(os.path.dirname(orig), exist_ok=True); os.rename(dest, orig); back = [(dest, orig)]; kept = []
+        for sd, so in side:
+            if not os.path.isfile(sd): continue
+            if os.path.lexists(so): kept.append(os.path.basename(so)); continue
+            try: os.rename(sd, so); back.append((sd, so))
+            except OSError as e: log(f"restore: {sd} stays in the trash ({e!r})"); kept.append(os.path.basename(so))
+        ts = datetime.datetime.now().isoformat(timespec='seconds')
+        with open(os.path.join(TRASH_DIR, "LOG.txt"), "a", encoding="utf-8", errors="surrogateescape") as f: f.write("".join(f"{ts}\trestore\t{a}\t->\t{b}\n" for a, b in back))
+    return SAY_RESTORE_KEPT.format(names=", ".join(kept)) if kept else ""
 CHANGED_WORDS = {"fixdefaults": "set the default audio and subtitle tracks", "subtag": "labelled the subtitles", "fixtag": "labelled the audio", "remuxmkv": "rewrapped the file",
                  "fixheader": "repaired the time bar", "fixsync": "fixed the audio delay"}   # the kinds of change that rewrite bytes of a media file
 def note_changed(conn, path, kind, ts=None):
@@ -1070,7 +1146,7 @@ def reopen_restored(conn, apps, app, kind, pid, old_fid, orig, ts, started):
 def check_regrabs(conn, apps, items, found, started):
     """Close the loop on every pending re-grab: did the arr import a replacement, and is it actually better?
     found = {(app, fid): set(check codes)} from this run. Returns human lines for the notification."""
-    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code FROM regrab WHERE status='pending'").fetchall()
+    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
     if not rows: return []
     by_parent = {}
     for it in items: by_parent.setdefault((it["app"], it["parent_id"]), []).append(it)
@@ -1080,7 +1156,10 @@ def check_regrabs(conn, apps, items, found, started):
         for it in by_parent.get((app, pid), []):
             if kind == "movie" or (eps & set(it["ep_ids"])): cur = it; break
         status = note = None; norm = os.path.normpath(orig or "")
-        if cur and not cur.get("missing") and cur.get("path"):
+        if conn.execute("SELECT 1 FROM regrab WHERE orig_path=? AND id<? AND status='restored' AND checked_at>=?", (orig, rid, ts)).fetchone():
+            # #A: the same file was re-grabbed twice before anything was decided, and the older original is back already: that one wins
+            status, note = "restored", SAY_LATER_COPY
+        elif cur and not cur.get("missing") and cur.get("path"):
             same_path = os.path.normpath(cur["path"]) == norm
             trash_exists = bool(dest and os.path.isfile(dest))      # a restore moves the trash copy back, so if it is still there the arr imported something
             try: identical = trash_exists and os.path.getsize(dest) == (cur.get("disk_size") or -1)
@@ -1094,9 +1173,9 @@ def check_regrabs(conn, apps, items, found, started):
         if status is None and (started - ts) > wait * 86400:
             if dest and os.path.isfile(dest) and not os.path.exists(orig):
                 try:
-                    restore_file(dest, orig); conn.execute("DELETE FROM probe WHERE path=?", (orig,)); resc = rescan_for_path(apps, orig)
+                    left = restore_file(dest, orig); conn.execute("DELETE FROM probe WHERE path=?", (orig,)); resc = rescan_for_path(apps, orig)
                     back = reopen_restored(conn, apps, app, kind, pid, fid, orig, ts, started)
-                    status, note = "restored", f"nothing imported in {wait:g} days - original restored from the trash; {resc}" + (f"; {back} finding(s) back on the list" if back else "")
+                    status, note = "restored", f"nothing imported in {wait:g} days - original restored from the trash; {resc}" + (f"; {back} finding(s) back on the list" if back else "") + (f"; {left}" if left else "")
                 except Exception as e: status, note = "restore_failed", err_result(e)
             elif os.path.exists(orig): status, note = "restored", "original is back in place"
             else: status, note = "lost", "nothing imported and the quarantined copy is gone (purged or moved by hand)"
@@ -1440,8 +1519,19 @@ def check(it, bz_eps, bz_movs, profile=None, rt_profile=None):
             F("TRUEHD_ONLY", "low", f"only lossless audio ({', '.join(sorted({(s.get('profile') or s.get('codec_name') or '?') for s in a}))}) - no AC3/EAC3 fallback track, PS5/Shield transcode")
     return apply_device_profiles(out)
 
-def orphan_scan(items, roots):
-    """Walk the arr root folders for video files no arr manages."""
+TMP_KINDS_RE = re.compile(r"\.(?:remux|fixtag|fixheader|fixsync|subsync)\.tmp(\.[A-Za-z0-9]+)$")   # the new copy a repair writes beside the file before the swap
+def tmp_original(path):
+    """'Show.fixsync.tmp.mkv' -> 'Show.mkv': the file one of Auditarr's own repairs was making a new copy of; None for any other name.
+    A rewrap writes an .mkv from another container, so 'Show.remux.tmp.mkv' belongs to the 'Show.mp4' (or .avi ...) that is there."""
+    m = TMP_KINDS_RE.search(path or "")
+    if not m: return None
+    stem = path[:m.start()]; same = stem + m.group(1)
+    if m.group(0).startswith(".remux.") and not os.path.exists(same):
+        return next((stem + x for x in sorted(VIDEO_EXT) if os.path.exists(stem + x)), same)
+    return same
+def orphan_scan(items, roots, leftovers=None):
+    """Walk the arr root folders for video files no arr manages. A half-made copy of one of Auditarr's own repairs that sits beside its
+    original is not a video of the library (#J): it is left out and, when `leftovers` is a list, added to it for clean_leftovers()."""
     known = {os.path.normpath(it["path"]) for it in items if it.get("path")}; known_dirs = {}
     for it in items:   # only files that are really there can be a 'twin' - an arr entry whose file is gone is a stale record, not a duplicate
         if it.get("path") and not it.get("missing"): known_dirs.setdefault(os.path.dirname(os.path.normpath(it["path"])), []).append(os.path.basename(it["path"]).lower())
@@ -1458,6 +1548,9 @@ def orphan_scan(items, roots):
                     if ext not in VIDEO_EXT or f.startswith("."): continue
                     full = os.path.normpath(os.path.join(d, f)); n += 1
                     if full in known: continue
+                    if tmp_original(full) and os.path.exists(tmp_original(full)):
+                        if leftovers is not None: leftovers.append(full)
+                        continue
                     lf = f.lower()
                     if "-trailer" in lf or re.search(r"\b(trailer|featurette|deleted scene|behind the scenes)\b", lf): continue
                     try: size = os.path.getsize(full)
@@ -1469,6 +1562,30 @@ def orphan_scan(items, roots):
                         out.append((code, "low", full, f"{size/1e6:.0f} MB - the arr's record for this episode points at a file that is gone (re-grab in progress / import not finished); this is probably the replacement - leave it, the arr will adopt it on rescan")); continue
                     out.append((code, sev, full, f"{size/1e6:.0f} MB in {app} root {root} - not managed by any arr" + (" (same episode as a managed file)" if code == "DUPLICATE_VIDEO" else "")))
     log(f"orphan scan: {n} video files on disk, {len(out)} unmanaged"); return out
+
+def clean_leftovers(conn, paths, now=None):
+    """#J: half-made copies a repair left behind when it was stopped half-way (a restart during a remux). Only one that is older than
+    LOCK_STALE_H hours, whose original is still in place and that nobody is working on goes to the trash (kept like a duplicate, never
+    deleted here). A read-only copy leaves them alone. -> how many moved"""
+    if READ_ONLY:
+        if paths: log(f"read-only: {len(paths)} half-made cop{'y' if len(paths) == 1 else 'ies'} left where they are")
+        return 0
+    now = now or time.time(); n = 0
+    for p in paths:
+        orig = tmp_original(p)
+        try: age = now - os.stat(p).st_mtime
+        except OSError: continue
+        if not orig or not os.path.exists(orig) or age < LOCK_STALE_H * 3600: continue   # still being written, or the original is not there
+        mk = _lock_marker(orig)
+        with _LOCKS_GUARD: mine = bool(mk and _LOCKS.get(mk))
+        if mine or lock_holder(orig) or lock_holder(p): continue   # a repair (here or in Dedupearr) is working on that file right now
+        why = f"a half-made copy left behind by a repair that was stopped; {os.path.basename(orig)} itself is still in place"
+        try:
+            dest, moved = quarantine(conn, p, why, "dedupe"); n += 1
+            record_action(conn, "on", "leftover", "disk", p, os.path.basename(p), f"half-made copy, untouched for {age / 3600:.0f} hours", f"moved {len(moved)} file(s) to {dest}")
+        except Exception as e: record_action(conn, "on", "leftover", "disk", p, os.path.basename(p), "half-made copy", err_result(e))
+    if n: log(f"leftovers: {n} half-made cop{'y' if n == 1 else 'ies'} moved to the trash")
+    return n
 
 ARR_GAP = "the arr did not list this file"   # marker in the detail: no bulk Move to trash, Rescan in the arr comes first (#30)
 def arr_folder_of(path, folders=None):
@@ -1494,21 +1611,72 @@ def quarantine(conn, path, why, kind="regrab", sidecars=True):
     guard_write(f"move to trash {path}"); tok = lock_take(path, "moving it to the trash")
     try: return _quarantine(conn, path, why, kind, sidecars)
     finally: lock_drop(tok)
+SAY_RESTORE_KEPT = "{names} stayed in the trash because a newer file of that name is in the library now"   # plain sentences of the trash, linted in tests/plain_language.py
+SAY_LATER_COPY = "the file from before the first re-download was put back; this later copy stays in the trash until it is purged"
+SAY_PURGE_KEPT = "{n} file(s) stay in the trash while a re-download is still waiting: they come back if nothing arrives."
+MEDIA_ROOT = "/data"   # a trashed file keeps its path below this root, so its place in the library can be read from its place in the trash
+SIDECAR_EXT = SUB_EXT | {".nfo", ".jpg", ".png"}
+_TRASH_GUARD = threading.RLock()   # one move into or out of the trash at a time, so two moves can never pick the same free place
+def trash_rel(path):
+    """The path a file keeps inside the trash: below MEDIA_ROOT, or the whole path for a file outside it (never '..', which would leave the date folder)."""
+    rel = os.path.relpath(path, MEDIA_ROOT)
+    return path.lstrip(os.sep) if rel == os.pardir or rel.startswith(os.pardir + os.sep) else rel
+def is_trash_slot(name): return bool(re.fullmatch(r"\+\d+", name or ""))
+def _trash_place(kind, rel_dir, names):
+    """#A: the folder one move goes into. TRASH/<kind>/<today>/ for the first move of these names today, then TRASH/<kind>/<today>/+2/, +3/ ...
+    A move never lands on a file that is already in the trash: two fixes of one file on one day keep both earlier versions."""
+    day = os.path.join(TRASH_DIR, kind, datetime.date.today().isoformat())
+    for n in range(1, 10000):
+        d = os.path.join(day if n == 1 else os.path.join(day, f"+{n}"), rel_dir)
+        if not any(os.path.lexists(os.path.join(d, x)) for x in names): return d
+    raise RuntimeError("the trash has no free place left for this file today")
+def sidecar_names(names, base):
+    """The subtitle, info and picture files among `names` (one folder) that belong to the video `base`: their name continues the video's name,
+    unless it continues a longer video name in the same folder (Movie.2020.Extended.en.srt belongs to Movie.2020.Extended.mkv, not Movie.2020.mkv)."""
+    stem = os.path.splitext(base)[0]
+    longer = [os.path.splitext(n)[0] for n in names if n != base and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in VIDEO_EXT]
+    return sorted(n for n in names if n != base and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in SIDECAR_EXT and not any(n.startswith(v + ".") for v in longer))
+def _trash_log_line(ts, why, src, dst, move, main=None):
+    why = re.sub(r"[\t\r\n]+", " ", str(why))
+    return f"{ts}\t{why}\t{src}\t->\t{dst}\tmove={move}" + (f"\twith={main}" if main else "") + "\n"
+def trash_log():
+    """What LOG.txt says about each place in the trash: {dest: {ts, why, orig, move, main}}. The last line about a place wins; a restore
+    empties the place. 'move' ties the files of one move together; 'main' is set on a sidecar and names the file it went with.
+    Lines written before #A have no move id."""
+    out = {}
+    try: fh = open(os.path.join(TRASH_DIR, "LOG.txt"), encoding="utf-8", errors="surrogateescape")
+    except OSError: return out
+    with fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 5 or parts[3] != "->": continue
+            if parts[1] == "restore": out.pop(parts[2], None); continue   # '<ts> restore <trash place> -> <library path>'
+            extra = dict(x.split("=", 1) for x in parts[5:] if "=" in x)
+            out[parts[4]] = dict(ts=parts[0], why=parts[1], orig=parts[2], move=extra.get("move", ""), main=extra.get("with", ""))
+    return out
 def _quarantine(conn, path, why, kind, sidecars):
-    rel = os.path.relpath(path, "/data"); dest = os.path.join(TRASH_DIR, kind, datetime.date.today().isoformat(), rel)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    moved = []
-    d, base = os.path.split(path); stem = os.path.splitext(base)[0]
-    for n in os.listdir(d):
-        if n == base or (sidecars and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in SUB_EXT | {".nfo", ".jpg", ".png"}):
-            src = os.path.join(d, n); dst = os.path.join(os.path.dirname(dest), n)
-            try: os.rename(src, dst)
-            except OSError:
-                import shutil; shutil.move(src, dst)
+    d, base = os.path.split(path)
+    names = [base] + (sidecar_names(os.listdir(d), base) if sidecars else [])
+    with _TRASH_GUARD:
+        place = _trash_place(kind, os.path.dirname(trash_rel(path)), names); os.makedirs(place, exist_ok=True)
+        dest = os.path.join(place, base); move = os.urandom(6).hex(); moved = []
+        for n in names:   # the file itself first: if it cannot move, nothing has
+            src = os.path.join(d, n); dst = os.path.join(place, n)
+            try:
+                if os.path.lexists(dst): raise FileExistsError(dst)   # never replace anything already in the trash
+                try: os.rename(src, dst)
+                except OSError as e:
+                    if isinstance(e, FileNotFoundError) or os.path.lexists(dst): raise
+                    import shutil; shutil.move(src, dst)   # another disk: copy, then remove the original
+            except OSError as e:
+                if n == base: raise
+                log(f"trash: {n} stays where it is ({e!r})"); continue
             try: os.utime(dst, None)                       # stamp the quarantine time; purge must never see the original mtime
             except OSError: pass
             moved.append(n)
-    with open(os.path.join(TRASH_DIR, "LOG.txt"), "a") as f: f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}\t{why}\t{path}\t->\t{dest}\n")
+        ts = datetime.datetime.now().isoformat(timespec='seconds')
+        with open(os.path.join(TRASH_DIR, "LOG.txt"), "a", encoding="utf-8", errors="surrogateescape") as f:
+            f.write("".join(_trash_log_line(ts, why, os.path.join(d, n), os.path.join(place, n), move, None if n == base else dest) for n in moved))
     return dest, moved
 def backup_state(conn, keep=14):
     """Consistent nightly snapshot of state.db (+ ignore.txt) into /config/backups so the appdata backup grabs a clean copy."""
@@ -1521,9 +1689,21 @@ def backup_state(conn, keep=14):
             if os.path.exists(ig): os.remove(ig)
         return os.path.join(d, f"state-{stamp}.db")
     except Exception as e: log("backup:", repr(e)); return None
+def regrab_keeps(conn):
+    """#F: what a re-download that is still waiting needs from the trash: its original and the sidecars moved with it (normalised paths).
+    Neither the nightly purge nor 'Delete all now' removes these while it waits, whatever the retention says (the wait may be longer
+    than the retention); once the re-download is decided (replacement imported, original put back, given up) the retention applies again."""
+    keep = set(); logmap = trash_log()
+    for dest, orig in conn.execute("SELECT trash_dest, orig_path FROM regrab WHERE status='pending'").fetchall():
+        if not dest: continue
+        keep.add(os.path.normpath(dest)); keep.update(os.path.normpath(p) for p, _ in moved_with(dest, orig or "", logmap))
+        if not (logmap.get(dest) or {}).get("move"):   # a move from before #A: every sidecar beside it that continues its name (keeping too much is the safe side)
+            try: keep.update(os.path.normpath(os.path.join(os.path.dirname(dest), n)) for n in sidecar_names(os.listdir(os.path.dirname(dest)), os.path.basename(dest)))
+            except OSError: pass
+    return keep
 def purge_trash(conn):
     if not os.path.isdir(TRASH_DIR): return 0
-    today = datetime.date.today(); n = 0; freed = 0
+    today = datetime.date.today(); n = 0; freed = 0; keep = regrab_keeps(conn); kept = 0
     for d, dirs, files in os.walk(TRASH_DIR, topdown=False):
         parts = os.path.relpath(d, TRASH_DIR).split(os.sep)
         kind, day = (parts[0], parts[1]) if len(parts) > 1 and parts[0] in TRASH_KEEP else ("regrab", parts[0])   # legacy <date>/ dirs = 14 days
@@ -1532,6 +1712,9 @@ def purge_trash(conn):
         for f in files:
             p = os.path.join(d, f)
             if f == "LOG.txt": continue
+            if os.path.normpath(p) in keep: kept += 1; continue   # #F: a re-download still waits for it
+            try: guard_write(f"purge {p}")   # #D: a read-only copy deletes nothing (and counts the attempt)
+            except ReadOnly: return 0
             try:
                 st = os.stat(p)
                 if os.path.realpath(p).startswith(os.path.realpath(TRASH_DIR) + os.sep): os.remove(p); n += 1; freed += st.st_size
@@ -1539,7 +1722,8 @@ def purge_trash(conn):
         if d != TRASH_DIR and not os.listdir(d):
             try: os.rmdir(d)
             except OSError: pass
-    if n: record_action(conn, "on", "purge", "trash", TRASH_DIR, f"{n} files", f"past retention (dedupe {TRASH_DAYS_DEDUPE} d, regrab {TRASH_DAYS} d)", f"freed {freed/1e9:.1f} GB")
+    if kept: log(f"purge: kept {kept} file(s) a re-download still waits for")
+    if n: record_action(conn, "on", "purge", "trash", TRASH_DIR, f"{n} files", f"past retention (dedupe {TRASH_DAYS_DEDUPE} d, regrab {TRASH_DAYS} d)", f"freed {freed/1e9:.1f} GB" + (f"; kept {kept} file(s) a re-download still waits for" if kept else ""))
     return n
 def trash_stats():
     tot = 0; n = 0
@@ -1571,6 +1755,16 @@ def do_rescans(conn, apps, items):
         except Exception as e: record_action(conn, "on", "rescan", app, pid, it["title"], json.dumps(cmd), err_result(e))
     if len(targets) > ARR_RESCAN_MAX: log(f"rescan: {len(targets) - ARR_RESCAN_MAX} more deferred to next run")
     return done
+def twin_still_good(path):
+    """#H: the managed copy of a duplicate, checked again right before the duplicate goes to the trash (the list was read at the start of
+    the run, which can be hours earlier): still there, not empty, and readable with a picture. -> '' when it is, else why not."""
+    try: size = os.path.getsize(path)
+    except OSError: return "the managed copy is gone now"
+    if size <= 0: return "the managed copy is empty now"
+    try: ok, pr = ffprobe(path)
+    except Exception: ok, pr = False, {}
+    if not ok or not any(s.get("codec_type") == "video" for s in (pr or {}).get("streams", [])): return "the managed copy cannot be read now"
+    return ""
 def do_dedupe(conn, items, run_started):
     """Quarantine unmanaged duplicate video files that sit next to the arr-managed copy of the same episode."""
     mode = gate(cfg("DEDUPE", DEDUPE), "DEDUPE"); mx = int(cfg("DEDUPE_MAX", DEDUPE_MAX)); min_runs = int(cfg("DEDUPE_MIN_RUNS", DEDUPE_MIN_RUNS))
@@ -1595,6 +1789,8 @@ def do_dedupe(conn, items, run_started):
         plan = f"quarantine {os.path.basename(path)} ({dsize/1e6:.0f} MB); keeping managed {os.path.basename(twin['path'])} ({(twin.get('disk_size') or 0)/1e6:.0f} MB, {twin['app']} {twin['label']})"
         if mode == "dryrun": record_action(conn, "dryrun", "dedupe", "disk", fid, label, plan, "would move to trash"); done += 1; continue
         if lock_holder(path): skipped += 1; continue   # Dedupearr has the file right now: tomorrow night
+        bad = twin_still_good(twin["path"])
+        if bad: record_action(conn, mode, "dedupe", "disk", fid, label, plan, f"skipped: {bad} - the duplicate stays where it is"); skipped += 1; continue
         try:
             dest, moved = quarantine(conn, path, f"dedupe twin={twin['path']}", "dedupe"); queue_plex(path)
             record_action(conn, "on", "dedupe", "disk", fid, label, plan, f"moved {len(moved)} file(s) to {dest}"); done += 1
@@ -2123,10 +2319,13 @@ def run_once():
                     fresh[(app_, pid_)] = {os.path.normpath(r_.get("path") or "") for r_ in rows_}
                 except Exception: fresh[(app_, pid_)] = set()
             return os.path.normpath(full) in fresh[(app_, pid_)]
-        for code, sev, full, detail in orphan_scan(items, roots):
+        leftovers = []
+        for code, sev, full, detail in orphan_scan(items, roots, leftovers):
             if arr_has_now(full): log(f"orphan scan: {os.path.basename(full)[:70]} - the arr imported it while this run was going; not an orphan"); continue
             sev, detail = gap_detail(code, sev, full, detail)
             upsert("disk", int(hashlib.sha1(full.encode()).hexdigest()[:8], 16), code, sev, os.path.basename(full), full, detail)
+        try: clean_leftovers(conn, leftovers)
+        except Exception as e: note_error("leftover clean-up:", repr(e))
     # Plex reconciliation: files the arr has but Plex never indexed
     skip_codes = set(); plex_missing_dirs = []
     if setting("PLEX_CHECK") == "on" and plex_token():
@@ -4137,18 +4336,15 @@ def sub_worker(q=None):
             finally: conn.close()
             q.task_done()
 def trash_list():
-    out = []; logmap = {}
-    lp = os.path.join(TRASH_DIR, "LOG.txt")
-    if os.path.exists(lp):
-        for line in open(lp):
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) >= 5: logmap[parts[4]] = (parts[0], parts[1], parts[2])
+    out = []; logmap = trash_log()
     for d, _, files in os.walk(TRASH_DIR) if os.path.isdir(TRASH_DIR) else []:
         for fn in files:
             if fn == "LOG.txt": continue
             p = os.path.join(d, fn); parts = os.path.relpath(p, TRASH_DIR).split(os.sep)
             kind, day = (parts[0], parts[1]) if parts[0] in TRASH_KEEP else ("regrab", parts[0])
-            ts, why, orig = logmap.get(p, ("", "", os.path.join("/data", *parts[2:]) if parts[0] in TRASH_KEEP else os.path.join("/data", *parts[1:])))
+            rest = parts[2:] if parts[0] in TRASH_KEEP else parts[1:]
+            if len(rest) > 1 and is_trash_slot(rest[0]): rest = rest[1:]   # TRASH/<kind>/<day>/+2/...: a second move of the same name that day (#A)
+            e = logmap.get(p); ts, why, orig = (e["ts"], e["why"], e["orig"]) if e else ("", "", os.path.join(MEDIA_ROOT, *rest))
             try: size = os.path.getsize(p)
             except OSError: size = 0
             keep = TRASH_KEEP.get(kind, TRASH_DAYS)
@@ -4164,25 +4360,29 @@ def ui_restore(conn, body, actor):
     if not entry: return 404, {"error": "not in trash listing"}
     orig = entry["original"]
     if os.path.exists(orig): return 409, {"error": "a file already exists at the original path", "original": orig}
-    restore_file(dest, orig)
+    left = restore_file(dest, orig)
     conn.execute("DELETE FROM probe WHERE path=?", (orig,))
     conn.execute("UPDATE regrab SET status='restored', note=?, checked_at=? WHERE trash_dest=? AND status='pending'", (f"restored via UI by {actor}", time.time(), dest))
     resc = rescan_for_path(arr_apps(), orig) if entry["kind"] == "regrab" else "duplicate restored (arr not involved)"; plx = plex_refresh(orig)
-    record_action(conn, "on", "restore", entry["kind"], dest, os.path.basename(orig), f"restored by {actor}", f"{resc}; {plx}"); refresh_reports(conn)
-    return 200, {"ok": True, "original": orig, "rescan": f"{resc}; {plx}"}
+    record_action(conn, "on", "restore", entry["kind"], dest, os.path.basename(orig), f"restored by {actor}", f"{resc}; {plx}" + (f"; {left}" if left else "")); refresh_reports(conn)
+    return 200, {"ok": True, "original": orig, "rescan": f"{resc}; {plx}", "note": left}
 def ui_purge(conn, body, actor):
     kind = body.get("kind"); n = 0; freed = 0
     if kind not in TRASH_KEEP and kind != "all": return 400, {"error": "kind must be dedupe, regrab or all"}
+    guard_write(f"purge trash ({kind})")   # #D: a read-only copy never deletes from the trash
+    keep = regrab_keeps(conn); kept = 0
     for t in trash_list():
         if kind != "all" and t["kind"] != kind: continue
-        try: freed += t["size"]; os.remove(t["dest"]); n += 1
+        if os.path.normpath(t["dest"]) in keep: kept += 1; continue   # #F: a re-download still waits for it
+        try: os.remove(t["dest"]); n += 1; freed += t["size"]
         except OSError as e: log("purge:", e)
     for d, dirs, files in os.walk(TRASH_DIR, topdown=False):
         if d != TRASH_DIR and not os.listdir(d):
             try: os.rmdir(d)
             except OSError: pass
-    record_action(conn, "on", "purge", "trash", kind, f"{n} files", f"purge-now ({kind}) by {actor}", f"freed {freed/1e9:.1f} GB"); refresh_reports(conn)
-    return 200, {"ok": True, "deleted": n, "freed_gb": round(freed / 1e9, 1)}
+    note = SAY_PURGE_KEPT.format(n=kept) if kept else ""
+    record_action(conn, "on", "purge", "trash", kind, f"{n} files", f"purge-now ({kind}) by {actor}", f"freed {freed/1e9:.1f} GB" + (f"; kept {kept} file(s) a re-download still waits for" if kept else "")); refresh_reports(conn)
+    return 200, {"ok": True, "deleted": n, "freed_gb": round(freed / 1e9, 1), "kept": kept, "note": note}
 def reconcile_disk_findings(conn):
     n = 0
     for fid, path, code in conn.execute("SELECT id, path, check_code FROM finding WHERE resolved_at IS NULL AND app='disk'").fetchall():
@@ -4576,10 +4776,12 @@ class Handler(SimpleHTTPRequestHandler):
     def _json(self, code, obj):
         body = json.dumps(obj).encode(); self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def _actor(self):
-        """Writes are allowed from the LAN / tailnet / the docker host itself, or through NPM when Authelia has set Remote-User."""
-        ip = self.client_address[0]; user = self.headers.get("Remote-User") or self.headers.get("X-Remote-User")
+        """Who makes a change on an open page (no password): the home network, tailnet or docker host by address, or - with TRUST_PROXY_AUTH=1 - a user
+        a reverse proxy on a private address has signed in (Remote-User). None = not allowed. (#E: the header used to count from any address.)"""
+        ip = self.client_address[0]
         if SANDBOX: return f"visitor:{(self.headers.get('X-Forwarded-For') or ip).split(',')[0].strip()}"   # the playground: anyone may click; its locks and write budget do the guarding
-        if ip.startswith(("192.168.", "10.", "100.", "127.")) or ip == "::1" or ip == GATEWAY_IP: return user or f"lan:{ip}"
+        user = proxy_user(ip, self.headers)
+        if home_writer(ip): return user or f"lan:{ip}"
         if user: return f"{user}@{ip}"
         return None
     def _auth(self):
@@ -4591,7 +4793,8 @@ class Handler(SimpleHTTPRequestHandler):
         if u: return True, u[0], u[1]
         if ip in ("127.0.0.1", "::1"): return True, "local", "admin"
         if direct_local(ip, self.headers) and local_no_login(): return True, "lan", "admin"
-        if TRUST_PROXY_AUTH and (self.headers.get("Remote-User") or self.headers.get("X-Remote-User")): return True, self.headers.get("Remote-User") or self.headers.get("X-Remote-User"), "admin"
+        user = proxy_user(ip, self.headers)   # #E: TRUST_PROXY_AUTH=1 and a private address only
+        if user: return True, user, "admin"
         return False, None, None
     def _login_page(self, bad=False):
         body = LOGIN_HTML.replace("__ERR__", '<p class="err">Wrong user or password.</p>' if bad else "").encode()
@@ -4645,20 +4848,27 @@ class Handler(SimpleHTTPRequestHandler):
             c_ = db()
             try: return self._json(200, about_info(fetch="refresh=1" in self.path, refresh="refresh=1" in self.path, conn=c_))
             finally: c_.close()
+        if p in ("/run", "/api/selftest"):   # #C: these two start something that changes things (a run with its nightly fixes, the self-test's reversible writes): a change's rights, as POST
+            if cross_site(self.headers): log(f"refused {p} sent from another website ({self.headers.get('Origin') or self.headers.get('Referer') or self.headers.get('Sec-Fetch-Site')})"); return self._json(403, {"error": SAY_OTHER_SITE})
+            if role_ == "viewer": return self._json(403, {"error": "this account can look but not change anything"})
+            actor_ = (_u if _u not in (None, "local") else None) or self._actor()
+            if not actor_: return self._json(403, {"error": "writes allowed only from the LAN/tailnet or through the Authelia-protected hostname"})
+            if p == "/run": return self._run(role_, actor_)
         if p == "/api/selftest":
             threading.Thread(target=run_selftest, daemon=True).start(); return self._json(202, {"ok": True, "note": "self-test started; results in the header chip / History tab in ~1-2 min"})
         if p == "/api/trash": return self._json(200, {"items": trash_list(), "keep": TRASH_KEEP})
-        if p == "/run": return self._run()
         return super().do_GET()
-    def _run(self):
+    def _run(self, role="admin", actor=None):
         from urllib.parse import urlparse, parse_qs
         q = {k.upper(): v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         bad = [k for k in q if k not in OVERRIDABLE]
         if q and not ALLOW_RUN_OVERRIDES: return self._json(403, {"error": "overrides disabled"})
         if bad: return self._json(400, {"error": f"not overridable: {bad}", "allowed": sorted(OVERRIDABLE)})
+        if q and role != "admin": return self._json(403, {"error": "Only the main account can change the switches for one run."})   # #C
         if RUN_LOCK.locked(): return self._json(409, {"error": "An audit is already running. It finishes by itself; the Live tab shows how far it is."})
-        if q and not self._actor(): return self._json(403, {"error": "not allowed from here"})
-        OVR.clear(); OVR.update(q); log("run requested via /run with overrides", q, "by", self._actor())
+        actor = actor or self._actor()
+        if q and not actor: return self._json(403, {"error": "not allowed from here"})
+        OVR.clear(); OVR.update(q); log("run requested via /run with overrides", q, "by", actor)
         threading.Thread(target=guarded_run, daemon=True).start(); return self._json(202, {"ok": True, "overrides": q})
     def do_POST(self):
         _REQ.press = True
@@ -4681,6 +4891,9 @@ class Handler(SimpleHTTPRequestHandler):
             if not pid: return self._json(400, {"error": "no series/movie id in the payload"})
             threading.Thread(target=audit_one, args=(app, pid, path, ev.lower()), daemon=True).start()
             return self._json(202, {"ok": True, "note": "checking the new file in a few seconds"})
+        if cross_site(self.headers):   # #D: a hidden form or script on another website the browser visits, sending a change with this browser's sign-in or address
+            log(f"refused {p} sent from another website ({self.headers.get('Origin') or self.headers.get('Referer') or self.headers.get('Sec-Fetch-Site')})"); return self._json(403, {"error": SAY_OTHER_SITE})
+        if p not in ("/login", "/api/logout") and not sent_as_json(self.headers): return self._json(415, {"error": SAY_SEND_AS_PAGE})   # #D: the sign-in form is a form; Sign out has no body
         if p == "/login":
             from urllib.parse import parse_qs
             form = parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")); conf = auth_conf()
@@ -4701,7 +4914,7 @@ class Handler(SimpleHTTPRequestHandler):
         if SANDBOX and not sandbox_rate_ok(self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()): return self._json(429, {"error": "slow down - the playground allows 120 changes a minute per visitor"})
         try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except Exception: return self._json(400, {"error": "bad json"})
-        if p == "/run" or p == "/api/run": return self._run()
+        if p == "/run" or p == "/api/run": return self._run(role_, actor)
         conn = db()
         try:
             INFLIGHT["n"] += 1
@@ -4769,6 +4982,7 @@ class Handler(SimpleHTTPRequestHandler):
             elif p == "/api/whisper_progress":
                 GPU_PROGRESS[str(body.get("container") or "remote")[:40]] = {"lines": [str(l)[:400] for l in (body.get("lines") or [])][-10:], "ts": time.time()}; _WL["ts"] = 0; code, obj = 200, {"ok": True}
             else: code, obj = 404, {"error": "unknown endpoint"}
+        except ReadOnly: code, obj = 403, {"error": SAY_READ_ONLY}   # #D: was a 500 with the exception text
         except urllib.error.HTTPError as e:
             code, obj = 502, {"error": f"the arr answered HTTP {e.code} for {e.url.split('/api/v3/')[-1][:60]} - the file/episode may have changed since the last audit; run the audit again"}
             try: record_action(conn, "on", "ui-error", "api", p, body.get("id") or body.get("dest") or "", f"{body.get('action') or p} by {actor}", obj["error"])
@@ -4800,6 +5014,7 @@ def daemon():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html")
     if os.path.exists(src):
         import shutil; shutil.copy(src, os.path.join(REPORT_DIR, "ui.html"))
+    lock_sweep()   # markers left from before a restart mean nothing now; cleared before any worker, page press or run can take a fresh one (#I)
     try:
         c0 = db(); load_settings(c0); reconcile_disk_findings(c0); c0.close()
     except Exception as e: log("startup:", repr(e))
@@ -4817,7 +5032,6 @@ def daemon():
     if E("JOBS", "on") != "off": threading.Thread(target=_late_repairs, daemon=True).start()   # the staging copy never queues real work
     for q_ in (SUB_Q, VERIFY_Q, WHISPER_Q, FOLLOW_Q): threading.Thread(target=sub_worker, args=(q_,), daemon=True).start()
     threading.Thread(target=lambda: ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever(), daemon=True).start()
-    lock_sweep()   # markers left from before a restart mean nothing now
     try:
         c_ = db(); n_ = backfill_changed(c_); c_.close()
         if n_: log(f"changed-files list: {n_} files filled in from earlier records")

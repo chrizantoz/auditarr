@@ -328,6 +328,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "BAZARR_URL": ("url", "", "Bazarr address, e.g. http://192.168.1.10:6767"), "BAZARR_APIKEY": ("secret", "", "Bazarr API key (Settings > General); blank = env or the mounted config.yaml"),
  "DEDUPEARR_URL": ("url", "", "Dedupearr address, e.g. http://192.168.1.10:3092 (optional): its summary of the disk joins the daily phone message"), "DEDUPEARR_KEY": ("secret", "", "Dedupearr key (optional): only when Dedupearr asks for a sign-in. The same text as DIGEST_KEY on its container"),
  "PLEX_URL": ("url", "", "Plex address, e.g. http://192.168.1.10:32400"), "PLEX_TOKEN": ("secret", "", "Plex token (X-Plex-Token); blank = env or the mounted Preferences.xml"),
+ "HOOK_URL": ("url", "", "the address Sonarr and Radarr use to reach Auditarr for the import hook, e.g. http://192.168.1.10:3091 - one they can open directly, with no sign-in page in front (blank = http://HOST_IP:HTTP_PORT, else PUBLIC_URL)"),
  "DEVICES": ("csv", "", "players you own, comma list of keys (ps5, shield, lg-tv, ...): compatibility notes then name the affected player or disappear; blank = generic notes"),
  "DEDUPE": ("mode", "off", "quarantine unmanaged duplicate files next to the arr-managed copy"),
  "DEDUPE_MAX": ("int", "50", "max duplicates quarantined per run"), "DEDUPE_MIN_RUNS": ("int", "2", "a duplicate must be seen this many runs first"),
@@ -398,6 +399,9 @@ def validate_setting(name, value):
         try: float(value)
         except ValueError: raise ValueError(f"{name}: must be a number")
     if kind == "csv": value = ",".join(p.strip() for p in value.split(",") if p.strip()) or SETTABLE[name][1]
+    if name == "HOOK_URL":
+        value = value.rstrip("/")
+        if value and not re.fullmatch(r"https?://[^/\s?#]+(/[^\s?#]*)?", value): raise ValueError("HOOK_URL: an address like http://192.168.1.10:3091 (starting with http:// or https://)")
     if name == "DEVICES":
         unknown = [d for d in value.split(",") if d and d not in DEVICE_PROFILES]
         if unknown: raise ValueError(f"DEVICES: unknown player key(s) {unknown}; choose from {', '.join(DEVICE_PROFILES)}")
@@ -2821,15 +2825,62 @@ def hook_token(conn):
     r = conn.execute("SELECT v FROM kv WHERE k='webhook_token'").fetchone()
     if r: return r[0]
     import secrets; t = secrets.token_hex(16); conn.execute("INSERT OR REPLACE INTO kv VALUES('webhook_token',?)", (t,)); conn.commit(); return t
-def hook_url(app, conn): return f"{(E('PUBLIC_URL') or f'http://{HOST_IP}:{HTTP_PORT}').rstrip('/')}/webhook/{app}?token={hook_token(conn)}"
-def hook_status(conn):
-    """Does each arr have the Auditarr webhook connection, pointing at the right URL?"""
-    apps = arr_apps(); out = []
+def hook_base():
+    """The address Sonarr and Radarr use to reach Auditarr, and where it comes from: HOOK_URL (Setup or the container) > http://HOST_IP:HTTP_PORT
+    > PUBLIC_URL > as before. PUBLIC_URL comes last: it is the address people open, often behind a sign-in page the apps cannot pass."""
+    v = str(conn_value("HOOK_URL") or "").strip().rstrip("/")
+    if v: return v, "HOOK_URL"
+    if HOST_IP: return f"http://{HOST_IP}:{HTTP_PORT}", "HOST_IP"
+    if E("PUBLIC_URL"): return E("PUBLIC_URL").rstrip("/"), "PUBLIC_URL"
+    return f"http://{HOST_IP}:{HTTP_PORT}", "default"
+def hook_url(app, conn): return f"{hook_base()[0]}/webhook/{app}?token={hook_token(conn)}"
+HOOK_MARK = "auditarr"   # Auditarr's answer to a Test event names it, so the address check can tell it from a sign-in page or another app
+HOOK_REACH_TTL = 120; _HOOK_REACH = {}   # hook address -> (checked at, ok, reason): the Setup page stays fast
+HOOK_WHY = {
+    "redirect": "That address leads to a sign-in page (or somewhere else), so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "page": "That address answers with a web page (probably a sign-in page) instead of Auditarr, so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "signin": "That address asks for a sign-in, so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "other": "Something other than Auditarr answers at that address, so the apps' messages never arrive. Set the hook address to Auditarr's own address and port.",
+    "unreachable": "Auditarr could not reach that address itself, so the apps probably cannot either. Set the hook address to one they can reach directly.",
+}
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k): return None   # a redirect is the answer to look at, not one to follow
+def hook_reach(url, timeout=3):
+    """Does the address the apps use really reach Auditarr? Sends it a harmless Test event (what Sonarr's own Test button sends) and accepts only
+    Auditarr's own answer. A sign-in proxy in front answers with a redirect or a login page instead; Sonarr's Test passes on that (the login page
+    says 200), the Setup page said 'connected', and no import message ever arrived. Cached for two minutes per address. -> (ok, reason)"""
+    hit = _HOOK_REACH.get(url)
+    if hit and time.time() - hit[0] < HOOK_REACH_TTL: return hit[1], hit[2]
+    ok, why = _hook_reach(url, timeout); _HOOK_REACH[url] = (time.time(), ok, why); return ok, why
+def _hook_reach(url, timeout):
+    req = urllib.request.Request(url, data=json.dumps({"eventType": "Test"}).encode(), method="POST", headers={"Content-Type": "application/json", "User-Agent": "Auditarr hook check"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r: code, ctype, raw = r.status, r.headers.get("Content-Type") or "", r.read(65536)
+    except urllib.error.HTTPError as e:
+        code, ctype = e.code, (e.headers.get("Content-Type") if e.headers else "") or ""
+        try: raw = e.read(65536)
+        except Exception: raw = b""
+    except Exception: return False, HOOK_WHY["unreachable"]
+    try: j = json.loads(raw)
+    except Exception: j = None
+    if code == 200 and isinstance(j, dict) and j.get("hook") == HOOK_MARK: return True, ""
+    if 300 <= code < 400: return False, HOOK_WHY["redirect"]
+    if "html" in ctype.lower() or raw.lstrip()[:1] == b"<": return False, HOOK_WHY["page"]
+    if code in (401, 403, 407) and not isinstance(j, dict): return False, HOOK_WHY["signin"]
+    return False, HOOK_WHY["other"]
+def hook_address(conn):
+    """The hook address, where it comes from, the saved HOOK_URL (for the Setup field) and whether it really reaches Auditarr (ok None = not checked:
+    the playground's hooks are locked)."""
+    base, src = hook_base(); ok, why = (None, "") if SANDBOX else hook_reach(hook_url("sonarr", conn))
+    return dict(url=base, source=src, setting=str(conn_value("HOOK_URL") or ""), ok=ok, reason=why)
+def hook_status(conn, addr=None):
+    """Does each arr have the Auditarr webhook connection, pointing at the right address - and does that address really reach Auditarr?"""
+    apps = arr_apps(); out = []; reach = (addr or hook_address(conn))["ok"] if apps else None
     for app, (base, key, kind) in apps.items():
         try:
             mine = [n for n in api(base, key, "notification") or [] if (n.get("name") or "").lower() == "auditarr"]
-            url = next((f.get("value") for n in mine for f in n.get("fields", []) if f.get("name") == "url"), None)
-            out.append(dict(app=app, connected=bool(mine), url_ok=url == hook_url(app, conn), url=url, wants=hook_url(app, conn).split("?")[0]))
+            url = next((f.get("value") for n in mine for f in n.get("fields", []) if f.get("name") == "url"), None); same = url == hook_url(app, conn)
+            out.append(dict(app=app, connected=bool(mine), url_ok=same and reach is not False, same_address=same, reach=reach, url=(url or "").split("?")[0] or None, wants=hook_url(app, conn).split("?")[0]))   # the token stays out of the page
         except Exception as e: out.append(dict(app=app, connected=False, error=repr(e)[:120]))
     return out
 def ensure_hook(conn, app):
@@ -2845,7 +2896,9 @@ def ensure_hook(conn, app):
     if mine: body["id"] = mine[0]["id"]; r = api(base, key, f"notification/{mine[0]['id']}", "PUT", body); what = "updated"
     else: r = api(base, key, "notification", "POST", body); what = "created"
     record_action(conn, "on", "hook", app, (r or {}).get("id"), app, f"import hook {what}", url.split("?")[0])
-    return 200, {"ok": True, "what": what, "url": url.split("?")[0], "note": f"{app.capitalize()} now tells Auditarr about every import and upgrade; the new file is checked within a minute"}
+    _HOOK_REACH.pop(url, None); ok_, why_ = hook_reach(url)   # connected is not the same as arriving: say so now (freshly checked), not after weeks of silence
+    if not ok_: return 200, {"ok": True, "what": what, "url": url.split("?")[0], "reach": False, "note": f"{app.capitalize()} is connected, but its messages will not arrive yet. {why_}"}
+    return 200, {"ok": True, "what": what, "url": url.split("?")[0], "reach": True, "note": f"{app.capitalize()} now tells Auditarr about every import and upgrade; the new file is checked within a minute"}
 def whisper_followup(app, afid, path, label, minutes, since=0):
     """F14: a new download had no subtitles; Bazarr has had `minutes` to find some. If it still lists the item as wanted, make AI subtitles now instead of waiting for the nightly rule."""
     conn = db()
@@ -4890,7 +4943,7 @@ class Handler(SimpleHTTPRequestHandler):
             finally: c_.close()
         if p == "/api/hooks":
             c_ = db()
-            try: return self._json(200, {"hooks": hook_status(c_)})
+            try: addr_ = hook_address(c_); return self._json(200, {"hooks": hook_status(c_, addr_), "address": addr_})
             finally: c_.close()
         if p == "/api/plan":
             c_ = db()
@@ -4949,7 +5002,7 @@ class Handler(SimpleHTTPRequestHandler):
             try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except Exception: return self._json(400, {"error": "bad json"})
             app = p.split("/")[2] if len(p.split("/")) > 2 else "sonarr"; ev = body.get("eventType") or ""
-            if ev == "Test": return self._json(200, {"ok": True, "note": "Auditarr hears you"})
+            if ev == "Test": return self._json(200, {"ok": True, "hook": HOOK_MARK, "note": "Auditarr hears you"})   # the marker lets the Setup page tell Auditarr from a sign-in page
             if ev not in ("Download", "Upgrade"): return self._json(200, {"ok": True, "ignored": ev})
             pid = (body.get("series") or body.get("movie") or {}).get("id"); path = (body.get("episodeFile") or body.get("movieFile") or {}).get("path")
             if not pid: return self._json(400, {"error": "no series/movie id in the payload"})

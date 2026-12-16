@@ -143,7 +143,20 @@ check("import hook: Auditarr registers its webhook in Sonarr", s == 200 and hook
 s, j = api("/api/hooks"); check("hook status lists Sonarr as connected with the right address", s == 200 and any(h["app"] == "sonarr" and h.get("connected") and h.get("url_ok") for h in j.get("hooks", [])), j)
 tok = json.dumps(hooks_posted[0]["body"]).split("token=")[1].split('"')[0] if hooks_posted else ""
 s, j = api("/webhook/sonarr?token=nope", {"eventType": "Test"}); check("webhook rejects a wrong token", s == 403, s)
-s, j = api(f"/webhook/sonarr?token={tok}", {"eventType": "Test"}); check("webhook answers Sonarr's Test", s == 200 and j.get("ok"), j)
+s, j = api(f"/webhook/sonarr?token={tok}", {"eventType": "Test"}); check("webhook answers Sonarr's Test, naming itself (the Setup check looks for that)", s == 200 and j.get("ok") and j.get("hook") == "auditarr", j)
+# 2026-12-16: the hook address led to a sign-in page in front of Auditarr; Setup said "connected" for 17 days while no import message arrived.
+# Setup must check the address for real: only Auditarr's own answer counts, never a redirect, a login page or another app.
+s, j = api("/api/hooks"); check("hook address: the automatic one (HOST_IP and the port) really reaches Auditarr", s == 200 and (j.get("address") or {}).get("ok") is True and j["address"]["source"] == "HOST_IP", j.get("address"))
+for kind, why in (("redirect", "leads to a sign-in page"), ("page", "answers with a web page"), ("other", "Something other than Auditarr answers")):
+    s0, _ = api("/api/settings", {"set": {"HOOK_URL": f"{MURL}/signin/{kind}/"}}); s, j = api("/api/hooks"); a_ = j.get("address") or {}
+    check(f"hook address behind a sign-in proxy ({kind}): Setup says the messages do not arrive, and why", s0 == 200 and a_.get("ok") is False and why in (a_.get("reason") or "") and a_.get("source") == "HOOK_URL"
+          and a_.get("url") == f"{MURL}/signin/{kind}" and all(not h.get("url_ok") and h.get("reach") is False for h in j.get("hooks", [])), (s0, a_, j.get("hooks")))
+mock.calls.clear(); s, j = api("/api/hook_setup", {"app": "sonarr"}); put_ = [c for c in mock.calls if c["path"].startswith("/api/v3/notification") and c["method"] in ("PUT", "POST")]
+check("Connect uses the hook address from Setup, and warns at once that messages will not arrive", s == 200 and j.get("reach") is False and "will not arrive" in j.get("note", "") and put_ and f"{MURL}/signin/other/webhook/sonarr?token=" in json.dumps(put_[0]["body"]), (s, j, put_[:1]))
+s, j = api("/api/settings", {"set": {"HOOK_URL": "auditarr.example.com"}}); check("a hook address without http:// is refused in plain words", s == 400 and "http://" in j.get("error", ""), (s, j))
+api("/api/settings", {"reset": ["HOOK_URL"]}); mock.calls.clear(); s, j = api("/api/hook_setup", {"app": "sonarr"})
+s2, j2 = api("/api/hooks"); check("hook address cleared: back to the automatic one, connected and arriving", s == 200 and j.get("reach") is True and (j2.get("address") or {}).get("ok") is True
+                                  and any(h["app"] == "sonarr" and h.get("url_ok") for h in j2.get("hooks", [])), (j, j2.get("address"), j2.get("hooks")))
 make(W["files"][0]["path"], alang="fre")   # S01E01 just got 'upgraded' to a French release
 s, j = api(f"/webhook/sonarr?token={tok}", {"eventType": "Download", "series": {"id": 1}, "episodes": [{"id": 101}], "episodeFile": {"id": 11, "path": W["files"][0]["path"]}})
 check("webhook accepts an import event", s == 202, (s, j))

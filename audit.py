@@ -308,7 +308,7 @@ PLEX_URL = E("PLEX_URL", f"http://{HOST_IP}:32400" if HOST_IP else ""); PLEX_TOK
 PLEX_PATH_MAP = E("PLEX_PATH_MAP", "/data/media=/data")   # audit-side prefix = plex-side prefix, comma-separated pairs
 PLEX_REFRESH = E("PLEX_REFRESH", "on"); PLEX_CHECK = E("PLEX_CHECK", "on"); PLEX_MIN_AGE_H = float(E("PLEX_MIN_AGE_HOURS", "12")); PLEX_REFRESH_MAX = int(E("PLEX_REFRESH_MAX", "25"))
 REGRAB_WAIT_DAYS = float(E("REGRAB_WAIT_DAYS", "4")); STALE_HOURS = float(E("STALE_HOURS", "30"))
-SUBGEN_URLS = [u for u in E("SUBGEN_URLS", "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000").split(",") if u]   # router = desktop GPU first, shinra CPU as backup
+SUBGEN_URLS = [u for u in E("SUBGEN_URLS", "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000").split(",") if u]   # router = a GPU box first, the server's CPU as backup
 WHISPER_GPU_URL = E("WHISPER_GPU_URL", ""); WHISPER_GPU_NAME = E("WHISPER_GPU_NAME", "GPU transcriber"); WHISPER_CPU_NAME = E("WHISPER_CPU_NAME", "CPU transcriber")   # optional: a faster-whisper/subgen endpoint on a GPU box
 ENGINE_NAMES = {"subgen": WHISPER_CPU_NAME, "subgen-verify": "CPU · content-check clips", "subgen-gpu (desktop)": WHISPER_GPU_NAME}
 DOCKER_API = E("DOCKER_API", "http://dockersocket:2375")                      # wollomatic socket-proxy: GET /containers/(subgen|subgen-verify)/logs only
@@ -4842,8 +4842,9 @@ def whisper_live():
     if WHISPER_GPU_URL:
         try: urllib.request.urlopen(f"{WHISPER_GPU_URL.rstrip('/')}/status", timeout=2).read(); gpu_ok = True
         except Exception: gpu_ok = False
-    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME,
-                         note="desktop GPU online - new AI-subtitle jobs go there" if gpu_ok else "desktop offline - jobs fall back to shinra's CPU (about 5x slower)")
+    note = ((f"{WHISPER_GPU_NAME} is online - new AI-subtitle jobs go there" if gpu_ok else f"{WHISPER_GPU_NAME} is offline - jobs fall back to {WHISPER_CPU_NAME} (about 5x slower)")
+            if WHISPER_GPU_URL else f"AI subtitles are made by {WHISPER_CPU_NAME}")   # names come from the settings: never one person's server
+    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME, note=note)
     _WL.update(ts=time.time(), data=out); return out
 def health_info():
     """ok | running | stale | failed. Stale = last finished run older than STALE_HOURS (fresh containers get STALE_HOURS of grace)."""

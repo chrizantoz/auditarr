@@ -110,6 +110,7 @@ Out of the box the page is open to your local network (handy at home). On the **
 - **Nothing is deleted directly.** Files are moved to a Trash folder and only purged after a grace period: duplicates after 3 days (`TRASH_DAYS_DEDUPE`), re-downloads after 14 (`TRASH_DAYS`), archives after 30 (`TRASH_DAYS_ARCHIVE`). The **Trash tab restores anything with one click.**
 - **Repairs are lossless.** When it fixes a broken file header or audio that's out of sync, it rebuilds the file without re-encoding (a "remux") and verifies the new copy before the original is swapped out.
 - **Who can press the buttons:** the web UI only accepts changes from a private network, or from a user your reverse proxy has already logged in (Authelia-style `Remote-User`).
+- **Only its own page can make changes.** A change sent by another website open in the same browser is refused, and a change must arrive as `Content-Type: application/json`, the way the page sends it (scripts too). If your reverse proxy changes the host name on the way in, set `PUBLIC_URL` to the address you open the page at. A copy started with `READ_ONLY=1` changes nothing, the trash included.
 
 ## ⚙️ Settings
 

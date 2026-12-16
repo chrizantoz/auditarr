@@ -114,6 +114,7 @@ for key, title in re.findall(r"(\w+):\['[^']+','([^']*)'", m.group(1) if m else 
 lint("trash: a sidecar stayed in the trash", audit.SAY_RESTORE_KEPT.format(names="Show - S01E01.en.srt") + ".")
 lint("trash: a later copy of a re-downloaded file", audit.SAY_LATER_COPY[0].upper() + audit.SAY_LATER_COPY[1:] + ".")
 lint("trash: Delete all now kept files", audit.SAY_PURGE_KEPT.format(n=2))
+lint("refused: sent from another website", audit.SAY_OTHER_SITE); lint("refused: not sent the way the page sends it", audit.SAY_SEND_AS_PAGE); lint("refused: read-only copy", audit.SAY_READ_ONLY)
 
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

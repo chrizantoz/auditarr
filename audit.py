@@ -104,6 +104,35 @@ def direct_local(ip, headers):
     except ValueError: return False
     if getattr(a, "ipv4_mapped", None): a = a.ipv4_mapped
     return a.is_private or a.is_loopback or (a.version == 4 and a in ipaddress.ip_network("100.64.0.0/10"))
+SAY_OTHER_SITE = "Auditarr takes changes only from its own page, not from another website."   # plain sentences of the request checks, linted in tests/plain_language.py
+SAY_SEND_AS_PAGE = "Auditarr takes changes only in the form its own page sends them."
+SAY_READ_ONLY = "This copy of Auditarr is set to read-only, so it changes nothing."
+def _site(netloc):
+    """'Box.lan:3091' -> 'box.lan:3091', 'example.com:443' -> 'example.com' (the usual web ports are left out on both sides); None if unreadable."""
+    from urllib.parse import urlsplit
+    try: u = urlsplit("//" + (netloc or "").strip()); host, port = (u.hostname or ""), u.port
+    except ValueError: return None
+    return (host + (f":{port}" if port not in (None, 80, 443) else "")) if host else None
+def cross_site(headers):
+    """#D: True when the browser says another website's page sent this request (a hidden form or script on a page you visit). Browsers say
+    so in Sec-Fetch-Site; older ones only in Origin/Referer, which must then name this page's own address (the Host the browser used, the
+    host a reverse proxy passes on, or PUBLIC_URL). A request without any of these browser headers (a script, curl, the stack test) is not
+    refused here: the sign-in and the content-type rule still apply to it."""
+    fs = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if fs in ("same-origin", "none"): return False   # the page itself, or an address typed or bookmarked in the browser
+    if fs == "cross-site": return True
+    src = (headers.get("Origin") or "").strip() or (headers.get("Referer") or "").strip()
+    if not src: return bool(fs)   # 'same-site' (another page of the same domain) must show where it came from
+    from urllib.parse import urlsplit
+    try: u = urlsplit(src)
+    except ValueError: return True
+    if u.scheme not in ("http", "https") or not u.netloc: return True   # includes Origin: null (a sandboxed frame, a file, a redirect)
+    ours = {_site(headers.get("Host"))} | {_site(h) for h in (headers.get("X-Forwarded-Host") or "").split(",")} | {_site(urlsplit(E("PUBLIC_URL") or "").netloc)}
+    ours.discard(None); return _site(u.netloc) not in ours
+def sent_as_json(headers):
+    """#D: the page sends every change as application/json. A plain form or text body is what another site can send without asking the
+    browser first, so a change in any other form is refused."""
+    return (headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json"
 def auth_conf(conn=None):
     """{"user","salt","hash","secret"} once a password is set (Setup page or AUTH_USER/AUTH_PASSWORD env); None = open page (LAN model)."""
     if AUTH["loaded"]: return AUTH["conf"]
@@ -1656,6 +1685,8 @@ def purge_trash(conn):
             p = os.path.join(d, f)
             if f == "LOG.txt": continue
             if os.path.normpath(p) in keep: kept += 1; continue   # #F: a re-download still waits for it
+            try: guard_write(f"purge {p}")   # #D: a read-only copy deletes nothing (and counts the attempt)
+            except ReadOnly: return 0
             try:
                 st = os.stat(p)
                 if os.path.realpath(p).startswith(os.path.realpath(TRASH_DIR) + os.sep): os.remove(p); n += 1; freed += st.st_size
@@ -4310,6 +4341,7 @@ def ui_restore(conn, body, actor):
 def ui_purge(conn, body, actor):
     kind = body.get("kind"); n = 0; freed = 0
     if kind not in TRASH_KEEP and kind != "all": return 400, {"error": "kind must be dedupe, regrab or all"}
+    guard_write(f"purge trash ({kind})")   # #D: a read-only copy never deletes from the trash
     keep = regrab_keeps(conn); kept = 0
     for t in trash_list():
         if kind != "all" and t["kind"] != kind: continue
@@ -4786,6 +4818,7 @@ class Handler(SimpleHTTPRequestHandler):
             try: return self._json(200, about_info(fetch="refresh=1" in self.path, refresh="refresh=1" in self.path, conn=c_))
             finally: c_.close()
         if p in ("/run", "/api/selftest"):   # #C: these two start something that changes things (a run with its nightly fixes, the self-test's reversible writes): a change's rights, as POST
+            if cross_site(self.headers): log(f"refused {p} sent from another website ({self.headers.get('Origin') or self.headers.get('Referer') or self.headers.get('Sec-Fetch-Site')})"); return self._json(403, {"error": SAY_OTHER_SITE})
             if role_ == "viewer": return self._json(403, {"error": "this account can look but not change anything"})
             actor_ = (_u if _u not in (None, "local") else None) or self._actor()
             if not actor_: return self._json(403, {"error": "writes allowed only from the LAN/tailnet or through the Authelia-protected hostname"})
@@ -4827,6 +4860,9 @@ class Handler(SimpleHTTPRequestHandler):
             if not pid: return self._json(400, {"error": "no series/movie id in the payload"})
             threading.Thread(target=audit_one, args=(app, pid, path, ev.lower()), daemon=True).start()
             return self._json(202, {"ok": True, "note": "checking the new file in a few seconds"})
+        if cross_site(self.headers):   # #D: a hidden form or script on another website the browser visits, sending a change with this browser's sign-in or address
+            log(f"refused {p} sent from another website ({self.headers.get('Origin') or self.headers.get('Referer') or self.headers.get('Sec-Fetch-Site')})"); return self._json(403, {"error": SAY_OTHER_SITE})
+        if p not in ("/login", "/api/logout") and not sent_as_json(self.headers): return self._json(415, {"error": SAY_SEND_AS_PAGE})   # #D: the sign-in form is a form; Sign out has no body
         if p == "/login":
             from urllib.parse import parse_qs
             form = parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")); conf = auth_conf()
@@ -4915,6 +4951,7 @@ class Handler(SimpleHTTPRequestHandler):
             elif p == "/api/whisper_progress":
                 GPU_PROGRESS[str(body.get("container") or "remote")[:40]] = {"lines": [str(l)[:400] for l in (body.get("lines") or [])][-10:], "ts": time.time()}; _WL["ts"] = 0; code, obj = 200, {"ok": True}
             else: code, obj = 404, {"error": "unknown endpoint"}
+        except ReadOnly: code, obj = 403, {"error": SAY_READ_ONLY}   # #D: was a 500 with the exception text
         except urllib.error.HTTPError as e:
             code, obj = 502, {"error": f"the arr answered HTTP {e.code} for {e.url.split('/api/v3/')[-1][:60]} - the file/episode may have changed since the last audit; run the audit again"}
             try: record_action(conn, "on", "ui-error", "api", p, body.get("id") or body.get("dest") or "", f"{body.get('action') or p} by {actor}", obj["error"])

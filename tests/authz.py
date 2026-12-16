@@ -123,5 +123,45 @@ st_, j_, go_ = call("GET", "/api/selftest", ip="8.8.8.8"); check("C: open page: 
 st_, j_, go_ = call("GET", "/run?DEDUPE=dryrun", ip="192.168.1.20"); check("C: open page: the home network still may, switches included", st_ == 202 and go_ == [{"DEDUPE": "dryrun"}], (st_, j_, go_))
 audit.AUTH["conf"] = conf
 
+# D: no protection against another website: on a read-only copy with no password, a text/plain POST to /api/purge sent by a page on
+# evil.example (Origin: http://evil.example) answered 200 and deleted a file from the trash; the purge never asked guard_write.
+TR = os.path.join(os.environ["CONFIG_DIR"], "trash"); real_trash = audit.TRASH_DIR; audit.TRASH_DIR = TR
+def trashed(name="Old.Movie.2019.mkv"):
+    d_ = os.path.join(TR, "dedupe", "2026-01-01", "media", "movies"); os.makedirs(d_, exist_ok=True); f_ = os.path.join(d_, name)
+    open(f_, "w").write("x"); return f_
+audit.AUTH["conf"] = None; audit.READ_ONLY = True; audit.WRITE_LEDGER.clear(); t1 = trashed()
+EVIL = {"Origin": "http://evil.example"}; host_ = f"127.0.0.1:{srv.server_address[1]}"
+st_, j_, _ = call("POST", "/api/purge", '{"kind": "all"}', {"Content-Type": "text/plain", **EVIL})
+check("D: the reviewer's request (text/plain from another website, read-only, no password) is refused and deletes nothing", st_ == 403 and os.path.exists(t1) and j_.get("error") == audit.SAY_OTHER_SITE, (st_, j_))
+st_, j_, _ = call("POST", "/api/purge", '{"kind": "all"}', {"Content-Type": "text/plain"})
+check("D: a change not sent the way the page sends it (text/plain) is refused", st_ == 415 and os.path.exists(t1) and j_.get("error") == audit.SAY_SEND_AS_PAGE, (st_, j_))
+st_, j_, _ = call("POST", "/api/purge", '{"kind": "all"}', {"Content-Type": "application/x-www-form-urlencoded"})
+check("D: ...and so is a plain form", st_ == 415 and os.path.exists(t1), (st_, j_))
+st_, j_, _ = call("POST", "/api/purge", '{"kind": "all"}', JSON)
+check("D: read-only: even the page's own Delete all now deletes nothing, says so plainly, and counts the attempt", st_ == 403 and os.path.exists(t1) and j_.get("error") == audit.SAY_READ_ONLY
+      and any("purge trash" in w for _, w in audit.WRITE_LEDGER), (st_, j_, audit.WRITE_LEDGER))
+audit.WRITE_LEDGER.clear(); real_keep = dict(audit.TRASH_KEEP); audit.TRASH_KEEP.update({k: 0 for k in audit.TRASH_KEEP})
+check("D: read-only: the nightly purge deletes nothing either, and counts the attempt", audit.purge_trash(conn) == 0 and os.path.exists(t1) and len(audit.WRITE_LEDGER) == 1, audit.WRITE_LEDGER)
+audit.READ_ONLY = False; audit.TRASH_KEEP.clear(); audit.TRASH_KEEP.update(real_keep)
+for name_, hdr_ in (("a website (Origin)", EVIL), ("a website (only a Referer)", {"Referer": "http://evil.example/page.html"}), ("a browser that says cross-site", {"Sec-Fetch-Site": "cross-site", "Origin": f"http://{host_}"}),
+                    ("a sandboxed frame or a file (Origin: null)", {"Origin": "null"}), ("the same machine on another port", {"Origin": "http://127.0.0.1:1"}),
+                    ("another page of the same domain that hides where it came from", {"Sec-Fetch-Site": "same-site"})):
+    st_, j_, _ = call("POST", "/api/purge", '{"kind": "all"}', {**JSON, **hdr_})
+    check(f"D: a change sent by {name_} is refused, even as JSON", st_ == 403 and os.path.exists(t1) and j_.get("error") == audit.SAY_OTHER_SITE, (st_, j_))
+os.environ["PUBLIC_URL"] = "https://audit.example.org"
+for name_, hdr_ in (("the page itself (the browser says same-origin)", {"Sec-Fetch-Site": "same-origin", "Origin": f"http://{host_}"}), ("the page, older browser (Origin is this address)", {"Origin": f"http://{host_}"}),
+                    ("the page, older browser (only a Referer)", {"Referer": f"http://{host_}/"}), ("the page behind a proxy that passes the host on", {"Origin": "https://audit.example.net", "X-Forwarded-Host": "audit.example.net"}),
+                    ("the page behind a proxy that rewrites the host (PUBLIC_URL)", {"Origin": "https://audit.example.org"}), ("a script or curl (no browser headers)", {})):
+    t_ = trashed(); st_, j_, _ = call("POST", "/api/purge", '{"kind": "dedupe"}', {**JSON, **hdr_})
+    check(f"D: {name_} still empties the trash", st_ == 200 and j_.get("deleted") and not os.path.exists(t_), (st_, j_))
+os.environ.pop("PUBLIC_URL")
+st_, j_, _ = call("POST", "/api/logout", None, {}); check("D: Sign out still works with no body", st_ == 200, (st_, j_))
+st_, j_, _ = call("POST", "/login", "user=a&password=b", {"Content-Type": "application/x-www-form-urlencoded", **EVIL}); check("D: another website cannot sign this browser in to an account of its choosing", st_ == 403, st_)
+st_, j_, _ = call("POST", "/webhook/sonarr?token=wrong", "{}", {}); check("D: the arrs' import hook is judged by its token, as before", st_ == 403 and "token" in j_.get("error", ""), (st_, j_))
+st_, j_, go_ = call("GET", "/run?DEDUPE=on", headers={"Sec-Fetch-Site": "cross-site"}); check("D: another website cannot start a run (an image or link pointing at /run)", st_ == 403 and not go_, (st_, j_, go_))
+st_, j_, go_ = call("GET", "/api/selftest", headers={"Referer": "http://evil.example/"}); check("D: ...nor the self-test", st_ == 403 and not go_, (st_, j_, go_))
+st_, j_, go_ = call("GET", "/run", headers={"Sec-Fetch-Site": "none"}); check("D: /run typed into the address bar still starts a run", st_ == 202 and go_ == [{}], (st_, j_, go_))
+audit.TRASH_DIR = real_trash; audit.AUTH["conf"] = conf
+
 audit.guarded_run, audit.run_selftest = real_run, real_selftest; srv.shutdown()
 conn.close(); bad_n = results.count(False); print(f"\n{len(results) - bad_n} passed, {bad_n} failed"); sys.exit(1 if bad_n else 0)

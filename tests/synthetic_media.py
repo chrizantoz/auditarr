@@ -122,6 +122,37 @@ except audit.ReadOnly: check("READ_ONLY still allows GET", False, "GET refused")
 except Exception: check("READ_ONLY still allows GET", True)
 audit.READ_ONLY = False
 
+# ---- default tracks (2026-12-16): the probe must read each track's flags. It asked for them the wrong way, every track looked flagless,
+#      and the night rewrote thousands of files whose defaults were already right - including files a download client was still seeding.
+pr0 = audit.ffprobe(ok_path)[1]
+check("the probe reads every track's flags (default, forced, cover picture)", bool(pr0.get("streams")) and all(isinstance(s.get("disposition"), dict) and {"default", "forced", "attached_pic"} <= set(s["disposition"]) for s in pr0["streams"]),
+      [s.get("disposition") for s in pr0.get("streams", [])])
+if shutil.which("mkvmerge") and shutil.which("mkvpropedit"):
+    import hashlib, subprocess
+    def digest(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
+    srt = os.path.join(TMP, "talk.srt"); open(srt, "w").write("".join(f"{i}\n00:00:{2 * i:02d},000 --> 00:00:{2 * i + 1:02d},500\nyou know what I think about that, and it's right there\n\n" for i in range(1, 12)))
+    def two_audio(name, sub_lang="eng"):   # an English show: English + French audio and one text subtitle track
+        a_ = _make(os.path.join(TMP, name + ".a.mkv"), alang="eng"); b_ = _make(os.path.join(TMP, name + ".b.mkv"), alang="fre"); out = os.path.join(MEDIA, name)
+        subprocess.run(["mkvmerge", "-q", "-o", out, a_, "-D", b_, "--language", f"0:{sub_lang}", srt], check=True, capture_output=True); os.remove(a_); os.remove(b_); return out
+    def set_flags(p, a1, a2, s1): subprocess.run(["mkvpropedit", "-q", p, "--edit", "track:a1", "--set", f"flag-default={a1}", "--edit", "track:a2", "--set", f"flag-default={a2}", "--edit", "track:s1", "--set", f"flag-default={s1}"], check=True, capture_output=True)
+    def flags(p): return [(s["codec_type"][0], s["disposition"]["default"]) for s in audit.ffprobe(p)[1]["streams"] if s["codec_type"] in ("audio", "subtitle")]
+    conn = audit.db(); audit.SETTINGS.update(TRACK_PREFS="on", SUBTAG="on")
+    def note_of(p): return (conn.execute("SELECT note FROM trackprefs WHERE path=?", (p,)).fetchone() or [None])[0]
+
+    right = two_audio("alpha.show.s01e01.defaults-right.mkv"); set_flags(right, 1, 0, 1); d0 = digest(right); it = item(right)
+    check("default tracks already right: nothing is planned", audit.plan_defaults(it) is None, audit.plan_defaults(it))
+    audit.do_track_prefs(conn, [it]); check("default tracks already right: the night writes nothing", digest(right) == d0 and note_of(right) == "ok", note_of(right))
+    wrong = two_audio("alpha.show.s01e01.defaults-wrong.mkv"); set_flags(wrong, 0, 1, 0); it = item(wrong)
+    check("French marked default on an English show: the plan says English", (audit.plan_defaults(it) or (None, None))[:2] == (1, 1), audit.plan_defaults(it))
+    audit.do_track_prefs(conn, [it]); check("...and the night sets it", flags(wrong) == [("a", 1), ("a", 0), ("s", 1)], flags(wrong))
+    blind = two_audio("alpha.show.s01e01.defaults-unknown.mkv"); set_flags(blind, 0, 1, 0); it = item(blind); d0 = digest(blind)
+    for s in it["probe"]["streams"]: s.pop("disposition", None)   # a probe from before the flags were read
+    check("flags unknown (an old probe): nothing is planned", audit.plan_defaults(it) is None, audit.plan_defaults(it))
+    audit.do_track_prefs(conn, [it]); check("flags unknown: no write, and the file is not marked done (decided once the probe is fresh)", digest(blind) == d0 and note_of(blind) is None, note_of(blind))
+
+    conn.close()
+else: print("SKIP default tracks (no mkvtoolnix)")
+
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed  ({TMP})")
 json.dump([dict(name=n, ok=o, info=i) for n, o, i in results], open(os.path.join(TMP, "synthetic.json"), "w"), indent=1)

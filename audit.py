@@ -51,7 +51,7 @@ DB_PATH      = os.path.join(CONFIG_DIR, "state.db"); IGNORE_FILE = os.path.join(
 ARR_DIR      = E("ARR_CONFIG_DIR", "/arr")
 HOST_IP      = E("HOST_IP", "")   # the docker host where the arrs answer; blank = every address must be given explicitly (Setup tab or *_URL env)
 PREF_AUDIO   = set(E("PREFERRED_AUDIO", "eng").split(",")); PREF_SUBS = set(E("PREFERRED_SUBS", "eng").split(","))
-PROBE_WORKERS= int(E("PROBE_WORKERS", "4")); PROBE_MAX = int(E("PROBE_MAX", "20000")); PROBE_VERSION = 2
+PROBE_WORKERS= int(E("PROBE_WORKERS", "4")); PROBE_MAX = int(E("PROBE_MAX", "20000")); PROBE_VERSION = 3   # 3: the track flags (default, forced, cover picture) are really read
 RUN_AT       = E("RUN_AT", "05:00"); HTTP_PORT = int(E("HTTP_PORT", "3091"))
 NTFY_URL     = E("NTFY_URL", ""); NTFY_TOKEN_FILE = E("NTFY_TOKEN_FILE", ""); NTFY_MIN_SEV = E("NTFY_MIN_SEVERITY", "medium")
 REPORT_URL   = E("REPORT_URL", f"http://{HOST_IP}:{HTTP_PORT}/latest.html")
@@ -1191,7 +1191,8 @@ def record_action(conn, mode, kind, app, target, label, detail, result):
 
 # ---------- ffprobe ----------
 PROBE_ENTRIES = ("format=duration,size,format_name:format_tags=title:"
-    "stream=index,codec_type,codec_name,profile,pix_fmt,color_transfer,field_order,start_time,width,height,channels,disposition:"
+    "stream=index,codec_type,codec_name,profile,pix_fmt,color_transfer,field_order,start_time,width,height,channels:"
+    "stream_disposition=default,forced,hearing_impaired,attached_pic,comment,visual_impaired:"   # a section of its own: 'disposition' inside stream= returns no flags at all (ffmpeg 7 and later)
     "stream_tags=language,title:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id")
 def ffprobe(path):
     try: p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", path], capture_output=True, text=True, timeout=120)
@@ -1980,11 +1981,18 @@ def wanted_langs(it):
 def _sub_rank(st):
     t = ((st.get("tags") or {}).get("title") or "").lower(); d = st.get("disposition") or {}
     return (1 if (d.get("forced") or "forced" in t or "sign" in t or "song" in t) else 0) + (1 if ("sdh" in t or "cc" in t or d.get("hearing_impaired")) else 0) + (1 if "weeb" in t or "honorific" in t else 0)
+def flags_known(streams):
+    """True when the probe says, for every one of these tracks, which flags it carries (default, forced...). Until 2026-12-16 the probe asked for them
+    the wrong way and every track looked flagless, so the night rewrote thousands of files whose default tracks were already right.
+    A track whose flags are unknown must never lead to a write."""
+    return all(isinstance(st.get("disposition"), dict) and "default" in st["disposition"] for st in streams)
 def plan_defaults(it):
-    """Which audio/subtitle track should be default. Returns (audio_pos, sub_pos, reason) with 1-based positions among audio / subtitle tracks, or None."""
+    """Which audio/subtitle track should be default. Returns (audio_pos, sub_pos, reason) with 1-based positions among audio / subtitle tracks, or None.
+    None as well when the probe does not say which tracks are default now (an old cached probe): nothing is planned on a guess."""
     pr = it.get("probe") or {}
     if not it.get("probe_ok") or not pr: return None
     a = [st for st in pr.get("streams", []) if st.get("codec_type") == "audio"]; subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle"]
+    if not flags_known(a + subs): return None
     want_a, want_s = wanted_langs(it)
     ap = None
     for w in want_a:
@@ -2032,6 +2040,7 @@ def do_track_prefs(conn, items):
         if lock_holder(pth): continue   # Dedupearr has the file right now: tomorrow night
         if not is_matroska(it):   # an MP4 saved with a .mkv name: mkvpropedit cannot edit it, so remember and skip instead of failing every night
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "skipped: MP4 inside a .mkv name")); continue
+        if not flags_known([st for st in (it.get("probe") or {}).get("streams", []) if st.get("codec_type") in ("audio", "subtitle")]): continue   # probed before the flags were read: decide on a later night, never on a guess
         plan = plan_defaults(it)
         if not plan:
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "ok")); continue

@@ -12,6 +12,7 @@ MUTANTS = [   # (name, exact text in audit.py, replacement that silently breaks 
     ("AUDIO_OFFSET threshold too high", "if off > 1.5:", "if off > 1500:"),
     ("duplicate detection off", 'code, sev = "DUPLICATE_VIDEO", "medium"', 'code, sev = "ORPHAN_FILE", "medium"'),
     ("read-only guard disabled", "    if not READ_ONLY: return\n    WRITE_LEDGER.append", "    if True: return\n    WRITE_LEDGER.append"),
+    ("track flags not read", '"stream_disposition=default,forced,hearing_impaired,attached_pic,comment,visual_impaired:"', '""'),   # 2026-12-16: every track looked flagless
 ]
 MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caught by its own suite (4th field; the default is synthetic_media.py)
     ("a second trash move lands on the first", 'd = os.path.join(day if n == 1 else os.path.join(day, f"+{n}"), rel_dir)', "d = os.path.join(day, rel_dir)", "regressions.py"),

@@ -4,14 +4,36 @@ Where Auditarr is heading. Each line starts with its status: 🟢 **done** and i
 
 The current focus: make the app **trustworthy to run** (a real test harness) and **easy to read** for someone who isn't a developer.
 
-## 📍 Where we are (2026-11-18)
+## 📍 Where we are (2026-12-16)
 
-- **Auditarr is in beta and runs nightly** on the owner's library: the checks, the fixes, the subtitles pipeline, the daily phone message and staged updates are all live.
-- **Newest:** the fourth layer of test bots is complete (Q35 to Q39): every tab photographed at phone and desktop width, sign-in and the read-only account in a real browser, a phone persona, error-path personas and a page left open through audits in the staged update. On their first runs they found six bugs, all fixed: a page left open never showed the nightly results, failed jobs showed Python errors, a Bazarr search with Bazarr off looked fine, an AI-subtitle failure never reached Needs you, a signed-out browser showed a kept page, and the read-only form asked for a password in another box.
-- **Dedupearr**, the companion app, has its fixes live and is counting 30 clean nights before its install phase (see N2 below and its own roadmap).
-- **Also new:** quiet hours for heavy jobs (F21) and Find my apps telling Sportarr from Sonarr (#25).
-- **Also new:** stuck downloads become findings with a **Take off the queue** button that never deletes anything from the download client (F16, #20).
-- **Next here:** the first 🔴 in each list below.
+- **Auditarr is in beta and runs nightly** on the owner's library: checks, fixes, AI subtitles, the daily phone message and staged updates are all live. Community Apps listing live since 2026-11-11.
+- **2026-12-16 health check** (below): a full read of both apps, live and in the code, found one serious bug: the nightly default-track fix had been rewriting files every night, including files a torrent was still seeding. It is fixed, along with 20 smaller safety and security issues. See the 🩺 section.
+- **Next here:** the 🔴 items of the 🩺 section first (they came out of real use), then the first 🔴 in each list below.
+
+## 🩺 Health check 2026-12-16: what was fixed, what comes next
+
+Fixed and shipped (each with a test that would have caught it):
+- 🟢 **#84 #85** Default tracks: ffmpeg 7 stopped returning track flags in the form Auditarr asked for, so every file looked wrong and was rewritten each night. Flags are read correctly now, and a file shared with a seeding torrent (hard link) is never edited in place.
+- 🟢 **#86** A repair never throws away a new download that arrived while it was building its copy.
+- 🟢 **#87** The import hook is really tested: a sign-in proxy's redirect no longer counts as delivered. New `HOOK_URL`.
+- 🟢 **#74–#83** Trash, restore, leftovers and locks are safe under every order of events. Read-only accounts, cross-site requests and proxy headers can no longer change anything.
+- 🟢 **#88 #89 #90** Drift message samples, engine note, public demo self-test.
+- 🟢 **#95** The deploy script's rollback works (it had never been able to find the previous image).
+- 🟢 **#99** CI builds even when Docker Hub refuses GitHub's runners.
+
+Next, in order:
+- 🟡 **H1** (#97) Skip chosen folders in the Unknown file check instead of switching it off (asked for by a user with an unmanaged folder inside an arr root). Built, in review.
+- 🟡 **H2** (#98) The content check gets a total time budget, and waiting time no longer shows as running (a user saw one run for six hours on a CPU engine).
+- 🔴 **H3** The nightly self-test must not touch the real library: today it changes one real file's track choice and asks Plex to refresh every night.
+- 🔴 **H4** Content checks that already have a verdict are not run again every night unless the file changed.
+- 🔴 **H5** The indexer-down finding did not appear while an indexer had been failing for hours.
+- 🔴 **H6** Moving a file to the trash resets its modified time, which a hard-linked torrent file shares. Keep the time.
+- 🔴 **H7** Fix the time bar leaves `.srt`/`.ass` temp files next to the video when it fails.
+- 🔴 **H8** A Bazarr subtitle that arrives while AI subtitles are being made can still be replaced.
+- 🔴 **H9** Release `v0.10.0`: the last release (`v0.9.1`, pre-release) is 5 weeks and 100+ commits old, and Community Apps users get `latest`. A stable release with these fixes, then releases every few weeks.
+- 🔴 **H10** `arm64` images (Raspberry Pi, Apple silicon, many NAS boxes); amd64 only today.
+- 🔴 **H11** The GitHub Pages site and README: stale pages, 5 broken links, and no "Apps tab → search Auditarr" line.
+- 🔴 **H12** Split `audit.py` (about 5,000 lines) into modules, with the tests guarding each move.
 
 ## 🗂️ How we track work (added 2026-11-12)
 
@@ -203,6 +225,11 @@ Order of work: Auditarr's agreed list first (Q40, U21 with U24, F16, F21, F6, Q3
 ## 📚 What bugs taught us (added 2026-11-12)
 
 Each line: the pattern → the guard that stops it now → the idea it left for later.
+
+- **A tool's output can change shape under you** (#84, 2026-12-16: ffmpeg 7 returns no track flags for `stream=disposition`; every file looked wrong and was rewritten nightly for weeks). → Flags are read as their own section, and a test asserts every probed stream carries them; a file whose flags are unknown is never changed. → 💡 One contract test per external tool's output shape.
+- **A hard link is someone else's file too** (#85: edits in place changed data a torrent was still seeding). → Never edit a file with more than one name; repairs build a new file instead. → 💡 Say on the row when a file is shared.
+- **Delivered is not received** (#87: a sign-in proxy's redirect counted as a delivered webhook). → The hook test only passes when Auditarr itself answers. → 💡 Count arrived hook messages per day and warn on zero.
+- **A rollback that was never run is not a rollback** (#95). → A test runs the script's own lines against a fake docker. → 💡 A monthly rollback drill like the restore drill.
 
 - **A file's name can lie about what it is** (#32, #35: MP4 files named .mkv failed every night). → The file's first bytes decide, and MP4_IN_MKV gets its own finding and *Rewrap the file* (F35). → 💡 Check the other way round too (.mp4/.avi names on Matroska files) and say so in the same finding.
 - **An automatic fix that fails must back off, not retry every pass** (#35: 88 errors a day from 8 files). → Failed default-flag edits wait a day unless the file changed. → #40 (2026-11-13): one back-off for all five nightly fixes (1, 3, 7 days, then give up until the file changes); Today lists what it gave up on.

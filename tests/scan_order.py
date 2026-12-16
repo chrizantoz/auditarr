@@ -9,9 +9,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if len(sys.argv) > 2:   # child: build nothing, read the tree at argv[2] with folders listed in the order argv[1], print the answers as JSON
     rev = sys.argv[1] == "za"; TMP = sys.argv[2]; real_scandir, real_listdir = os.scandir, os.listdir
     class Listed:   # what os.scandir hands back, in a chosen order (os.walk lists through os.scandir)
-        def __init__(self, p): self.items = sorted(real_scandir(p), key=lambda e: e.name, reverse=rev)
-        def __iter__(self): return iter(self.items)
-        def __next__(self): return next(iter(self.items))
+        def __init__(self, p): self.items = sorted(real_scandir(p), key=lambda e: e.name, reverse=rev); self._it = iter(self.items)
+        def __iter__(self): return self._it   # one iterator for both: Python 3.12's os.walk calls next() on it directly, so a fresh iter() per call loops forever
+        def __next__(self): return next(self._it)
         def __enter__(self): return self
         def __exit__(self, *a): return False
         def close(self): pass

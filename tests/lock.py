@@ -63,6 +63,8 @@ check("a marker this app left behind before a restart is taken over", tok and no
 m = theirs(f1); open(m, "w").write("")
 check("a marker still being written counts as held", audit.lock_holder(f1).startswith("Another app is working on this file") and busy(lambda: audit.lock_take(f1, "x")) != "")
 os.remove(m); a = theirs(f1, app="Auditarr"); f2 = os.path.join(lib, "other.mkv"); open(f2, "wb").write(b"y"); b = theirs(f2); f3 = os.path.join(lib, "old.mkv"); open(f3, "wb").write(b"z"); c3 = theirs(f3, age=7 * 3600)
+audit.READ_ONLY = True; n = audit.lock_sweep(); audit.READ_ONLY = False   # 2026-12-16: the staged copy shares the lock folder of the running one and cleared its live markers
+check("a read-only copy (a staged update) clears no marker: the ones it sees may belong to the running copy", n == 0 and os.path.exists(a) and os.path.exists(c3) and os.path.exists(b), (n, os.listdir(audit.LOCK_DIR)))
 n = audit.lock_sweep(); check("start-up clears this app's old markers and stale ones, never a fresh one of Dedupearr", n == 2 and not os.path.exists(a) and not os.path.exists(c3) and os.path.exists(b), (n, os.listdir(audit.LOCK_DIR)))
 os.remove(b)
 

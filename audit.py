@@ -288,7 +288,9 @@ def lock_drop(marker):
         try: os.remove(marker)
         except OSError: pass
 def lock_sweep():
-    """At start-up: markers this app left behind when it was stopped mean nothing any more."""
+    """At start-up: markers this app left behind when it was stopped mean nothing any more. A read-only copy (a staged update) never takes a
+    marker, and the folder it sees may be the running copy's (same name beside its own trash folder): it clears nothing."""
+    if READ_ONLY: return 0
     try: names = os.listdir(LOCK_DIR)
     except OSError: return 0
     n = 0

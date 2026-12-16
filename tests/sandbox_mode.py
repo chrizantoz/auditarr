@@ -33,4 +33,15 @@ check("the update hook is refused", post("/api/update", {})[0] == 403)
 check("setting a password is refused", post("/api/setpassword", {"user": "x", "password": "longenough1"})[0] == 403)
 check("Test refuses a host that is not one of the fakes", post("/api/test_connection", {"kind": "sonarr", "url": "http://192.168.1.10:8989", "key": "x"})[0] == 403)
 c, o = post("/api/test_connection", {"kind": "sonarr", "url": "http://stack:8765/sonarr", "key": "test"}); check("Test still runs against the fake host (and may fail to connect here)", c == 200, (c, o))
+# 2026-12-16: the hourly self-test on the public playground failed its connection test every time (the lock answers, by design), so the demo's header
+# said "TESTS FAILING". Run the real self-test against this playground and read its verdict on the connection tests.
+import subprocess, threading  # noqa: E402
+from http.server import ThreadingHTTPServer  # noqa: E402
+srv = ThreadingHTTPServer(("127.0.0.1", 0), audit.Handler); threading.Thread(target=srv.serve_forever, daemon=True).start(); os.makedirs(os.path.join(os.environ["CONFIG_DIR"], "reports"), exist_ok=True)
+subprocess.run([sys.executable, os.path.join(ROOT, "tests", "selftest.py")], capture_output=True, text=True, timeout=600, env={**os.environ, "SELFTEST_BASE": f"http://127.0.0.1:{srv.server_address[1]}"})
+try: st_ = json.load(open(os.path.join(os.environ["CONFIG_DIR"], "reports", "selftest.json")))
+except Exception as e: st_ = {"error": repr(e)}
+conn_fails = [r for r in st_.get("failed", []) if "connection test" in r["name"]]   # (other checks here need the container's files; only this one is about the lock)
+check("the self-test on the playground expects the lock on Test, so the demo does not report failing tests", st_.get("total", 0) > 20 and not conn_fails, conn_fails or st_)
+srv.shutdown()
 conn.close(); bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed"); sys.exit(1 if bad else 0)

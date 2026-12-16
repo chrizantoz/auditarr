@@ -62,6 +62,7 @@ for code in sorted(by):
 for p in ("/health", "/api/state", "/api/history", "/api/settings", "/api/trash", "/latest.json", "/latest.html", "/", "/progress.json"):
     s, _ = req(p); check(f"GET {p}", s in (200, 503) if p == "/health" else s == 200, f"HTTP {s}")
 st = req("/api/state")[1]; F = st.get("findings", [])
+SANDBOX = st.get("sandbox") is True or os.environ.get("SANDBOX") == "1"   # the public playground: connections are locked, so some checks meet the lock instead
 check("state has required keys", all(k in st for k in ("findings", "regrabs", "health", "jobs", "by_library", "trash")))
 check("findings carry library + links", all(f.get("library") for f in F) and all(f.get("arr") for f in F if f["app"] != "disk"))
 check("per-app file counts present", bool((st.get("run") or {}).get("files_by_app")))
@@ -93,7 +94,9 @@ s, j = req("/api/plan"); check("tonight's plan endpoint", s == 200 and {"regrab"
 check("findings carry a plain-language name and sentence", all(f.get("plain") and f.get("name") for f in F[:50]), [f.get("check") for f in F[:50] if not (f.get("plain") and f.get("name"))][:5])
 s, j = req("/api/act", {"id": "nope", "action": "whisper"}); check("AI-subtitles action on unknown finding -> 404", s == 404)
 s, j = req("/api/setup"); check("setup status endpoint", s == 200 and {"services", "first_run_done", "roots"} <= set(j) and any(x_["kind"] == "sonarr" for x_ in j["services"]), str(j)[:100])
-s, j = req("/api/test_connection", {"kind": "sonarr", "url": "http://127.0.0.1:9", "key": "x"}); check("connection test reports an unreachable service without crashing", s == 200 and j.get("ok") is False and j.get("error"), j)
+s, j = req("/api/test_connection", {"kind": "sonarr", "url": "http://127.0.0.1:9", "key": "x"})
+if SANDBOX: check("connection test of a host that is not one of the playground's fakes is refused (the lock holds)", s == 403 and j.get("error"), (s, j))   # the public demo showed "TESTS FAILING" every hour: there this test can only meet the lock
+else: check("connection test reports an unreachable service without crashing", s == 200 and j.get("ok") is False and j.get("error"), j)
 s, j = req("/api/settings"); check("secrets are masked in the settings list", all(not i["value"] or i["value"].startswith("••••") for i in j.get("items", []) if i["kind"] == "secret"))
 s, j = req("/api/hooks"); check("import-hook status endpoint", s == 200 and "hooks" in j, str(j)[:80])
 s, j = req("/webhook/sonarr?token=wrong", {"eventType": "Test"}); check("webhook without a valid token is refused", s == 403)

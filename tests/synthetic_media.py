@@ -150,8 +150,38 @@ if shutil.which("mkvmerge") and shutil.which("mkvpropedit"):
     check("flags unknown (an old probe): nothing is planned", audit.plan_defaults(it) is None, audit.plan_defaults(it))
     audit.do_track_prefs(conn, [it]); check("flags unknown: no write, and the file is not marked done (decided once the probe is fresh)", digest(blind) == d0 and note_of(blind) is None, note_of(blind))
 
+    # a file the download client is still seeding (Sonarr and Radarr import torrents as hard links: one file, two names)
+    seed_dir = os.path.join(TMP, "downloads"); os.makedirs(seed_dir, exist_ok=True)
+    lib = two_audio("alpha.show.s01e01.seeding.mkv"); set_flags(lib, 0, 1, 0); torrent = os.path.join(seed_dir, "Alpha.Show.S01E01.mkv"); os.link(lib, torrent)
+    t0, m0 = digest(torrent), os.stat(lib).st_mtime; it = item(lib)
+    check("a hard-linked file counts as shared with a download", audit.shared_with_download(lib) and not audit.shared_with_download(right))
+    audit.do_track_prefs(conn, [it])
+    check("seeding: the night leaves the file alone and says why", digest(torrent) == t0 and os.stat(lib).st_mtime == m0 and (note_of(lib) or "").startswith("skipped: shared with a download that is still seeding"), note_of(lib))
+    audit.do_track_prefs(conn, [it]); check("seeding: the next night does not try again", digest(torrent) == t0 and (note_of(lib) or "").startswith("skipped: shared"))
+    check("seeding: the writer itself refuses too (last line of defence)", audit.apply_defaults(lib, 1, 1, 2, 1) == (False, audit.SHARED_NOTE) and digest(torrent) == t0)
+    os.remove(torrent); audit.do_track_prefs(conn, [it])
+    check("seeding over (one name left): the next night sets the defaults, though the file's time never changed", flags(lib) == [("a", 1), ("a", 0), ("s", 1)] and not (note_of(lib) or "").startswith("skipped"), (flags(lib), note_of(lib)))
+
+    und = two_audio("alpha.show.s01e01.subs-unlabelled.mkv", sub_lang="und"); torrent2 = os.path.join(seed_dir, "Alpha.Show.S01E01.subs.mkv"); os.link(und, torrent2); t2 = digest(torrent2)
+    it = item(und); it["und_subs"] = 1; found = {(it["app"], it["fid"]): {"NO_SUBS"}}
+    check("seeding: subtitle labelling refuses in the writer", audit.tag_subs(und) == ([], audit.SHARED_NOTE) and digest(torrent2) == t2)
+    n_ = audit.do_subtag(conn, [it], found); seen_ = (conn.execute("SELECT result FROM subtag_seen WHERE path=?", (und,)).fetchone() or [""])[0]
+    check("seeding: the night does not label the subtitles and remembers why", n_ == 0 and digest(torrent2) == t2 and seen_.startswith("skipped: shared"), (n_, seen_))
+    lang_of = lambda p: [(s.get("tags") or {}).get("language") for s in audit.ffprobe(p)[1]["streams"] if s["codec_type"] == "subtitle"]
+    os.remove(torrent2); n_ = audit.do_subtag(conn, [it], found)
+    check("seeding over: the next night labels them (the test bites: English is heard)", n_ == 1 and lang_of(und) == ["eng"], (n_, lang_of(und)))
+
+    # the buttons: a plain refusal, nothing changed
+    fx = two_audio("alpha.show.s01e01.audio-unlabelled.mkv"); subprocess.run(["mkvpropedit", "-q", fx, "--edit", "track:a1", "--set", "language=und", "--edit", "track:a2", "--set", "language=und"], check=True, capture_output=True)
+    torrent3 = os.path.join(seed_dir, "Alpha.Show.S01E01.audio.mkv"); os.link(fx, torrent3); t3 = digest(torrent3)
+    conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES('seed1','sonarr',1,'UND_AUDIO_NO_SUBS','low','Alpha Show S01E01',?,'audio language untagged',0,0,NULL,0,1,0)", (fx,)); conn.commit()
+    for act in ("fixtag", "subtag", "langdetect"):
+        code_, obj_ = audit.ui_act(conn, {"id": "seed1", "action": act, "lang": "jpn"}, "test")
+        check(f"seeding: the '{act}' button is refused in plain words, nothing changed", code_ == 409 and obj_.get("error") == audit.SHARED_REFUSAL and "download" in obj_["error"] and digest(torrent3) == t3, (code_, obj_))
+    os.remove(torrent3); code_, obj_ = audit.ui_act(conn, {"id": "seed1", "action": "fixtag", "lang": "jpn"}, "test")
+    check("seeding over: Set audio language works again", code_ == 200 and [(s.get("tags") or {}).get("language") for s in audit.ffprobe(fx)[1]["streams"] if s["codec_type"] == "audio"] == ["jpn", "jpn"], (code_, obj_))
     conn.close()
-else: print("SKIP default tracks (no mkvtoolnix)")
+else: print("SKIP default tracks / seeding (no mkvtoolnix)")
 
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed  ({TMP})")

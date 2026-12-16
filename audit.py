@@ -1256,9 +1256,22 @@ def sniff_sub(path, stream_index, seconds=300):
 def is_signs(st):
     """Forced / signs & songs tracks are not dialogue subtitles."""
     return bool((st.get("disposition") or {}).get("forced")) or bool(re.search(r"sign|song|forced", (st.get("tags") or {}).get("title") or "", re.I))
+# ---------- files shared with a download (hard links) ----------
+SHARED_NOTE = "skipped: shared with a download that is still seeding (hard link) - Plex picks the track instead"
+SHARED_REFUSAL = ("This file is also the copy your download client is still sharing, so changing it here would change that download too. "
+                  "Nothing was changed. Once the download is removed from your download client, this works again.")
+def shared_with_download(path):
+    """True when the file has a second name on disk (a hard link). Sonarr and Radarr import torrents that way, so the library file IS the file the
+    download client is seeding. An in-place edit (mkvpropedit) changes the torrent's data: the client finds a bad piece, downloads it again, the file's
+    time changes and the night edits it once more (one file was edited 35 nights in a row). Fixes that build a new file and swap it in are safe.
+    A file that cannot be looked at counts as shared: an in-place edit is never worth that risk. Checked again every time, so a file whose
+    download has been removed (one name left) is handled again."""
+    try: return os.stat(path).st_nlink > 1
+    except OSError: return True
 def tag_subs(path, streams=None):
     """Tag every untagged text subtitle track in an mkv with the language sniffed from its text. Returns (changes, note)."""
     if not path.lower().endswith(".mkv"): return [], "not an mkv"
+    if shared_with_download(path): return [], SHARED_NOTE
     ok, pr = ffprobe(path)
     if not ok: return [], f"ffprobe failed: {pr}"
     subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle"]; cmd = ["mkvpropedit", path]; changes = []
@@ -1270,6 +1283,7 @@ def tag_subs(path, streams=None):
         if per_min < 4 and not is_signs(st): cmd += ["--set", "flag-forced=1"]; what += " (sparse -> forced/signs)"
         changes.append(what)
     if len(cmd) == 2: return [], "; ".join(changes) or "no untagged text subtitle tracks"
+    if shared_with_download(path): return [], SHARED_NOTE   # again right before the edit: the sniffing above takes a while
     guard_write(f"{cmd[0]} on a media file"); tok = lock_take(path, "labelling the subtitles")
     try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     finally: lock_drop(tok)
@@ -1833,12 +1847,15 @@ def do_subtag(conn, items, found):
     mode = gate(setting("SUBTAG"), "SUBTAG"); mx = int(setting("SUBTAG_MAX"))
     if mode == "off": return 0
     seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM subtag_seen")}; done = 0; looked = 0
+    was_shared = {r[0] for r in conn.execute("SELECT path FROM subtag_seen WHERE result LIKE 'skipped: shared%'")}
     for it in items:
         if done >= mx or looked >= mx * 3: break
         if not it.get("und_subs") or not (it.get("path") or "").lower().endswith(".mkv") or it["intent"]["ignore"]: continue
         if not (found.get((it["app"], it["fid"]), set()) & {"NO_SUBS", "UND_AUDIO_NO_SUBS"}): continue
-        if abs((seen.get(it["path"]) or 0) - (it.get("mtime") or 0)) < 1: continue      # already judged this exact file
+        if abs((seen.get(it["path"]) or 0) - (it.get("mtime") or 0)) < 1 and not (it["path"] in was_shared and not shared_with_download(it["path"])): continue   # already judged this exact file (one skipped as shared: again once the download lets go of it)
         if fix_wait(conn, "subtag", it["path"], it.get("mtime")) or lock_holder(it["path"]): continue   # Dedupearr has the file right now: tomorrow night
+        if shared_with_download(it["path"]):   # the download client is still seeding this very file: labelling it in place would change the torrent's data
+            conn.execute("INSERT OR REPLACE INTO subtag_seen VALUES(?,?,?,?)", (it["path"], it.get("mtime"), SHARED_NOTE, time.time())); continue
         looked += 1
         if mode == "dryrun": record_action(conn, "dryrun", "subtag", it["app"], it["fid"], it["label"], f"{it['und_subs']} untagged subtitle track(s)", "would sniff + tag"); done += 1; continue
         try:
@@ -2021,6 +2038,7 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
         for i in range(1, n_audio + 1): cmd += ["--edit", f"track:a{i}", "--set", f"flag-default={1 if i == ap else 0}"]
     if sp is not None:
         for i in range(1, n_subs + 1): cmd += ["--edit", f"track:s{i}", "--set", f"flag-default={1 if i == sp else 0}"]
+    if shared_with_download(path): return False, SHARED_NOTE   # last line of defence; the night skips such files before it gets here
     guard_write(f"{cmd[0]} on a media file"); tok = lock_take(path, "setting the default tracks")
     try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     finally: lock_drop(tok)
@@ -2028,15 +2046,16 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
 def do_track_prefs(conn, items):
     mode = gate(setting("TRACK_PREFS"), "TRACK_PREFS")
     if mode == "off": return 0, 0
-    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0
+    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0
     failed = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'failed:%'")}   # a failure follows the shared back-off (#40) instead of the 'seen' rule
+    was_shared = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'skipped: shared%'")}
     for it in items:
         if done >= mx: break
         pth = it.get("path") or ""
         if not pth.lower().endswith(".mkv") or it.get("missing") or it["intent"]["ignore"] or it["app"] == "whisparr": continue
         if pth in failed:
             if fix_wait(conn, "fixdefaults", pth, it.get("mtime")): continue
-        elif abs((seen.get(pth) or 0) - (it.get("mtime") or 0)) < 1: continue
+        elif abs((seen.get(pth) or 0) - (it.get("mtime") or 0)) < 1 and not (pth in was_shared and not shared_with_download(pth)): continue   # judged already; one skipped as shared gets another look once the download lets go of it
         if lock_holder(pth): continue   # Dedupearr has the file right now: tomorrow night
         if not is_matroska(it):   # an MP4 saved with a .mkv name: mkvpropedit cannot edit it, so remember and skip instead of failing every night
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "skipped: MP4 inside a .mkv name")); continue
@@ -2044,10 +2063,14 @@ def do_track_prefs(conn, items):
         plan = plan_defaults(it)
         if not plan:
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "ok")); continue
+        if shared_with_download(pth):   # the download client is still seeding this very file: an edit would change the torrent's data. Plex's own choice (do_plex_select) still applies
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
         ap, sp, why = plan; planned += 1
         if mode == "dryrun": record_action(conn, "dryrun", "fixdefaults", it["app"], it["fid"], it["label"], why, "would set flags"); done += 1; continue
         pr = it.get("probe") or {}; na = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "audio"); ns = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "subtitle")
         ok, msg = apply_defaults(pth, ap, sp, na, ns)
+        if not ok and msg == SHARED_NOTE:   # it became shared after the check above: same as a skip, not a failure
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
         if ok:
             try: mt = os.stat(pth).st_mtime
             except OSError: mt = it.get("mtime")
@@ -2058,6 +2081,7 @@ def do_track_prefs(conn, items):
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), f"failed: {msg[-120:]}")); fix_failed(conn, "fixdefaults", pth, msg, it.get("mtime"))
     conn.commit()
     if done or planned: log(f"track prefs: {done} files' default flags set ({planned} needed it)")
+    if shared: log(f"track prefs: {shared} file(s) left alone: shared with a download that is still seeding (Plex picks the tracks for them instead)")
     return done, planned
 def do_plex_select(conn, items):
     """Make Plex (owner account) pick the wanted audio/subtitle stream per episode/movie. Budgeted; remembered per item."""
@@ -3162,6 +3186,7 @@ def _ui_act(conn, body, actor):
         targets = [i + 1 for i, st in enumerate(audio) if canon((st.get("tags") or {}).get("language", "und") or "und") in ("und", "") or canon((st.get("tags") or {}).get("language")) not in DUB_LANGS]
         if not targets: return 400, {"error": "every audio track already has a plausible language tag; refusing to overwrite"}
         if ext == ".mkv":
+            if shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # an in-place edit would change the download the client is still seeding
             cmd = ["mkvpropedit", path]
             for t in targets: cmd += ["--edit", f"track:a{t}", "--set", f"language={lang}"]
             guard_write(f"{cmd[0]} on a media file"); p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -3214,8 +3239,9 @@ def _ui_act(conn, body, actor):
         return 200, {"ok": True, "queued": True, "note": "verifying: 3 dialogue samples vs the episode descriptions (movies: the synopsis) - seconds with subtitles, ~1-2 min via Whisper; result appears on the row and in Actions"}
     if action == "subtag":
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
+        if path.lower().endswith(".mkv") and shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # labelling edits the file in place
         changes, note = tag_subs(path)
-        if not changes: return 400, {"error": note}
+        if not changes: return (409, {"error": SHARED_REFUSAL}) if note == SHARED_NOTE else (400, {"error": note})
         conn.execute("DELETE FROM probe WHERE path=?", (path,)); resolve_finding(conn, fid)
         resc = rescan_for_path(apps, path) if f["app"] in apps else ""; plx = plex_refresh(path)
         record_action(conn, "on", "subtag", f["app"], f["fid"], f["label"], f"tag subs via UI by {actor}", f"{note}; {resc}; {plx}")
@@ -3315,6 +3341,7 @@ def _ui_act(conn, body, actor):
         return remux_to_mkv(conn, f, apps, actor)
     if action == "langdetect":
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
+        if path.lower().endswith(".mkv") and shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # the label it ends with is an in-place edit: say so before Whisper listens
         if not SUBGEN_URLS: return 400, {"error": "no Whisper endpoint configured (SUBGEN_URLS)"}
         enqueue(dict(type="langdetect", finding=fid, app=f["app"], fid=f["fid"], path=path, label=f["label"], actor=actor, prio=3))
         return 200, {"ok": True, "queued": True, "note": "listening to a short sample (about 20 seconds on the GPU); the audio is labelled with the language heard, and the row clears if it is English"}
@@ -4274,6 +4301,7 @@ def do_auto_audiolang(conn, plan=None):
     for fid_, app_, afid_, label_, path_ in rows:
         if n >= mx: break
         if label_ in tried or not path_ or not os.path.exists(path_): continue
+        if path_.lower().endswith(".mkv") and shared_with_download(path_): continue   # the label is an in-place edit of a file the download client still seeds: not tonight (looked at again each night)
         if plan is not None: plan.append(dict(label=label_, why="the audio has no language label - listen and label it")); n += 1; continue
         if mode == "dryrun": record_action(conn, "dryrun", "langdetect", app_, afid_, label_, "would detect the spoken language", "dryrun"); n += 1; continue
         enqueue(dict(type="langdetect", finding=fid_, app=app_, fid=afid_, path=path_, label=label_, actor="nightly")); n += 1

@@ -103,6 +103,10 @@ for code in audit.CHECK_NAMES:
     lint(f"sentence {code}", txt)
 for sev, name in audit.SEV_NAMES.items(): lint(f"severity {sev}", name + ".", max_words=3)
 
+# refusals and warnings the page shows as they are (2026-12-16: seeding files)
+for where, text in [("refusal: shared with a download", audit.SHARED_REFUSAL)]:
+    lint(where, text, max_words=40)
+
 # button labels in ui.html (the visible word, not the tooltip)
 ui = open(os.path.join(ROOT, "ui.html"), encoding="utf-8").read()
 m = re.search(r"const BTN=\{(.*?)\};", ui, re.S); labels = re.findall(r"\w+:\['([^']+)'", m.group(1)) if m else []

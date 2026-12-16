@@ -4785,20 +4785,26 @@ class Handler(SimpleHTTPRequestHandler):
             c_ = db()
             try: return self._json(200, about_info(fetch="refresh=1" in self.path, refresh="refresh=1" in self.path, conn=c_))
             finally: c_.close()
+        if p in ("/run", "/api/selftest"):   # #C: these two start something that changes things (a run with its nightly fixes, the self-test's reversible writes): a change's rights, as POST
+            if role_ == "viewer": return self._json(403, {"error": "this account can look but not change anything"})
+            actor_ = (_u if _u not in (None, "local") else None) or self._actor()
+            if not actor_: return self._json(403, {"error": "writes allowed only from the LAN/tailnet or through the Authelia-protected hostname"})
+            if p == "/run": return self._run(role_, actor_)
         if p == "/api/selftest":
             threading.Thread(target=run_selftest, daemon=True).start(); return self._json(202, {"ok": True, "note": "self-test started; results in the header chip / History tab in ~1-2 min"})
         if p == "/api/trash": return self._json(200, {"items": trash_list(), "keep": TRASH_KEEP})
-        if p == "/run": return self._run()
         return super().do_GET()
-    def _run(self):
+    def _run(self, role="admin", actor=None):
         from urllib.parse import urlparse, parse_qs
         q = {k.upper(): v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         bad = [k for k in q if k not in OVERRIDABLE]
         if q and not ALLOW_RUN_OVERRIDES: return self._json(403, {"error": "overrides disabled"})
         if bad: return self._json(400, {"error": f"not overridable: {bad}", "allowed": sorted(OVERRIDABLE)})
+        if q and role != "admin": return self._json(403, {"error": "Only the main account can change the switches for one run."})   # #C
         if RUN_LOCK.locked(): return self._json(409, {"error": "An audit is already running. It finishes by itself; the Live tab shows how far it is."})
-        if q and not self._actor(): return self._json(403, {"error": "not allowed from here"})
-        OVR.clear(); OVR.update(q); log("run requested via /run with overrides", q, "by", self._actor())
+        actor = actor or self._actor()
+        if q and not actor: return self._json(403, {"error": "not allowed from here"})
+        OVR.clear(); OVR.update(q); log("run requested via /run with overrides", q, "by", actor)
         threading.Thread(target=guarded_run, daemon=True).start(); return self._json(202, {"ok": True, "overrides": q})
     def do_POST(self):
         _REQ.press = True
@@ -4841,7 +4847,7 @@ class Handler(SimpleHTTPRequestHandler):
         if SANDBOX and not sandbox_rate_ok(self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()): return self._json(429, {"error": "slow down - the playground allows 120 changes a minute per visitor"})
         try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except Exception: return self._json(400, {"error": "bad json"})
-        if p == "/run" or p == "/api/run": return self._run()
+        if p == "/run" or p == "/api/run": return self._run(role_, actor)
         conn = db()
         try:
             INFLIGHT["n"] += 1

@@ -84,4 +84,44 @@ check("every answer without its own cache rule says no-store (a signed-out brows
 w_ = Wire(); w_.send_response(200); w_.send_header("Cache-Control", "max-age=60"); w_.end_headers(); raw_ = w_.wfile.getvalue().decode()
 check("an answer with its own cache rule keeps it, once", raw_.count("Cache-Control") == 1, raw_)
 w_ = Wire(); w_._login_page(); raw_ = w_.wfile.getvalue().decode(); check("the sign-in page is never kept either", raw_.count("Cache-Control: no-store") == 1, raw_[:300])
+
+# ---- the real request handler over a socket (2026-12-16 review). AsIP lets each request look as if it came from a chosen address.
+import http.client, json, threading
+from http.server import ThreadingHTTPServer
+class AsIP(ThreadingHTTPServer):
+    ip = "127.0.0.1"
+    def finish_request(self, request, client_address): self.RequestHandlerClass(request, (self.ip, 1), self)
+srv = AsIP(("127.0.0.1", 0), audit.Handler); threading.Thread(target=srv.serve_forever, daemon=True).start()
+started = []; real_run, real_selftest = audit.guarded_run, audit.run_selftest
+audit.guarded_run = lambda: started.append(dict(audit.OVR)); audit.run_selftest = lambda: started.append("selftest")
+def call(method, path, body=None, headers=None, ip="127.0.0.1"):
+    """-> (status, json answer, what was started). Waits a moment for a started run/self-test thread to report."""
+    srv.ip = ip; n0 = len(started); c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=30); c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse(); raw = r.read(); c.close()
+    for _ in range(40):
+        if len(started) > n0 or r.status != 202: break
+        time.sleep(0.05)
+    try: j = json.loads(raw or b"{}")
+    except ValueError: j = {}
+    audit.OVR.clear(); return r.status, j, started[n0:]
+import time
+JSON = {"Content-Type": "application/json"}
+conf = audit.save_account(conn, "kid", "lookdonttouch", role="viewer"); admin_c = "auditarr_s=" + audit.session_cookie(conf); viewer_c = "auditarr_s=" + audit.session_cookie(conf, role="viewer")
+# C: a read-only account could start a run - with changed switches (DEDUPE=on) - through GET /run, which skipped the checks POST /api/run has
+st_, j_, go_ = call("GET", "/run?DEDUPE=on&DEDUPE_MIN_RUNS=1", headers={"Cookie": viewer_c})
+check("C: a read-only account cannot start a run with changed switches through the address bar", st_ == 403 and not go_ and "look but not change" in j_.get("error", ""), (st_, j_, go_))
+st_, j_, go_ = call("GET", "/run", headers={"Cookie": viewer_c}); check("C: ...nor a plain run", st_ == 403 and not go_, (st_, j_, go_))
+st_, j_, go_ = call("GET", "/api/selftest", headers={"Cookie": viewer_c}); check("C: ...nor the self-test, which writes and undoes a few things", st_ == 403 and not go_, (st_, j_, go_))
+st_, j_, go_ = call("POST", "/api/run?DEDUPE=on", "{}", {**JSON, "Cookie": viewer_c}); check("C: ...nor through POST with switches in the address", st_ == 403 and not go_, (st_, j_, go_))
+st_, j_, go_ = call("GET", "/run?DEDUPE=on", headers={"Cookie": admin_c}, ip="8.8.8.8")
+check("C: the signed-in main account may start a run with changed switches, from anywhere", st_ == 202 and go_ == [{"DEDUPE": "on"}], (st_, j_, go_))
+st_, j_, go_ = call("GET", "/api/selftest", headers={"Cookie": admin_c}, ip="8.8.8.8"); check("C: ...and the self-test", st_ == 202 and go_ == ["selftest"], (st_, j_, go_))
+st_, j_, go_ = call("GET", "/run"); check("C: the container itself still starts a run (the stack test, the live page's link)", st_ == 202 and go_ == [{}], (st_, j_, go_))
+audit.AUTH["conf"] = None   # open mode: no password
+st_, j_, go_ = call("GET", "/run", ip="8.8.8.8"); check("C: open page: a public address cannot start a run (POST /api/run never could)", st_ == 403 and not go_, (st_, j_, go_))
+st_, j_, go_ = call("GET", "/api/selftest", ip="8.8.8.8"); check("C: open page: ...nor the self-test", st_ == 403 and not go_, (st_, j_, go_))
+st_, j_, go_ = call("GET", "/run?DEDUPE=dryrun", ip="192.168.1.20"); check("C: open page: the home network still may, switches included", st_ == 202 and go_ == [{"DEDUPE": "dryrun"}], (st_, j_, go_))
+audit.AUTH["conf"] = conf
+
+audit.guarded_run, audit.run_selftest = real_run, real_selftest; srv.shutdown()
 conn.close(); bad_n = results.count(False); print(f"\n{len(results) - bad_n} passed, {bad_n} failed"); sys.exit(1 if bad_n else 0)

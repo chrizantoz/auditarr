@@ -1070,7 +1070,7 @@ def reopen_restored(conn, apps, app, kind, pid, old_fid, orig, ts, started):
 def check_regrabs(conn, apps, items, found, started):
     """Close the loop on every pending re-grab: did the arr import a replacement, and is it actually better?
     found = {(app, fid): set(check codes)} from this run. Returns human lines for the notification."""
-    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code FROM regrab WHERE status='pending'").fetchall()
+    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
     if not rows: return []
     by_parent = {}
     for it in items: by_parent.setdefault((it["app"], it["parent_id"]), []).append(it)
@@ -1080,7 +1080,10 @@ def check_regrabs(conn, apps, items, found, started):
         for it in by_parent.get((app, pid), []):
             if kind == "movie" or (eps & set(it["ep_ids"])): cur = it; break
         status = note = None; norm = os.path.normpath(orig or "")
-        if cur and not cur.get("missing") and cur.get("path"):
+        if conn.execute("SELECT 1 FROM regrab WHERE orig_path=? AND id<? AND status='restored' AND checked_at>=?", (orig, rid, ts)).fetchone():
+            # #A: the same file was re-grabbed twice before anything was decided, and the older original is back already: that one wins
+            status, note = "restored", "the file from before the first re-download was put back; this later copy stays in the trash until it is purged"
+        elif cur and not cur.get("missing") and cur.get("path"):
             same_path = os.path.normpath(cur["path"]) == norm
             trash_exists = bool(dest and os.path.isfile(dest))      # a restore moves the trash copy back, so if it is still there the arr imported something
             try: identical = trash_exists and os.path.getsize(dest) == (cur.get("disk_size") or -1)
@@ -1494,21 +1497,69 @@ def quarantine(conn, path, why, kind="regrab", sidecars=True):
     guard_write(f"move to trash {path}"); tok = lock_take(path, "moving it to the trash")
     try: return _quarantine(conn, path, why, kind, sidecars)
     finally: lock_drop(tok)
+MEDIA_ROOT = "/data"   # a trashed file keeps its path below this root, so its place in the library can be read from its place in the trash
+SIDECAR_EXT = SUB_EXT | {".nfo", ".jpg", ".png"}
+_TRASH_GUARD = threading.RLock()   # one move into or out of the trash at a time, so two moves can never pick the same free place
+def trash_rel(path):
+    """The path a file keeps inside the trash: below MEDIA_ROOT, or the whole path for a file outside it (never '..', which would leave the date folder)."""
+    rel = os.path.relpath(path, MEDIA_ROOT)
+    return path.lstrip(os.sep) if rel == os.pardir or rel.startswith(os.pardir + os.sep) else rel
+def is_trash_slot(name): return bool(re.fullmatch(r"\+\d+", name or ""))
+def _trash_place(kind, rel_dir, names):
+    """#A: the folder one move goes into. TRASH/<kind>/<today>/ for the first move of these names today, then TRASH/<kind>/<today>/+2/, +3/ ...
+    A move never lands on a file that is already in the trash: two fixes of one file on one day keep both earlier versions."""
+    day = os.path.join(TRASH_DIR, kind, datetime.date.today().isoformat())
+    for n in range(1, 10000):
+        d = os.path.join(day if n == 1 else os.path.join(day, f"+{n}"), rel_dir)
+        if not any(os.path.lexists(os.path.join(d, x)) for x in names): return d
+    raise RuntimeError("the trash has no free place left for this file today")
+def sidecar_names(names, base):
+    """The subtitle, info and picture files among `names` (one folder) that belong to the video `base`: their name continues the video's name,
+    unless it continues a longer video name in the same folder (Movie.2020.Extended.en.srt belongs to Movie.2020.Extended.mkv, not Movie.2020.mkv)."""
+    stem = os.path.splitext(base)[0]
+    longer = [os.path.splitext(n)[0] for n in names if n != base and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in VIDEO_EXT]
+    return sorted(n for n in names if n != base and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in SIDECAR_EXT and not any(n.startswith(v + ".") for v in longer))
+def _trash_log_line(ts, why, src, dst, move, main=None):
+    why = re.sub(r"[\t\r\n]+", " ", str(why))
+    return f"{ts}\t{why}\t{src}\t->\t{dst}\tmove={move}" + (f"\twith={main}" if main else "") + "\n"
+def trash_log():
+    """What LOG.txt says about each place in the trash: {dest: {ts, why, orig, move, main}}. The last line about a place wins; a restore
+    empties the place. 'move' ties the files of one move together; 'main' is set on a sidecar and names the file it went with.
+    Lines written before #A have no move id."""
+    out = {}
+    try: fh = open(os.path.join(TRASH_DIR, "LOG.txt"), encoding="utf-8", errors="surrogateescape")
+    except OSError: return out
+    with fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 5 or parts[3] != "->": continue
+            if parts[1] == "restore": out.pop(parts[2], None); continue   # '<ts> restore <trash place> -> <library path>'
+            extra = dict(x.split("=", 1) for x in parts[5:] if "=" in x)
+            out[parts[4]] = dict(ts=parts[0], why=parts[1], orig=parts[2], move=extra.get("move", ""), main=extra.get("with", ""))
+    return out
 def _quarantine(conn, path, why, kind, sidecars):
-    rel = os.path.relpath(path, "/data"); dest = os.path.join(TRASH_DIR, kind, datetime.date.today().isoformat(), rel)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    moved = []
-    d, base = os.path.split(path); stem = os.path.splitext(base)[0]
-    for n in os.listdir(d):
-        if n == base or (sidecars and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in SUB_EXT | {".nfo", ".jpg", ".png"}):
-            src = os.path.join(d, n); dst = os.path.join(os.path.dirname(dest), n)
-            try: os.rename(src, dst)
-            except OSError:
-                import shutil; shutil.move(src, dst)
+    d, base = os.path.split(path)
+    names = [base] + (sidecar_names(os.listdir(d), base) if sidecars else [])
+    with _TRASH_GUARD:
+        place = _trash_place(kind, os.path.dirname(trash_rel(path)), names); os.makedirs(place, exist_ok=True)
+        dest = os.path.join(place, base); move = os.urandom(6).hex(); moved = []
+        for n in names:   # the file itself first: if it cannot move, nothing has
+            src = os.path.join(d, n); dst = os.path.join(place, n)
+            try:
+                if os.path.lexists(dst): raise FileExistsError(dst)   # never replace anything already in the trash
+                try: os.rename(src, dst)
+                except OSError as e:
+                    if isinstance(e, FileNotFoundError) or os.path.lexists(dst): raise
+                    import shutil; shutil.move(src, dst)   # another disk: copy, then remove the original
+            except OSError as e:
+                if n == base: raise
+                log(f"trash: {n} stays where it is ({e!r})"); continue
             try: os.utime(dst, None)                       # stamp the quarantine time; purge must never see the original mtime
             except OSError: pass
             moved.append(n)
-    with open(os.path.join(TRASH_DIR, "LOG.txt"), "a") as f: f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}\t{why}\t{path}\t->\t{dest}\n")
+        ts = datetime.datetime.now().isoformat(timespec='seconds')
+        with open(os.path.join(TRASH_DIR, "LOG.txt"), "a", encoding="utf-8", errors="surrogateescape") as f:
+            f.write("".join(_trash_log_line(ts, why, os.path.join(d, n), os.path.join(place, n), move, None if n == base else dest) for n in moved))
     return dest, moved
 def backup_state(conn, keep=14):
     """Consistent nightly snapshot of state.db (+ ignore.txt) into /config/backups so the appdata backup grabs a clean copy."""
@@ -4137,18 +4188,15 @@ def sub_worker(q=None):
             finally: conn.close()
             q.task_done()
 def trash_list():
-    out = []; logmap = {}
-    lp = os.path.join(TRASH_DIR, "LOG.txt")
-    if os.path.exists(lp):
-        for line in open(lp):
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) >= 5: logmap[parts[4]] = (parts[0], parts[1], parts[2])
+    out = []; logmap = trash_log()
     for d, _, files in os.walk(TRASH_DIR) if os.path.isdir(TRASH_DIR) else []:
         for fn in files:
             if fn == "LOG.txt": continue
             p = os.path.join(d, fn); parts = os.path.relpath(p, TRASH_DIR).split(os.sep)
             kind, day = (parts[0], parts[1]) if parts[0] in TRASH_KEEP else ("regrab", parts[0])
-            ts, why, orig = logmap.get(p, ("", "", os.path.join("/data", *parts[2:]) if parts[0] in TRASH_KEEP else os.path.join("/data", *parts[1:])))
+            rest = parts[2:] if parts[0] in TRASH_KEEP else parts[1:]
+            if len(rest) > 1 and is_trash_slot(rest[0]): rest = rest[1:]   # TRASH/<kind>/<day>/+2/...: a second move of the same name that day (#A)
+            e = logmap.get(p); ts, why, orig = (e["ts"], e["why"], e["orig"]) if e else ("", "", os.path.join(MEDIA_ROOT, *rest))
             try: size = os.path.getsize(p)
             except OSError: size = 0
             keep = TRASH_KEEP.get(kind, TRASH_DAYS)

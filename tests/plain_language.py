@@ -46,6 +46,8 @@ GOLDEN = [
   "The audio starts a moment after the video. That is intentional here (the video is cut at the same spot), nothing to do."),
  ("PLEX_MISSING", "medium", "Show S01E01", "file exists on disk, Plex has not indexed it", "sonarr", "The file is on disk but Plex has not picked it up. 'Refresh in Plex' makes it rescan the folder."),
  ("TITLE_MISMATCH", "low", "Show S01E02", "[verified 14:24: CONTENT MATCHES S01E02 (3/3 samples)] || embedded title 'x'", "sonarr", "Checked: the dialogue matches this episode. Safe to ignore."),
+ ("TITLE_MISMATCH", "medium", "Beta Movie (2021)", "[check took too long 03:41] || embedded title 'x' does not match 'Beta Movie'", "radarr",   # #98: out of time is not a verdict
+  "The content check took over 30 minutes, so nothing was decided. A GPU or a smaller speech-to-text model makes it quick. The night tries again later, or press 'Check the episode'."),
  ("AV1", "low", "Show S01E01", "AV1 video - PS5 / older Shield / older TVs need a transcode | affects: PlayStation 5", "sonarr", "AV1 video: your PlayStation 5 cannot play it directly, so Plex transcodes for it."),
  ("SUBS_OUT_OF_SYNC", "medium", "Show S01E01", "external 'x.en.srt': subtitles 2.4s late (3/3 samples agree) | fix: shift | lang=en | src=sidecar:/x.en.srt", "sonarr",
   "The subtitles run about 2 seconds late through the whole file. 'Re-time the subtitles' shifts them into place, no re-download."),
@@ -119,6 +121,9 @@ for key, title in re.findall(r"(\w+):\['[^']+','([^']*)'", m.group(1) if m else 
 lint("trash: a sidecar stayed in the trash", audit.SAY_RESTORE_KEPT.format(names="Show - S01E01.en.srt") + ".")
 lint("trash: a later copy of a re-downloaded file", audit.SAY_LATER_COPY[0].upper() + audit.SAY_LATER_COPY[1:] + ".")
 lint("trash: Delete all now kept files", audit.SAY_PURGE_KEPT.format(n=2))
+# #98: a content check that ran out of time, as Actions and the failed-jobs list say it
+check("content check out of time: the sentence is the pinned one", audit.say_verify_slow() == "The content check took over 30 minutes, so nothing was decided. A GPU or a smaller speech-to-text model makes it quick.", audit.say_verify_slow())
+lint("content check out of time (Actions)", audit.say_verify_slow()); lint("content check out of time (failed jobs)", audit.plain_failure("verify", "FAILED " + audit.say_verify_slow()) + " Retry runs it again once that is sorted.")
 lint("refused: sent from another website", audit.SAY_OTHER_SITE); lint("refused: not sent the way the page sends it", audit.SAY_SEND_AS_PAGE); lint("refused: read-only copy", audit.SAY_READ_ONLY)
 
 # U11 the guided first visit: its sentences are pinned word for word, and held to the same rules (two short sentences per step, no codes, no jargon, no setting names)

@@ -124,6 +124,12 @@ async function edgeChecks(S) {
     }
   }
   if (EDGE === "busy") {
+    check("busy: the header counts a job on hold as waiting, not running", /content checks: 1 running \(2m5s\), 1 waiting/.test(txt("#s-health")), txt("#s-health").slice(0, 200));   // #98
+    $("nav button[data-tab=actions]").click(); await sleep(100);
+    const jr = $$("#jobs tr").find(r => /S00E31/.test(r.textContent)), rr = $$("#jobs tr").find(r => /S00E30/.test(r.textContent));
+    check("busy: a job on hold shows 'waiting' and why, with no running timer", jr && /waiting/.test(jr.textContent) && /watching on Plex/.test(jr.textContent) && !/running/.test(jr.textContent) && !/\d+m\d+s/.test(jr.textContent), jr && jr.textContent);
+    check("busy: the running job keeps its timer", rr && /running/.test(rr.textContent) && /2m5s/.test(rr.textContent), rr && rr.textContent);
+    $("nav button[data-tab=findings]").click(); await sleep(100);
     $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "show"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
     const ids = S.findings.filter(f => /^busy/.test(f.id)).map(f => f.id), [run, marked, free] = ids;
     check("busy: a row the server is working on is not in the list, it is under Being fixed now", ids.length === 3 && !$(`#r-${run}`) && !!$(`#busyf #b-${run}`) && /making AI subtitles/.test(txt(`#b-${run}`)), txt("#busyf").slice(0, 200));   // fixed: the busy fixture writes exactly three rows (running, marked working, free)

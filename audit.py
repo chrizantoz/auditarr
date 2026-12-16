@@ -1664,6 +1664,16 @@ def do_rescans(conn, apps, items):
         except Exception as e: record_action(conn, "on", "rescan", app, pid, it["title"], json.dumps(cmd), err_result(e))
     if len(targets) > ARR_RESCAN_MAX: log(f"rescan: {len(targets) - ARR_RESCAN_MAX} more deferred to next run")
     return done
+def twin_still_good(path):
+    """#H: the managed copy of a duplicate, checked again right before the duplicate goes to the trash (the list was read at the start of
+    the run, which can be hours earlier): still there, not empty, and readable with a picture. -> '' when it is, else why not."""
+    try: size = os.path.getsize(path)
+    except OSError: return "the managed copy is gone now"
+    if size <= 0: return "the managed copy is empty now"
+    try: ok, pr = ffprobe(path)
+    except Exception: ok, pr = False, {}
+    if not ok or not any(s.get("codec_type") == "video" for s in (pr or {}).get("streams", [])): return "the managed copy cannot be read now"
+    return ""
 def do_dedupe(conn, items, run_started):
     """Quarantine unmanaged duplicate video files that sit next to the arr-managed copy of the same episode."""
     mode = gate(cfg("DEDUPE", DEDUPE), "DEDUPE"); mx = int(cfg("DEDUPE_MAX", DEDUPE_MAX)); min_runs = int(cfg("DEDUPE_MIN_RUNS", DEDUPE_MIN_RUNS))
@@ -1688,6 +1698,8 @@ def do_dedupe(conn, items, run_started):
         plan = f"quarantine {os.path.basename(path)} ({dsize/1e6:.0f} MB); keeping managed {os.path.basename(twin['path'])} ({(twin.get('disk_size') or 0)/1e6:.0f} MB, {twin['app']} {twin['label']})"
         if mode == "dryrun": record_action(conn, "dryrun", "dedupe", "disk", fid, label, plan, "would move to trash"); done += 1; continue
         if lock_holder(path): skipped += 1; continue   # Dedupearr has the file right now: tomorrow night
+        bad = twin_still_good(twin["path"])
+        if bad: record_action(conn, mode, "dedupe", "disk", fid, label, plan, f"skipped: {bad} - the duplicate stays where it is"); skipped += 1; continue
         try:
             dest, moved = quarantine(conn, path, f"dedupe twin={twin['path']}", "dedupe"); queue_plex(path)
             record_action(conn, "on", "dedupe", "disk", fid, label, plan, f"moved {len(moved)} file(s) to {dest}"); done += 1

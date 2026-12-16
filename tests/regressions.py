@@ -641,5 +641,31 @@ try:
 except Exception as e:
     import traceback; traceback.print_exc(); check("F: purge case runs", False, repr(e))
 
+# H: the nightly duplicate clean-up trusted the list read at the start of the run: when the managed copy had gone (or broke) since, the
+# duplicate - by then the only copy - still went to the trash.
+try:
+    back = trash16(); real_probe = audit.ffprobe; real_dedupe = audit.DEDUPE; hdir = "media/tv/Other/Season 01"
+    probe_ok = {"v": True}; audit.ffprobe = lambda path: (True, {"streams": [{"codec_type": "video"}]}) if probe_ok["v"] else (False, {"error": "x"})
+    def dedupe16(case, spoil):
+        m_ = put16(f"{hdir}/Other - S01E0{case}.mkv", "MANAGED"); dup_ = put16(f"{hdir}/Other.S01E0{case}.720p.mkv", "DUPLICATE")
+        fid_ = f"dup16{case}"; conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,1,5,0)",
+                                            (fid_, "disk", case, "DUPLICATE_VIDEO", "medium", os.path.basename(dup_), dup_, "d", 1, 1)); conn.commit()
+        items_ = [dict(app="sonarr", fid=800 + case, path=m_, missing=False, probe_ok=True, disk_size=7, label=f"Other S01E0{case}")]
+        spoil(m_); audit.DEDUPE = "on"; n_ = audit.do_dedupe(conn, items_, time.time())
+        conn.execute("UPDATE finding SET resolved_at=1 WHERE id=?", (fid_,)); conn.commit()
+        res_ = (conn.execute("SELECT result FROM action WHERE kind='dedupe' AND target=? ORDER BY rowid DESC LIMIT 1", (fid_,)).fetchone() or [""])[0]
+        return n_, os.path.exists(dup_), res_
+    n_, there, res_ = dedupe16(1, os.remove)
+    check("H: the managed copy vanished since the listing: the duplicate stays, and Actions says why", n_ == 0 and there and "the managed copy is gone now" in res_, (n_, there, res_))
+    n_, there, res_ = dedupe16(2, lambda m: open(m, "w").close())
+    check("H: the managed copy is empty now: the duplicate stays", n_ == 0 and there and "the managed copy is empty now" in res_, (n_, there, res_))
+    probe_ok["v"] = False; n_, there, res_ = dedupe16(3, lambda m: None); probe_ok["v"] = True
+    check("H: the managed copy cannot be read now: the duplicate stays", n_ == 0 and there and "cannot be read now" in res_, (n_, there, res_))
+    n_, there, res_ = dedupe16(4, lambda m: None)
+    check("H: a healthy managed copy: the duplicate goes to the trash as before", n_ == 1 and not there and "moved 1 file(s)" in res_, (n_, there, res_))
+    audit.ffprobe = real_probe; audit.DEDUPE = real_dedupe; back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("H: dedupe case runs", False, repr(e))
+
 conn.close(); failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

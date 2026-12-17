@@ -12,7 +12,7 @@ The current focus: make the app **trustworthy to run** (a real test harness) and
 
 ## 🩺 Health check 2026-12-16: what was fixed, what comes next
 
-Fixed and shipped (each with a test that would have caught it):
+Fixed, in the `latest` image (each with a test that would have caught it):
 - 🟢 **#84 #85** Default tracks: ffmpeg 7 stopped returning track flags in the form Auditarr asked for, so every file looked wrong and was rewritten each night. Flags are read correctly now, and a file shared with a seeding torrent (hard link) is never edited in place.
 - 🟢 **#86** A repair never throws away a new download that arrived while it was building its copy.
 - 🟢 **#87** The import hook is really tested: a sign-in proxy's redirect no longer counts as delivered. New `HOOK_URL`.

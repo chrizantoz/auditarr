@@ -23,7 +23,7 @@ finding(4, "sonarr", "NO_SUBS", "medium", "Anime S01E03", "audio=['jpn'] embedde
 finding(5, "sonarr", "NO_SUBS", "high", "Anime S01E04", "[working: AI subtitles queued 02:10] || audio=['jpn'] embedded_subs=[] external=[]", 2)   # must NOT appear in Needs you
 finding(6, "disk", "DUPLICATE_VIDEO", "medium", "x.mkv", "900 MB in sonarr root /data/tv - not managed by any arr (same episode as a managed file)", 40)
 acts = [("on", "fixtag", "sonarr", "Alpha Show S01E01", "eng written"), ("on", "fixtag", "sonarr", "Alpha Show S01E03", "eng written"), ("on", "whisper", "sonarr", "Anime S01E01", "whisper subtitle landed after 1.8 min"),
-        ("on", "whisper", "sonarr", "Kakegurui S01E02", "ERROR TypeError('boom')"), ("on", "regrab", "sonarr", "Alpha Show S01E02", "moved -> trash"), ("on", "settings", "ui", "x", "changed"), ("dryrun", "dedupe", "disk", "y.mkv", "would move"),
+        ("on", "whisper", "sonarr", "Paper Lanterns S01E02", "ERROR TypeError('boom')"), ("on", "regrab", "sonarr", "Alpha Show S01E02", "moved -> trash"), ("on", "settings", "ui", "x", "changed"), ("dryrun", "dedupe", "disk", "y.mkv", "would move"),
         ("on", "plex-refresh", "sonarr", "Alpha Show", "refreshed"), ("on", "subsearch", "sonarr", "Anime S01E02", "no subtitle found yet")]
 for k, (mode, kind, app, label, result) in enumerate(acts): conn.execute("INSERT INTO action VALUES(?,?,?,?,?,?,?,?)", (now - 3600 - k, mode, kind, app, str(k), label, "golden", result))
 conn.execute("INSERT INTO run(started,finished,files,probed,active,new,resolved,extra) VALUES(?,?,?,?,?,?,?,?)", (now - 7200, now - 5400, 1234, 40, 6, 2, 3, "{}"))
@@ -36,7 +36,7 @@ want = open(gold).read().rstrip("\n") if os.path.exists(gold) else None
 check("digest matches the pinned text (tests/golden/digest.txt)", want is not None and text == want, "\n--- got ---\n" + text + "\n--- want ---\n" + str(want))
 check("a row being worked on stays out of Needs you", not any("S01E04" in n["title"] for n in t["needs"]), [n["title"] for n in t["needs"]])
 check("critical before high in Needs you", [n["sev"] for n in t["needs"][:2]] == ["critical", "high"], [n["sev"] for n in t["needs"]])
-check("error actions are listed but not counted as done", t["did"].get("AI subtitles made") == 1 and any("Kakegurui" in e for e in t["errors"]), (t["did"], t["errors"]))
+check("error actions are listed but not counted as done", t["did"].get("AI subtitles made") == 1 and any("Paper Lanterns" in e for e in t["errors"]), (t["did"], t["errors"]))
 check("dry-run and settings actions are not 'done'", "duplicates quarantined" not in t["did"] and all("setting" not in k for k in t["did"]), t["did"])
 check("no private address or secret in the digest", "192.168." not in text and "apikey" not in text.lower(), text)
 

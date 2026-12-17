@@ -6,8 +6,8 @@
  },
  "body": [
   {
-   "title": "Barbie",
-   "originalTitle": "Barbie",
+   "title": "title 90",
+   "originalTitle": "title 90",
    "originalLanguage": {
     "id": 1,
     "name": "English"
@@ -243,7 +243,7 @@
    "website": "https://ref27",
    "year": 2025,
    "youTubeTrailerId": "GJ1jrCnm-t8",
-   "studio": "MAPPA",
+   "studio": "studio 23",
    "path": "/data/movies/Movie 29 (2025)",
    "qualityProfileId": 7,
    "hasFile": true,

@@ -21,6 +21,19 @@ def walk(v, where):
 for f in files: walk(json.load(open(f))["body"], os.path.relpath(f, SH))
 check("no address, host, name, e-mail or key in the recorded shapes", not leaks, leaks[:3])
 check("every string is a placeholder, an enum, a date, a number or a path shape", not odd, sorted(odd)[:6])
+# 2026-12-17 (#42): real titles, studios and networks had slipped into the page fixtures (folder names, Space's per-show keys) and the shapes (network, studio, title, role)
+NEUTRAL = r"\.?(Show|Movie) \d+.*|Season \d+|Specials|_stray_recovered_\d+|\.media-audit-trash|regrab|dedupe|archive|\d{4}-\d\d-\d\d|media|tv|anime|movies|xxx|Street Stories|Sunny Days|Caught Out|Couch Sessions|City Rides|Kitchen Club"
+fx = [json.load(open(os.path.join(ROOT, "uibot", "fixtures", n + ".json"))) for n in ("state", "trash")]
+named = sorted({seg for v in fx for m in re.finditer(r"/data/media/([^\"|]*)", json.dumps(v, ensure_ascii=False)) for seg in m.group(1).split("/")[1:] if seg and not re.fullmatch(NEUTRAL, seg)})
+named += [k for k in fx[0]["space"]["by_show"] if not re.fullmatch(r"(Show|Movie) \d+", k)]
+check("the page fixtures name every title with a made-up name (folders, files, Space's per-show list)", not named, named[:4])
+made = []
+def names(v, key=None):
+    if isinstance(v, dict): [names(x, k) for k, x in v.items()]
+    elif isinstance(v, list): [names(x, key) for x in v]
+    elif key in ("title", "originalTitle", "network", "studio", "role", "seriesTitle", "parentStudio") and isinstance(v, str) and v and not re.fullmatch(r"[A-Za-z_]+ \d+|/data/.*|Movies|Anime|TV", v): made.append((key, v[:30]))
+for f in files: names(json.load(open(f))["body"])
+check("the recorded shapes carry no real title, studio, network or role, only placeholders", not made, made[:4])
 # 2026-12-16: the AI-engine chip told every user that jobs fall back to one particular server's CPU, by its private name
 SRV = re.compile(r"shinra|capuya|\.ts\.net", re.I)   # the same private names as PRIVATE above
 own = [(n, i + 1, l.strip()[:90]) for n in ("audit.py", "ui.html") for i, l in enumerate(open(os.path.join(ROOT, n), encoding="utf-8")) if SRV.search(l)]

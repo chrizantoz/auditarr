@@ -329,6 +329,7 @@ async function tourPersona() {
   const kinds = [...new Set(F.map(f => f.check))]; check("check dropdown lists every kind of problem", $$("#f-check option").length === kinds.length + 1, $$("#f-check option").length + " options for " + kinds.length + " kinds");
   const shows = new Set(FL.map(f => (f.title || "").replace(/ S\d+E\d+.*$/, "").replace(/ \(\d{4}\)$/, "")));
   const groups0 = $$("#findings details.grp-d").length; check("findings grouped by show", groups0 > 0 && groups0 <= shows.size && (shows.size < 2 || groups0 > 1), `${groups0} groups for ${shows.size} titles`);
+  check("a Whisparr scene's title (site - scene (date)) groups under its site, like an episode under its show", w.eval("showOf('Studio Scenes - First Scene (2024-03-01)')") === "Studio Scenes" && w.eval("showOf('Alpha Show S01E02')") === "Alpha Show", w.eval("showOf('Studio Scenes - First Scene (2024-03-01)')"));   // #42
   const plexN = FL.filter(f => f.plex && f.severity !== "low").length, arrN = FL.filter(f => f.arr && f.severity !== "low").length, plexLinks = $$("#findings a[title='open in Plex']").length, anyLinks = $$("#findings a[title^='open in']").length;
   check("rows have Plex + arr links when the data has them", (plexN === 0 || plexLinks > 0) && (arrN === 0 || anyLinks > 0), `${plexLinks} plex links for ${plexN} findings with one`);
   // severity filter: 'low' is unchecked by default -> enabling it adds rows
@@ -380,8 +381,8 @@ async function tourPersona() {
   if ((sp.watched_cold || []).length || (sp.never_watched || []).length) check("space tab lists cold + never-watched with archive buttons", $$("#space table").length >= 1 && $$("#space button[data-archive]").length >= 1 && /Watched/.test($("#space").textContent) && /Never watched/.test($("#space").textContent), $$("#space table").length + " tables, " + $$("#space button[data-archive]").length + " archive buttons");
   $("nav button[data-tab=findings]").click(); await sleep(50);
   // whisper tool
-  $("#w-show").value = "Kakegurui"; $("#w-season").value = "1"; $("#w-go").click(); await sleep(30); $(".confirm button.primary").click(); await sleep(100);
-  check("whisper tool posts show+season", posts.some(p => p.url.includes("api/whisper") && /Kakegurui/.test(p.body)));
+  $("#w-show").value = "Paper Lanterns"; $("#w-season").value = "1"; $("#w-go").click(); await sleep(30); $(".confirm button.primary").click(); await sleep(100);
+  check("whisper tool posts show+season", posts.some(p => p.url.includes("api/whisper") && /Paper Lanterns/.test(p.body)));
   check("whole-show button comes back after its confirm (no box stuck on 'working…')", !!$("#w-go") && !$$(".confirm").some(c => /working/.test(c.textContent)));   // seen on the public demo 2026-11-11
   // ---- usability (Layer 1): plain words first, codes only as tooltips, verbs on buttons, help and undo
   const rowsAll = $$("#findings tr[id^=r-]"); check("every row leads with a plain-language sentence", rowsAll.length > 0 && rowsAll.every(r => r.querySelector(".plain") && r.querySelector(".plain").textContent.trim().length > 15), rowsAll.length + " rows");   // fixed: a sentence is longer than 15 characters; not a row count

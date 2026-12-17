@@ -26,7 +26,7 @@
      "parentGuid": "plex://ref71",
      "grandparentGuid": "plex://ref72",
      "grandparentSlug": "strike-the-blood",
-     "studio": "CONNECT",
+     "studio": "studio 21",
      "type": "episode",
      "title": "title 45",
      "grandparentKey": "/library/metadata/45183",
@@ -147,7 +147,7 @@
      "key": "/library/metadata/61837",
      "guid": "plex://ref74",
      "slug": "a-story-of-derry",
-     "studio": "Rideback",
+     "studio": "studio 22",
      "type": "movie",
      "title": "title 46",
      "titleSort": "titleSort 1",
@@ -249,7 +249,7 @@
      ],
      "Role": [
       {
-       "tag": "Kiawentiio"
+       "tag": "tag 90"
       },
       {
        "tag": "tag 11"
@@ -268,7 +268,7 @@
      "key": "/library/metadata/63033",
      "guid": "plex://ref75",
      "slug": "street-fighter-2026",
-     "studio": "Capcom",
+     "studio": "studio 20",
      "type": "movie",
      "title": "title 47",
      "contentRating": "PG-13",

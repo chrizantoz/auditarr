@@ -15,18 +15,23 @@ jobs:
         timeout-minutes: 10
         run: sudo bash scripts/ci-media-tools.sh
       - run: python tests/synthetic_media.py
-      - run: python tests/plain_language.py && python tests/contract.py && python tests/regressions.py && python tests/row_owners.py && python tests/authz.py && python tests/remux.py && python tests/watch_priority.py && python tests/errors_log.py && python tests/subsync.py && python tests/shapes_check.py && python tests/settings_types.py && python tests/lang_rule.py && python tests/sandbox_mode.py && python tests/fix_during_run.py && python tests/hardsub.py && python tests/lock.py && python tests/golden_digest.py && python tests/perf_budget.py && python tests/quiet_hours.py && python tests/stuck_downloads.py
+      - run: python tests/plain_language.py && python tests/contract.py && python tests/regressions.py && python tests/row_owners.py && python tests/authz.py && python tests/remux.py && python tests/watch_priority.py && python tests/errors_log.py && python tests/subsync.py && python tests/shapes_check.py && python tests/settings_types.py && python tests/lang_rule.py && python tests/sandbox_mode.py && python tests/fix_during_run.py && python tests/hardsub.py && python tests/lock.py && python tests/golden_digest.py && python tests/perf_budget.py && python tests/quiet_hours.py && python tests/stuck_downloads.py && python tests/scan_order.py && python tests/deploy_rollback.py && python tests/deploy_promote.py && python tests/deploy_gate.py && python tests/verify_budget.py
       - run: python tests/fuzz_detectors.py 3000 7 && python tests/fuzz_detectors.py 1500 ${{ github.run_number }}
       - run: python tests/mutation_check.py anchors && python tests/mutation_check.py   # every mutant's line exists (every run) + one rotating mutant per day; 'all' locally
       - uses: actions/setup-node@v7
         with: { node-version: "24" }
       - run: cd uibot && npm install --silent && node ui_bot.js ../ui.html fixtures
       - run: cd uibot && node fuzz_ui.js ../ui.html fixtures 250 ${{ github.run_number }}   # Q34: mangled API answers must not break the page; a new seed every run
-      - run: cd uibot && python3 lint_checks.py && python3 lint_buttons.py && python3 edge_fixtures.py && for c in empty tidy huge down errors arrgap signin deeplink mp4mkv busy subsgroup livebusy stuck agreed; do node ui_bot.js ../ui.html fixtures-edge/$c || exit 1; done
+      - run: cd uibot && python3 lint_checks.py && python3 lint_buttons.py && python3 edge_fixtures.py && for c in empty tidy huge down errors arrgap signin deeplink mp4mkv langgroup busy subsgroup livebusy stuck agreed hookblocked orphanskip; do node ui_bot.js ../ui.html fixtures-edge/$c || exit 1; done
       - run: cd uibot && npx playwright install chromium-headless-shell >/dev/null && node browser_bot.js ../ui.html fixtures
       - run: sudo mkdir -p /data && sudo chown $USER /data && python tests/e2e_stack.py
       - run: python tests/e2e_chaos.py
-      - run: docker build -q -t auditarr:ci . && docker build -q -t auditarr-uibot:ci uibot
+      - name: "base images: Docker Hub, else the official mirror on AWS (Docker Hub sometimes refuses GitHub's shared runners)"
+        run: for img in $(awk 'toupper($1)=="FROM"{print $2}' Dockerfile uibot/Dockerfile | sort -u); do docker pull -q "$img" || { docker pull -q "public.ecr.aws/docker/library/$img" && docker tag "public.ecr.aws/docker/library/$img" "$img"; }; done
+      - name: "image, with the NEW_KINDS file baked in as its label (#108: the staged update reads it back from exactly this kind of image)"
+        run: |
+          kinds=$(bash scripts/new-kinds.sh) && docker build -q --build-arg NEW_KINDS="$kinds" -t auditarr:ci . && docker build -q -t auditarr-uibot:ci uibot
+          docker image inspect auditarr:ci --format '{{json .Config.Labels}}' | python3 -c 'import json,sys; v=(json.load(sys.stdin) or {}).get("io.github.chrizantoz.new-kinds"); sys.exit(0 if v == sys.argv[1] else f"new-kinds label is {v!r}, NEW_KINDS says {sys.argv[1]!r}")' "$kinds"
       - uses: aquasecurity/trivy-action@v0.36.0
         with: { image-ref: "auditarr:ci", severity: "CRITICAL,HIGH", ignore-unfixed: true, exit-code: "1", format: "table" }
       - run: cd uibot && node visual_diff.js
@@ -48,7 +53,7 @@ jobs:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
       - id: ver
-        run: echo "v=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+        run: echo "v=$(git describe --tags --always)" >> "$GITHUB_OUTPUT" && k=$(bash scripts/new-kinds.sh) && echo "kinds=$k" >> "$GITHUB_OUTPUT"   # NEW_KINDS -> the image's new-kinds label (#108)
       - uses: docker/login-action@v4
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
       - id: meta
@@ -63,7 +68,9 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=GPL-3.0
+      - name: "base images: Docker Hub, else the official mirror on AWS (Docker Hub sometimes refuses GitHub's shared runners)"
+        run: for img in $(awk 'toupper($1)=="FROM"{print $2}' Dockerfile uibot/Dockerfile | sort -u); do docker pull -q "$img" || { docker pull -q "public.ecr.aws/docker/library/$img" && docker tag "public.ecr.aws/docker/library/$img" "$img"; }; done
       - uses: docker/build-push-action@v7
-        with: { context: ., push: true, provenance: false, sbom: false, tags: "${{ steps.meta.outputs.tags }}", labels: "${{ steps.meta.outputs.labels }}", build-args: "VERSION=${{ steps.ver.outputs.v }}\nREVISION=${{ github.sha }}" }
+        with: { context: ., push: true, provenance: false, sbom: false, tags: "${{ steps.meta.outputs.tags }}", labels: "${{ steps.meta.outputs.labels }}", build-args: "VERSION=${{ steps.ver.outputs.v }}\nREVISION=${{ github.sha }}\nNEW_KINDS=${{ steps.ver.outputs.kinds }}" }
       - uses: docker/build-push-action@v7
         with: { context: ./uibot, push: true, provenance: false, sbom: false, tags: "ghcr.io/${{ github.repository }}-uibot:latest", build-args: "REVISION=${{ github.sha }}" }

@@ -47,6 +47,7 @@ CLOSERS = {   # function -> why it may close rows
     "arr_has_now": "SWEEP: the end-of-audit clean-up",
     "audit_one": "SWEEP: the import re-check",
     "reconcile_disk_findings": "SWEEP: unknown files that are gone",
+    "skip_changed": "the person puts a folder on the skipped folders (#97): closes only the walk's own rows (unknown and duplicate files) below it, and Undo reopens exactly those",
 }
 sites = {}
 for i, l in enumerate(L):

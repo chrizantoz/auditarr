@@ -10,7 +10,7 @@ const ADMIN = ["owner", "owner-pass-1"], VIEWER = ["family", "family-pass-1"];
 const rawCode = /\b[A-Z]{2,}_[A-Z_]{2,}\b|Traceback|Error\(|Errno|\{"error"/;   // a code dump instead of a sentence
 (async () => {
   const browser = await chromium.launch(); const jsErrors = [];
-  const fresh = async () => { const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } }); const p = await ctx.newPage(); p.on("pageerror", e => jsErrors.push(String(e))); return [ctx, p]; };
+  const fresh = async () => { const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } }); await ctx.addInitScript(() => { try { localStorage.setItem("auditarr.tour", "1"); } catch (e) {} });   /* U11: these browsers have seen the guided first visit; browser_bot.js and ui_bot.js test the tour itself */ const p = await ctx.newPage(); p.on("pageerror", e => jsErrors.push(String(e))); return [ctx, p]; };
   const toastAfter = async (p, prev, re) => { await p.waitForFunction(([pv, r]) => { const t = document.querySelector("#toast").textContent; return t !== pv && new RegExp(r, "i").test(t); }, [prev, re.source], { timeout: 15000 }).catch(() => {}); return p.textContent("#toast"); };
   const login = async (p, user, pw) => { await p.fill("input[name=user]", user); await p.fill("input[name=password]", pw); await Promise.all([p.waitForLoadState("load"), p.click("form button")]); };
   try {
@@ -43,6 +43,12 @@ const rawCode = /\b[A-Z]{2,}_[A-Z_]{2,}\b|Traceback|Error\(|Errno|\{"error"/;   
     await login(p, VIEWER[0], VIEWER[1]); await p.waitForURL(u => !/\/login/.test(u.pathname), { timeout: 15000 }).catch(() => {}); await p.waitForSelector("#findings details.grp-d", { timeout: 20000 }).catch(() => {});
     await p.evaluate(() => document.querySelectorAll("#findings details.grp-d").forEach(d => d.open = true)); await p.waitForTimeout(100);
     check("viewer: the page opens and says it is read-only", await p.isVisible("#viewer-badge"), await p.evaluate(() => document.body.className));
+    // #65: a view-only account opens the help panel and can close it again, with the button and with Escape
+    await p.click("button[data-help=findings]"); await p.waitForTimeout(100); const helpOpen = await p.isVisible("#helpbox");
+    check("viewer: the help panel opens and shows its Close button", helpOpen && await p.isVisible("#help-close"));
+    if (await p.isVisible("#help-close")) await p.click("#help-close"); await p.waitForTimeout(50); check("viewer: Close closes the help panel", helpOpen && !(await p.isVisible("#helpbox")));
+    await p.click("button[data-help=findings]"); await p.waitForTimeout(100); await p.keyboard.press("Escape"); await p.waitForTimeout(50); check("viewer: Escape closes the help panel", !(await p.isVisible("#helpbox")));
+    await p.evaluate(() => document.getElementById("helpbox").classList.add("hidden"));
     const visibleActs = await p.evaluate(() => [...document.querySelectorAll("main button, #tab-findings button, #runnow, #runnow2")].filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !b.dataset.tab && !b.dataset.help && !b.dataset.jump && b.id !== "adv-toggle" && b.id !== "theme-toggle" && b.id !== "logout" && !b.closest("summary"); }).map(b => b.id || b.textContent.trim().slice(0, 30)));
     check("viewer: no action button is visible", visibleActs.length === 0, visibleActs.slice(0, 6).join(", "));
     for (const tab of ["setup", "settings"]) {

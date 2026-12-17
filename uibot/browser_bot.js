@@ -19,13 +19,80 @@ const server = http.createServer((req, res) => {
   if (u === "/" || u === "/index.html") { res.setHeader("Content-Type", "text/html"); return res.end(html); }
   res.statusCode = 404; res.end("{}");
 });
+// U11: every persona below has already seen the guided first visit, like any returning visitor, so it does not cover the page they test or photograph; tourPersona() opens pages that have not.
+const SEEN_TOUR = () => { try { localStorage.setItem("auditarr.tour", "1"); } catch (e) {} };
 const results = []; const check = (name, cond, info = "") => results.push([!!cond, name, String(info).slice(0, 160)]);
 const rawCode = /\b[A-Z]{2,}_[A-Z_]{2,}\b/;
+// U11 the guided first visit in a real browser, at phone and desktop width: what jsdom cannot see. The ring sits on the real element, the card is on screen and clear of it,
+// the buttons are big enough for a thumb, the page behind cannot be pressed, the keyboard stays inside, the ring's edges contrast in light and dark, and seen means seen after a real reload.
+async function tourPersona(browser, base, label, width, height) {
+  const errs = []; const open = async scheme => { const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: scheme || "light", reducedMotion: "reduce" }); const p = await ctx.newPage(); p.on("pageerror", e => errs.push(String(e))); await p.goto(base); await p.waitForSelector("#findings details.grp-d", { timeout: 15000 }); return [ctx, p]; };
+  const shown = async p => { try { await p.waitForSelector("#tour-card", { timeout: 3000 }); return true; } catch (e) { return false; } };
+  const gone = async p => { await p.waitForTimeout(700); return (await p.locator("#tour").count()) === 0; };
+  const measure = p => p.evaluate(() => {
+    const box = el => { const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, h: r.height }; };
+    const step = document.querySelector("#tour").dataset.step, row = document.getElementById(TOURROW), target = step === "today" ? document.querySelector("#today") : step === "row" ? row : row.querySelector("td.act");
+    const g = box(document.querySelector("#tour-ring")), c = box(document.querySelector("#tour-card")), t = box(target), W = window.innerWidth, H = window.innerHeight;
+    const btns = [...document.querySelectorAll("#tour-card button:not(.hidden)")].map(box), top = document.elementFromPoint(4, 4);
+    return { step, text: document.querySelector("#tour-p").textContent, n: document.querySelector("#tour-n").textContent,
+      ringOnTarget: Math.abs(g.l - t.l) < 2 && Math.abs(g.r - t.r) < 2 && g.t >= t.t - 1 && g.b <= t.b + 1 && g.h >= 24 && g.t >= 0 && g.b <= H && g.t < H && Math.max(t.t, 0) >= g.t - 1,
+      cardOnScreen: c.l >= 0 && c.r <= W + 1 && c.t >= 0 && c.b <= H + 1, cardClear: c.t >= g.b || c.b <= g.t,
+      thumb: btns.length >= 2 && btns.every(b => b.h >= 24 && b.l >= 0 && b.r <= W + 1 && b.b <= H + 1), blocked: !!top && !!top.closest("#tour"),
+      focusIn: document.querySelector("#tour-card").contains(document.activeElement), noSideScroll: document.documentElement.scrollWidth <= W + 1, geo: JSON.stringify([g, c, t].map(o => [o.l, o.t, o.r, o.b].map(Math.round))) };
+  });
+  let ctx, p; try {
+  [ctx, p] = await open();
+  check(`${label} tour: the guided visit starts on a first open`, await shown(p));
+  if (!(await p.locator("#tour-card").count())) { await ctx.close(); return; }
+  const want = ["today", "row", "buttons"];
+  for (let i = 0; i < want.length; i++) {
+    await p.waitForTimeout(150); const m = await measure(p);
+    check(`${label} tour: step ${i + 1} rings the real ${want[i] === "today" ? "Today panel" : want[i] === "row" ? "row" : "buttons of that row"}`, m.step === want[i] && m.ringOnTarget && m.n === `${i + 1} of ${want.length}`, `${m.step} ${m.n} ${m.geo}`);
+    check(`${label} tour: step ${i + 1} card is on screen, clear of what it points at, with thumb-sized buttons`, m.cardOnScreen && m.cardClear && m.thumb && m.noSideScroll, `${JSON.stringify({ on: m.cardOnScreen, clear: m.cardClear, thumb: m.thumb, side: m.noSideScroll })} ${m.geo}`);
+    check(`${label} tour: step ${i + 1} keeps the keyboard in the card and the page behind cannot be pressed`, m.focusIn && m.blocked);
+    check(`${label} tour: step ${i + 1} is two short sentences`, m.text.split(/(?<=[.?!])\s+/).length === 2 && m.text.split(/\s+/).length <= 40, m.text);   // fixed: the brief for every step is two sentences, 40 words at most
+    if (i === 1) { await p.keyboard.press("Tab"); await p.keyboard.press("Tab"); await p.keyboard.press("Tab"); await p.keyboard.press("Shift+Tab"); check(`${label} tour: Tab and Shift+Tab stay inside the card`, (await measure(p)).focusIn); await p.focus("#tour-next"); }
+    if (i === 2) { const axePath = path.join(__dirname, "node_modules", "axe-core", "axe.min.js");
+      if (fs.existsSync(axePath)) { await p.addScriptTag({ path: axePath }); const bad = await p.evaluate(async () => (await window.axe.run(document.querySelector("#tour"), { runOnly: ["wcag2a", "wcag2aa"] })).violations.filter(v => v.impact === "serious" || v.impact === "critical").map(v => `${v.id} x${v.nodes.length}`)); check(`${label} tour: no serious/critical accessibility violations in the card`, bad.length === 0, bad.join(", ")); } }
+    await p.keyboard.press("Enter");   // Next (Done on the last step) holds the focus: Enter walks the whole tour
+  }
+  check(`${label} tour: Done on the last step closes it`, await gone(p));
+  await p.reload(); await p.waitForSelector("#findings details.grp-d", { timeout: 15000 });
+  check(`${label} tour: after a reload it does not come back`, await gone(p));
+  await p.click("button[data-help=start]", { timeout: 5000 }); await p.click("#tour-again", { timeout: 5000 });
+  check(`${label} tour: Show the tour again in the ? help brings it back`, await shown(p) && !(await p.isVisible("#helpbox")));
+  await p.keyboard.press("Escape");
+  check(`${label} tour: Escape closes it and focus returns to the ? button`, await gone(p) && await p.evaluate(() => document.activeElement === document.querySelector("nav button.help")));
+  await ctx.close();
+  for (let i = 0; i < want.length; i++) {   // Skip on every step, each in a browser that has never seen the tour
+    [ctx, p] = await open(); const up = await shown(p); for (let k = 0; k < i; k++) await p.click("#tour-next"); await p.click("#tour-skip"); const closed = await gone(p);
+    await p.reload(); await p.waitForSelector("#findings details.grp-d", { timeout: 15000 });
+    check(`${label} tour: Skip the tour on step ${i + 1} closes it for good`, up && closed && await gone(p)); await ctx.close();
+  }
+  for (const scheme of ["light", "dark"]) {   // the ring: an accent line against the panel it surrounds, a white line against the dimmed page around it
+    [ctx, p] = await open(scheme); await shown(p);
+    const c = await p.evaluate(() => {
+      const rgb = v => { const e = document.createElement("i"); e.style.color = v; document.body.appendChild(e); const m = getComputedStyle(e).color.match(/[\d.]+/g).map(Number); e.remove(); return m; };
+      const lum = ([r, g, b]) => { const f = x => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+      const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+      const css = getComputedStyle(document.documentElement), v = n => rgb(css.getPropertyValue(n).trim()), sh = getComputedStyle(document.querySelector("#tour-ring")).boxShadow;
+      const layers = (sh.match(/rgba?\([^)]*\)/g) || []).map(x => x.match(/[\d.]+/g).map(Number));   // the colours the browser really paints: inner line, outer line, the dimming
+      if (layers.length !== 3) return { dim: 0, inner: 0, outer: 0, shadow: sh.slice(0, 140) };   // fixed: the ring is drawn as exactly these three layers
+      const a = layers[2].length > 3 ? layers[2][3] : 1, dimmed = v("--bg").map(x => x * (1 - a));
+      return { inner: ratio(layers[0], v("--panel")), outer: ratio(layers[1], dimmed), dim: a, shadow: sh.slice(0, 140) };
+    });
+    check(`${label} tour: the ring stands out in the ${scheme} theme, inside and outside`, c.dim > 0 && c.inner >= 3 && c.outer >= 3, JSON.stringify(c));   // fixed: 3 to 1 is what WCAG asks of the edge of a control
+    if (label === "desktop" || scheme === "dark") await p.screenshot({ path: path.join(__dirname, "screens", `tour-${label}-${scheme}.png`) });
+    await ctx.close();
+  }
+  } catch (e) { check(`${label} tour: the persona ran without a stuck step`, false, String(e).split("\n")[0]); try { await ctx.close(); } catch (x) {} }
+  check(`${label} tour: no JavaScript errors`, errs.length === 0, errs.slice(0, 2).join(" | "));
+}
 (async () => {
   let base = dataDir; if (!LIVE) { await new Promise(r => server.listen(0, "127.0.0.1", r)); base = `http://127.0.0.1:${server.address().port}/`; }
   const browser = await chromium.launch(); fs.mkdirSync(path.join(__dirname, "screens"), { recursive: true });
   if (LIVE) {   // Q37 phone persona: a whole task done with a thumb on a phone-sized touch screen in the simple view - find a row, act, confirm, undo
-    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }); const ph = await ctx.newPage(); const pErr = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }); await ctx.addInitScript(SEEN_TOUR); const ph = await ctx.newPage(); const pErr = [];
     ph.on("pageerror", e => pErr.push(String(e)));
     const onScreen = async loc => { const r = await loc.boundingBox(); return !!r && r.x >= -1 && r.x + r.width <= 391 && r.y >= -1 && r.y + r.height <= 845 && r.height >= 24; };   // inside the screen and big enough for a thumb
     try {
@@ -58,7 +125,8 @@ const rawCode = /\b[A-Z]{2,}_[A-Z_]{2,}\b/;
     check("phone persona: no JavaScript errors", pErr.length === 0, pErr.slice(0, 2).join(" | ")); await ctx.close();
   }
   for (const [label, width, height] of WIDTHS) {
-    const page = await browser.newPage({ viewport: { width, height } }); const jsErrors = [];
+    if (!LIVE) await tourPersona(browser, base, label, width, height);
+    const page = await browser.newPage({ viewport: { width, height } }); await page.addInitScript(SEEN_TOUR); const jsErrors = [];
     const origin = new URL(base).origin;
     page.on("pageerror", e => jsErrors.push(String(e))); page.on("console", m => {   // a third-party resource that the network blocks (a CDN beacon, an analytics script injected by the proxy) is not a page error
       if (m.type() !== "error") return; const loc = m.location && m.location(); const where = loc && loc.url ? loc.url : "";
@@ -176,7 +244,7 @@ const rawCode = /\b[A-Z]{2,}_[A-Z_]{2,}\b/;
     check(`${label}: no JavaScript errors`, jsErrors.length === 0, jsErrors.slice(0, 2).join(" | "));
     await page.close();
     if (!LIVE) {   // Q35: one picture per tab, from a fresh page with a pinned clock
-      const ctx = await browser.newContext({ viewport: { width, height }, timezoneId: "UTC", locale: "en-US", reducedMotion: "reduce", colorScheme: "light" });
+      const ctx = await browser.newContext({ viewport: { width, height }, timezoneId: "UTC", locale: "en-US", reducedMotion: "reduce", colorScheme: "light" }); await ctx.addInitScript(SEEN_TOUR);
       const tp = await ctx.newPage(); const tabErrors = []; tp.on("pageerror", e => tabErrors.push(String(e)));
       await tp.clock.setFixedTime(new Date(FIXED_NOW)); await tp.goto(base); await tp.waitForSelector("#findings details.grp-d", { timeout: 15000 });
       for (const [tab, adv] of TABS) {

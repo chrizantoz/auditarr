@@ -75,6 +75,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self): self._route("PUT")
     def do_PATCH(self): self._route("PATCH")
     def do_DELETE(self): self._route("DELETE")
+    def _signin(self, parts):
+        """A sign-in proxy in front of Auditarr, the way Sonarr's hook messages meet it behind a public address (2026-12-16: 17 days, no message arrived).
+        /signin/redirect/... sends everyone to a login page (302), /signin/page/... answers with that page itself (200 HTML), /signin/other/... is some other app."""
+        kind = parts[0] if parts else "redirect"
+        if kind == "other": return self._send(200, {"status": "ok"})
+        if kind == "page":
+            raw = b"<!DOCTYPE html><html><head><title>Sign in</title></head><body><form method=post><input name=username><input type=password name=password></form></body></html>"
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw); return
+        self.send_response(302); self.send_header("Location", "/signin/page/?rd=" + "/".join(parts[1:])); self.send_header("Content-Length", "0"); self.end_headers()
     def _route(self, method):
         u = urlparse(self.path); q = parse_qs(u.query); parts = u.path.strip("/").split("/")
         if u.path == "/__calls": return self._send(200, self.server.calls)
@@ -88,6 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if app == "whisper": return self._asr(parts[1:], q)   # fake Whisper: speech at fixed irregular times, so a shifted subtitle file is measurable
         body = self._body() if method != "GET" else None
+        if app == "signin": return self._signin(parts[1:])
         ch = getattr(self.server, "chaos", None)   # Q15: random 500s, slow answers, one service vanishing mid-run
         if ch and app in ("sonarr", "radarr", "whisparr", "sportarr", "bazarr"):
             ch["n"][app] = ch["n"].get(app, 0) + 1; r = ch["rnd"].random()

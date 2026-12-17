@@ -384,9 +384,11 @@ _NAME_MAP = {"REMEDIATE_MIN_AGE_HOURS": "REMEDIATE_MIN_AGE_H", "REMEDIATE_FILE_M
              "PAPERCLIP_MIN_SEVERITY": "PAPERCLIP_MIN_SEV", "PLEX_MIN_AGE_HOURS": "PLEX_MIN_AGE_H"}
 SETTINGS = {}   # UI-saved overrides (kv 'settings')
 OVR = {}        # per-run overrides, set by /run?KEY=VAL, cleared after the run
+CHECK_SWITCH = {"INDEXER_DOWN": "INDEXER_CHECK"}   # H5: checks about an app, not a title -> the setting that switches them off. 'Ignore everywhere' turns that setting off (shown on Settings, one click to undo)
 def setting(name):
     """Effective raw string value of a settable knob."""
     if name in OVR: return str(OVR[name])
+    if name in CHECK_SWITCH.values() and name in ignore_switched_off(): return "off"   # H5: an earlier 'Ignore everywhere' line in ignore.txt is that check's setting being off, until Settings turns it on
     if name in SETTINGS: return str(SETTINGS[name])
     v = E(name); return v if v is not None else SETTABLE[name][1]
 def validate_setting(name, value):
@@ -2091,13 +2093,31 @@ def load_ignores():
             if not line: continue
             code, _, pat = line.partition(":"); rules.append((code.strip().upper(), re.compile(pat.strip(), re.I) if pat.strip() else None))
     return rules
-CHECK_SWITCH = {"INDEXER_DOWN": "INDEXER_CHECK"}   # H5: checks about an app, not a title -> the setting that switches them off. 'Ignore everywhere' turns that setting off (shown on Settings, one click to undo)
 def ignored(rules, code, label, fid_hash):
     for c, pat in rules:
         if c.lower() == fid_hash: return True
-        if c == code and pat is None and code in CHECK_SWITCH: continue   # H5: an 'every title' line hid every app's indexer warnings for good, out of sight (2026-11-23 -> 3 weeks of failing indexers unseen)
         if c in (code, "*") and (pat is None or pat.search(label)): return True
     return False
+def ignore_switched_off():
+    """H5: {setting: check} for the checks about apps that an earlier 'Ignore everywhere' switched off with a bare line in ignore.txt.
+    That line is honoured as the setting being off, and Settings says so (2026-11-23: one press hid failing indexers for weeks, out of sight)."""
+    try: lines = open(IGNORE_FILE, "rb").read().splitlines() if os.path.exists(IGNORE_FILE) else []
+    except OSError: return {}
+    return {CHECK_SWITCH[c]: c for c in map(bare_ignore_code, lines) if c in CHECK_SWITCH}
+def bare_ignore_code(line):
+    """The check code when an ignore.txt line is a bare whole-check rule (read the way load_ignores reads it, without compiling any pattern), else ''."""
+    rule = re.split(r"(?:^|\s+)#", line.decode("utf-8", "replace").strip(), maxsplit=1)[0].strip(); c, _, pat = rule.partition(":")
+    return "" if pat.strip() else c.strip().upper()
+def drop_bare_ignore(code):
+    """Take the bare whole-check line(s) for `code` out of ignore.txt (read the way load_ignores reads them); every other rule stays byte for byte, and the file ends with a newline."""
+    if not os.path.exists(IGNORE_FILE): return 0
+    lines = open(IGNORE_FILE, "rb").read().splitlines(keepends=True)
+    keep = [l for l in lines if bare_ignore_code(l) != code]
+    if len(keep) == len(lines): return 0
+    out = b"".join(keep); out += b"\n" if out and out[-1:] not in (b"\n", b"\r") else b""   # the other rules stay byte for byte; the file still ends with a newline
+    tmp = IGNORE_FILE + ".tmp"
+    with open(tmp, "wb") as f: f.write(out)
+    os.chmod(tmp, os.stat(IGNORE_FILE).st_mode & 0o7777); os.replace(tmp, IGNORE_FILE); return len(lines) - len(keep)
 
 def store_links(conn, apps, items, inv):
     """Deep links per file: Plex episode/movie page (by ratingKey) and the title's page in its arr."""
@@ -2428,7 +2448,7 @@ def run_once():
     if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
-    for c_ in sorted({c for c, pat in rules if pat is None and c in CHECK_SWITCH}): log(f"ignore.txt: the line '{c_}' no longer hides anything - that check is about apps, not titles; set {CHECK_SWITCH[c_]} to off to stop it")
+    for k_, c_ in sorted(ignore_switched_off().items()): log(f"{CHECK_NAMES.get(c_, c_)}: switched off by an earlier 'Ignore everywhere' (a line in ignore.txt) - turn {k_} on in Settings to see it again")
     seen = set(); new = []
     def upsert(app, fid, code, sev, label, path, detail):
         fidh = hashlib.sha1(f"{app}|{fid}|{code}".encode()).hexdigest()[:16]
@@ -2735,7 +2755,8 @@ def resolve_finding(conn, fid, note=None):
 def add_ignore_rule(line):
     line = line.strip(); cut = line.find(" #"); key = (line[:cut] if cut >= 0 else line).strip()   # comment after the rule; plain split, no regex on user text
     if os.path.exists(IGNORE_FILE) and any(re.split(r"(?:^|\s+)#", l.strip(), 1)[0].strip() == key for l in open(IGNORE_FILE)): return   # already there
-    with open(IGNORE_FILE, "a") as f: f.write(line.rstrip() + "\n")
+    lead = "\n" if os.path.exists(IGNORE_FILE) and os.path.getsize(IGNORE_FILE) and open(IGNORE_FILE, "rb").read()[-1:] not in (b"\n", b"\r") else ""   # a file saved without a last newline: the rule must not glue onto its last line
+    with open(IGNORE_FILE, "a") as f: f.write(lead + line.rstrip() + "\n")
 def ui_ignore(conn, body, actor):
     """{id} -> silence this finding; {code, show} -> silence that check for every title starting with show."""
     if body.get("id"):
@@ -5065,7 +5086,8 @@ def ui_history(conn):
 def ui_settings_get():
     items = []
     for name, (kind, default, help_) in SETTABLE.items():
-        src = "per-run override" if name in OVR else "saved in UI" if name in SETTINGS else "container env" if E(name) is not None else "default"
+        off_by = ignore_switched_off().get(name) if name in CHECK_SWITCH.values() and name not in OVR else None   # H5
+        src = "per-run override" if name in OVR else "an earlier Ignore everywhere" if off_by else "saved in UI" if name in SETTINGS else "container env" if E(name) is not None else "default"
         val = setting(name); envv = E(name)
         if kind == "secret": val = ("••••" + val[-4:]) if val else ""; envv = "(set)" if envv else None
         items.append(dict(name=name, kind=kind, default=default, env=envv, saved=bool(SETTINGS.get(name)) if kind == "secret" else SETTINGS.get(name), value=val, source=src, help=help_))
@@ -5074,6 +5096,7 @@ def ui_settings_get():
             try: sk = orphan_skip_info(c_)
             finally: c_.close()
             items[-1]["notes"] = [f"{f}: {n}" for f, n in sk["notes"].items()] + [f"Left out: {b}" for b in sk["left_out"]]
+        if off_by: items[-1]["notes"] = [f'Off because "Ignore everywhere" was pressed on "{CHECK_NAMES.get(off_by, off_by)}" earlier. Turn it on to see these again.']
     warn = "REMEDIATE=on will be downgraded to dryrun: REMEDIATE_CONFIRM is not set in the container env" if setting("REMEDIATE") == "on" and REMEDIATE_CONFIRM != "I_UNDERSTAND_FILES_WILL_BE_DELETED" else ""
     return {"items": items, "warning": warn, "run_in_progress": RUN_LOCK.locked()}
 def ui_settings_post(conn, body, actor):
@@ -5090,6 +5113,11 @@ def ui_settings_post(conn, body, actor):
             else: new[k] = v
     except ValueError as e: return 400, {"error": str(e)}
     for k in reset: new.pop(k, None)
+    for k, c in ignore_switched_off().items():   # H5: turning a check on undoes the earlier 'Ignore everywhere' that switched it off
+        if (k in changes and str(changes[k]).strip().lower() == "on") or (k in reset and body.get("reset") != "all" and SETTABLE[k][1] == "on"):
+            try: drop_bare_ignore(c)
+            except OSError as e: return 500, {"error": f"could not take the old line out of ignore.txt: {e}"}
+            record_action(conn, "on", "ignore", "ui", c, "every app", f"{c} switched back on by {actor}: the earlier 'Ignore everywhere' line left ignore.txt", "ignore.txt")
     old_skip = list(ORPHAN_SKIP)
     conn.execute("INSERT OR REPLACE INTO kv VALUES('settings',?)", (json.dumps(new),)); conn.commit(); load_settings(conn)
     mask = lambda k, v: ("••••" + str(v)[-4:] if v else v) if SETTABLE[k][0] == "secret" else v   # secrets never leave the database in clear

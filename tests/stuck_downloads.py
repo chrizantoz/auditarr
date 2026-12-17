@@ -69,8 +69,9 @@ def plant(app, fid, code, label, detail, fid_h="stuck1"):
     conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,'high',?,NULL,?,?,?,NULL,0,1,0)",
                  (fid_h, app, fid, code, label, detail, now, now)); conn.commit()
 # ---- H5 (2026-12-16): an indexer failed for days and no row came. A Radarr 7 answered /api/v3/health with the warning below (indexer name changed);
-# the nightly run made the row and then dropped it, because one press of "Ignore 'Indexer not working' everywhere" on 2026-11-23 (one Whisparr
-# warning on the page) had written this line to ignore.txt. A check about apps has no titles: that line switched it off for every app, out of sight.
+# the nightly run made the row and then dropped it, because one press of "Ignore 'Indexer not working' everywhere" on 2026-11-23 had written this
+# line to ignore.txt. A check about apps has no titles: that line switched it off for every app, and nothing on the page said so. The press was a
+# choice, so the line stays honoured, but as the check's setting being off: Settings shows it with the reason, and turning it on takes the line out.
 REAL_HEALTH = [{"source": "IndexerLongTermStatusCheck", "type": "warning", "message": "Indexers unavailable due to failures for more than 6 hours: Public Tracker (Prowlarr)",
                 "wikiUrl": "https://wiki.servarr.com/radarr/system#indexers-are-unavailable-due-to-failures"}]
 OLD_UI_LINE = "INDEXER_DOWN   # every title, silenced via UI"   # exactly what the old 'Ignore everywhere' button wrote
@@ -83,23 +84,47 @@ def night():
     return [r for r in out if r[2] == "INDEXER_DOWN"]
 ix_r = [r for r in night() if r[0] == "radarr"]
 check("H5: Radarr's real health answer becomes an 'Indexer not working' row", len(ix_r) == 1 and "Public Tracker (Prowlarr)" in ix_r[0][4], ix_r)
-open(audit.IGNORE_FILE, "a").write(OLD_UI_LINE + "\n")
-check("H5: the line the old 'Ignore everywhere' wrote no longer hides it (the row comes back on the first night)", [r for r in night() if r[0] == "radarr"] == ix_r, night())
+def shown(): return next(x for x in audit.ui_settings_get()["items"] if x["name"] == "INDEXER_CHECK")
+BEFORE, AFTER = "HI10P: ^Some Show\nINDEXER_DOWN: ^Sonarr indexers   # one app, by pattern: stays\n", "0123456789abcdef   # NO_SUBS Some Show S01E01"   # the last line has no newline
+open(audit.IGNORE_FILE, "w").write(BEFORE + OLD_UI_LINE + "\n" + AFTER)
+check("H5: the line an earlier 'Ignore everywhere' wrote is still honoured: no indexer row on the first night", not night(), night())
+s_ = shown()
+check("…as the check switched off, and Settings says so with the reason", audit.setting("INDEXER_CHECK") == "off" and s_["value"] == "off" and s_["source"] == "an earlier Ignore everywhere"
+      and any("Ignore everywhere" in n and "Turn it on" in n for n in s_.get("notes") or []), s_)
+code, obj = audit.ui_settings_post(conn, {"set": {"INDEXER_CHECK": "on"}}, "test")
+check("H5: turning it on in Settings takes that line out, keeps every other rule byte for byte and ends the file with a newline", code == 200 and open(audit.IGNORE_FILE).read() == BEFORE + AFTER + "\n", (code, open(audit.IGNORE_FILE).read()))
+check("…the next night has the row again, and Settings no longer gives the reason", [r for r in night() if r[0] == "radarr"] == ix_r and shown()["value"] == "on" and not shown().get("notes"), (night(), shown()))
+open(audit.IGNORE_FILE, "w").write("HI10P: ^Some Show\r\n" + OLD_UI_LINE)   # Windows line ends, and the old line last with no newline after it
+audit.ui_settings_post(conn, {"set": {"INDEXER_CHECK": "on"}}, "test")
+check("…also when the old line is the last one with no newline after it", open(audit.IGNORE_FILE, newline="").read() == "HI10P: ^Some Show\r\n" and audit.setting("INDEXER_CHECK") == "on", repr(open(audit.IGNORE_FILE, newline="").read()))
+open(audit.IGNORE_FILE, "w").write(BEFORE + AFTER)
 rid = fid_hash("radarr", ix_r[0][1], "INDEXER_DOWN"); plant("radarr", ix_r[0][1], "INDEXER_DOWN", ix_r[0][3], ix_r[0][4], rid)
 code, obj = audit.ui_ignore(conn, {"code": "INDEXER_DOWN", "show": ""}, "test")
-check("H5: 'Ignore everywhere' on it turns the check's setting off, where Settings shows it", code == 200 and audit.setting("INDEXER_CHECK") == "off" and obj.get("setting") == "INDEXER_CHECK", (code, obj, audit.setting("INDEXER_CHECK")))
+check("H5: 'Ignore everywhere' on it now turns the check's setting off, where Settings shows it", code == 200 and audit.setting("INDEXER_CHECK") == "off" and obj.get("setting") == "INDEXER_CHECK", (code, obj, audit.setting("INDEXER_CHECK")))
 check("…closes the open row, says how to undo it in plain words, and adds nothing to ignore.txt",
       conn.execute("SELECT resolved_at FROM finding WHERE id=?", (rid,)).fetchone()[0] is not None and "Settings" in obj.get("note", "") and "_" not in obj.get("note", "")
-      and open(audit.IGNORE_FILE).read().count("INDEXER_DOWN") == 1, (obj, open(audit.IGNORE_FILE).read()[-200:]))
+      and open(audit.IGNORE_FILE).read() == BEFORE + AFTER, (obj, open(audit.IGNORE_FILE).read()[-200:]))
 check("…and the next night makes no indexer rows", not night())
 audit.ui_settings_post(conn, {"reset": ["INDEXER_CHECK"]}, "test")
 plant("radarr", ix_r[0][1], "INDEXER_DOWN", ix_r[0][3], ix_r[0][4], rid)
 code, obj = audit.ui_ignore(conn, {"id": rid}, "test")
 check("H5: Ignore on the row hides that warning the next night", code == 200 and not [r for r in night() if r[0] == "radarr"], night())
+check("…and its rule gets a line of its own although ignore.txt had no newline at the end", open(audit.IGNORE_FILE).read().startswith(BEFORE + AFTER + "\n" + rid), open(audit.IGNORE_FILE).read()[-160:])
+
 W["health"]["radarr"] = [dict(REAL_HEALTH[0], message="Indexers unavailable due to failures for more than 6 hours: Paid Indexer (Prowlarr), Public Tracker (Prowlarr)")]
 later = [r for r in night() if r[0] == "radarr"]
 check("…but not a later warning that names another indexer", len(later) == 1 and "Paid Indexer" in later[0][4], later)
 W["health"]["radarr"] = []
+# ---- every write to ignore.txt keeps the person's rules whole (2026-12-16): a file saved without a last newline glued the next Ignore onto its last rule, and both broke
+open(audit.IGNORE_FILE, "w").write("HI10P: ^Some Show")   # a hand-written rule, no newline after it
+plant("sonarr", 4242, "NO_SUBS", "Other Show S01E02", "no subtitles", "abcdef0123456789")
+code, obj = audit.ui_ignore(conn, {"id": "abcdef0123456789"}, "test"); rules = audit.load_ignores()
+check("Ignore on a row of a file with no last newline: the old rule and the new one both work",
+      code == 200 and audit.ignored(rules, "HI10P", "Some Show S02E03", "0" * 16) and audit.ignored(rules, "NO_SUBS", "Other Show S01E02", "abcdef0123456789"), (code, open(audit.IGNORE_FILE).read()))
+code, obj = audit.ui_ignore(conn, {"code": "HI10P", "show": "Third Show"}, "test"); rules = audit.load_ignores()
+check("…and so do later presses; the file always ends with a newline", code == 200 and audit.ignored(rules, "HI10P", "Third Show S01E01", "0" * 16) and audit.ignored(rules, "HI10P", "Some Show S01E01", "0" * 16)
+      and audit.ignored(rules, "NO_SUBS", "x", "abcdef0123456789") and open(audit.IGNORE_FILE).read().endswith("\n"), open(audit.IGNORE_FILE).read())
+open(audit.IGNORE_FILE, "w").write("")
 
 # ---- Take off the queue
 row = next(a for a in got if a[0] == "radarr")

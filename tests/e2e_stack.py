@@ -275,6 +275,7 @@ _c = _sq.connect(os.path.join(CFG, "state.db"), timeout=60); _r = _c.execute("SE
 if _r and os.path.exists(_r[3]):
     _c.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES('e2e-sync',?,?,'SUBS_OUT_OF_SYNC','medium',?,?,'embedded track 2: subtitles 3.8s late (3/3 samples agree) | fix: shift | lang=en | src=embedded:2',?,?,NULL,0,1,0)", (_r[0], _r[1], _r[2], _r[3], time.time(), time.time())); _c.commit()
 _c.close()
+open(os.path.join(CFG, "ignore.txt"), "a").write("INDEXER_DOWN   # every title, silenced via UI\n")   # H5: the line the old 'Ignore everywhere' button wrote; it hid every app's failing indexers for weeks
 # ---- a fresh run so the restored duplicate is a finding again, then the real browser clicks the real page
 api("/run"); t2 = time.time(); ph = None
 while time.time() - t2 < 240:
@@ -285,7 +286,8 @@ _c = _sq.connect(os.path.join(CFG, "state.db"), timeout=60); _o = _c.execute("SE
 check("an audit run keeps a 'Subtitles out of sync' row on an unchanged file open (only its own check or a fix closes it)", _r is not None and _o is not None and _o[0] is None, (_r, _o))
 _c = _sq.connect(os.path.join(CFG, "state.db"), timeout=60); _c.execute("UPDATE finding SET resolved_at=? WHERE id='e2e-sync'", (time.time(),)); _c.commit(); _c.close()   # planted row done; the timing checks further down expect a clean slate
 s, st = api("/api/state"); check("second run re-detects the restored duplicate", any(os.path.basename(dup) in (f["path"] or "") for f in st.get("findings", []) if f["check"] == "DUPLICATE_VIDEO"), ph)
-check("F16: the download taken off the queue does not come back on the next audit; the failing indexer stays", not st.get("counts", {}).get("IMPORT_STUCK") and st.get("counts", {}).get("INDEXER_DOWN"), st.get("counts"))
+check("F16: the download taken off the queue does not come back on the next audit; the failing indexer stays, even with the old 'Ignore everywhere' line in ignore.txt (H5)", not st.get("counts", {}).get("IMPORT_STUCK") and st.get("counts", {}).get("INDEXER_DOWN"), st.get("counts"))
+check("H5: the run log says that line no longer hides anything and names the setting", "the line 'INDEXER_DOWN' no longer hides anything" in tail(10**6) and "set INDEXER_CHECK to off" in tail(10**6), tail(5))
 bot = os.path.join(ROOT, "uibot", "browser_bot.js")
 if os.path.exists(os.path.join(ROOT, "uibot", "node_modules", "playwright")):
     p = subprocess.run(["node", bot, os.path.join(ROOT, "ui.html"), BASE], capture_output=True, text=True, timeout=600)

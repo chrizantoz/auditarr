@@ -930,7 +930,7 @@ def stuck_pass(conn, apps, upsert, now=None):
 # Every arr Auditarr talks to (Sonarr, Radarr, Whisparr, Sportarr) speaks API v3, so queue/{id} and health live under /api/v3 for all of them.
 QUEUE_CODES = ("DOWNLOAD_STUCK", "IMPORT_STUCK")
 ARR_TITLES = {}   # app -> {series/movie id: (title, folder)}; filled by collect() so a stuck download can say what it is for
-QUEUE_FID = 10 ** 10; INDEXER_FID = 2 * 10 ** 10   # finding ids (negative, like missing items) that can never meet a file id or an episode id
+QUEUE_FID = 10 ** 10; INDEXER_FID = 2 * 10 ** 10   # finding ids (negative, like missing items) that can never meet a file id or an episode id; each adds an 8-hex-digit hash (< 4.3e9), so the two ranges never meet either
 INDEXER_SOURCES = ("IndexerLongTermStatusCheck", "IndexerSearchCheck", "IndexerRssCheck")   # failing for 6+ hours / nothing to search with / nothing for RSS
 def _ago(h): return f"{h / 24:.0f} days" if h >= 48 else f"{max(h, 1):.0f} hour{'s' if round(h) != 1 else ''}"
 def _when(v):
@@ -977,12 +977,13 @@ def stuck_downloads(app, records, now, titles=None, first_seen=None):
         out.append((fid, code, sev, label, folder, detail))
     return out
 def indexer_rows(app, health):
-    """F16: the app's own health warnings about indexers -> [(fid, code, sev, label, folder, detail)]."""
+    """F16: the app's own health warnings about indexers -> [(fid, code, sev, label, folder, detail)].
+    One row per warning text (H5): silencing a row hides that warning about those indexers, not every later warning of its kind from the same app."""
     out = []
     for h in health or []:
         src = str(h.get("source") or "")
         if src not in INDEXER_SOURCES: continue
-        fid = -(INDEXER_FID + INDEXER_SOURCES.index(src)); sev = "high" if str(h.get("type") or "").lower() == "error" or src != "IndexerLongTermStatusCheck" else "medium"
+        fid = -(INDEXER_FID + int(hashlib.sha1(f"{src}|{h.get('message') or ''}".encode()).hexdigest()[:8], 16)); sev = "high" if str(h.get("type") or "").lower() == "error" or src != "IndexerLongTermStatusCheck" else "medium"
         out.append((fid, "INDEXER_DOWN", sev, f"{SERVICE_NAMES.get(app, app.capitalize())} indexers", None, f"{src}: {str(h.get('message') or '')[:300]} | {h.get('type') or '?'}"))
     return out
 def queue_link(apps, app, code):
@@ -2090,9 +2091,11 @@ def load_ignores():
             if not line: continue
             code, _, pat = line.partition(":"); rules.append((code.strip().upper(), re.compile(pat.strip(), re.I) if pat.strip() else None))
     return rules
+CHECK_SWITCH = {"INDEXER_DOWN": "INDEXER_CHECK"}   # H5: checks about an app, not a title -> the setting that switches them off. 'Ignore everywhere' turns that setting off (shown on Settings, one click to undo)
 def ignored(rules, code, label, fid_hash):
     for c, pat in rules:
         if c.lower() == fid_hash: return True
+        if c == code and pat is None and code in CHECK_SWITCH: continue   # H5: an 'every title' line hid every app's indexer warnings for good, out of sight (2026-11-23 -> 3 weeks of failing indexers unseen)
         if c in (code, "*") and (pat is None or pat.search(label)): return True
     return False
 
@@ -2425,6 +2428,7 @@ def run_once():
     if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
+    for c_ in sorted({c for c, pat in rules if pat is None and c in CHECK_SWITCH}): log(f"ignore.txt: the line '{c_}' no longer hides anything - that check is about apps, not titles; set {CHECK_SWITCH[c_]} to off to stop it")
     seen = set(); new = []
     def upsert(app, fid, code, sev, label, path, detail):
         fidh = hashlib.sha1(f"{app}|{fid}|{code}".encode()).hexdigest()[:16]
@@ -2744,6 +2748,13 @@ def ui_ignore(conn, body, actor):
         ids = [r[0] for r in conn.execute("SELECT id FROM finding WHERE resolved_at IS NULL AND check_code=? AND label LIKE ?", (body["code"].upper(), body["show"] + "%"))]
         for i in ids: resolve_finding(conn, i)
         record_action(conn, "on", "ignore", "ui", body["code"], body["show"], f"{body['code']} silenced for show by {actor}", f"{len(ids)} findings"); n = len(ids)
+    elif body.get("code") and body["code"].upper() in CHECK_SWITCH:   # H5: a check about apps, not titles: 'everywhere' is its setting, which Settings shows and can turn back on
+        code_ = body["code"].upper(); key = CHECK_SWITCH[code_]
+        ids = [r[0] for r in conn.execute("SELECT id FROM finding WHERE resolved_at IS NULL AND check_code=?", (code_,))]
+        for i in ids: resolve_finding(conn, i)
+        record_action(conn, "on", "ignore", "ui", code_, "every app", f"{code_} switched off by {actor} ({key} = off)", f"{len(ids)} findings")
+        st, obj = ui_settings_post(conn, {"set": {key: "off"}}, actor)   # also refreshes the reports
+        return (200, {"ok": True, "silenced": len(ids), "setting": key, "note": f'The "{CHECK_NAMES.get(code_, code_)}" check is off for every app now. Settings can turn it back on.'}) if st == 200 else (st, obj)
     elif body.get("code"):   # whole check, every title
         add_ignore_rule(f"{body['code'].upper()}   # every title, silenced via UI")
         ids = [r[0] for r in conn.execute("SELECT id FROM finding WHERE resolved_at IS NULL AND check_code=?", (body["code"].upper(),))]
@@ -4899,7 +4910,7 @@ def ui_state(conn):
     for f_ in latest.get("findings") or []:
         if f_.get("check") in SUB_CODES: f_["ai"] = aim.get(f_.get("title") or f_.get("label") or "", "")
     latest["jobs"] = {"active": act, "recent": recent, "held": len(HELD), "quiet": (sorted(set(HELD.values())) or [""])[0]}; latest["whisper_live"] = whisper_live(); latest["whisper_engine"] = _WL.get("engine", {}); latest["tests"] = tests_status()
-    latest["devices"] = {"available": {k: v[0] for k, v in DEVICE_PROFILES.items()}, "chosen": devices_chosen()}; latest["names"] = CHECK_NAMES; latest["sev_names"] = SEV_NAMES; latest["auth"] = {"enabled": bool(auth_conf(conn)), "user": (auth_conf(conn) or {}).get("user"), "viewer": ((auth_conf(conn) or {}).get("viewer") or {}).get("user"), "local_no_login": local_no_login(conn), "local_no_login_env": LOCAL_NO_LOGIN_ENV in ("0", "1")}
+    latest["devices"] = {"available": {k: v[0] for k, v in DEVICE_PROFILES.items()}, "chosen": devices_chosen()}; latest["names"] = CHECK_NAMES; latest["switches"] = CHECK_SWITCH; latest["sev_names"] = SEV_NAMES; latest["auth"] = {"enabled": bool(auth_conf(conn)), "user": (auth_conf(conn) or {}).get("user"), "viewer": ((auth_conf(conn) or {}).get("viewer") or {}).get("user"), "local_no_login": local_no_login(conn), "local_no_login_env": LOCAL_NO_LOGIN_ENV in ("0", "1")}
     latest["sandbox"] = SANDBOX; latest["orphan_skip"] = orphan_skip_info(conn)
     ab_ = about_info(fetch=False, conn=conn); latest["about"] = {"version": ab_["version"], "update_available": ab_["update_available"], "latest": ab_["latest"]["tag"]}
     try:

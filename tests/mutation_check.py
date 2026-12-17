@@ -38,6 +38,8 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("Auditarr's own AI subtitles replace what arrived while Whisper listened (H8)", "new = arrived() if arrived else []", "new = []", "regressions.py"),
     ("an intentional audio delay is removed anyway (H3: only the self-test's own file checks this)", 'if b is not None and not body.get("force"): return 409', 'if False: return 409', "selftest_safety.py"),
     ("the self-test's own rows stay on the page after it (H3)", "c_ = db(); refresh_reports(c_); c_.close()", "c_ = db(); c_.close()", "selftest_safety.py"),
+    ("an 'every title' line hides every app's failing indexers (H5)", "if c == code and pat is None and code in CHECK_SWITCH: continue", "if False: continue", "stuck_downloads.py"),
+    ("one silenced indexer warning hides every later one (H5)", "fid = -(INDEXER_FID + int(hashlib.sha1(f\"{src}|{h.get('message') or ''}\".encode()).hexdigest()[:8], 16))", "fid = -(INDEXER_FID + INDEXER_SOURCES.index(src))", "stuck_downloads.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

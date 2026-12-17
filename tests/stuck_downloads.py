@@ -65,11 +65,44 @@ check("both apps answered both questions", {("sonarr", "queue"), ("radarr", "que
 lk = dict(((a, f), ar) for a, f, p, ar in conn.execute("SELECT app, fid, plex, arr FROM links"))
 check("each row links to the app's queue or indexer page", all((lk.get((a[0], a[1])) or "").endswith(("/activity/queue", "/settings/indexers")) for a in got), lk)
 
-# ---- Take off the queue
-row = next(a for a in got if a[0] == "radarr")
 def plant(app, fid, code, label, detail, fid_h="stuck1"):
     conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,'high',?,NULL,?,?,?,NULL,0,1,0)",
                  (fid_h, app, fid, code, label, detail, now, now)); conn.commit()
+# ---- H5 (2026-12-16): an indexer failed for days and no row came. A Radarr 7 answered /api/v3/health with the warning below (indexer name changed);
+# the nightly run made the row and then dropped it, because one press of "Ignore 'Indexer not working' everywhere" on 2026-11-23 (one Whisparr
+# warning on the page) had written this line to ignore.txt. A check about apps has no titles: that line switched it off for every app, out of sight.
+REAL_HEALTH = [{"source": "IndexerLongTermStatusCheck", "type": "warning", "message": "Indexers unavailable due to failures for more than 6 hours: Public Tracker (Prowlarr)",
+                "wikiUrl": "https://wiki.servarr.com/radarr/system#indexers-are-unavailable-due-to-failures"}]
+OLD_UI_LINE = "INDEXER_DOWN   # every title, silenced via UI"   # exactly what the old 'Ignore everywhere' button wrote
+W["health"]["radarr"] = REAL_HEALTH
+def fid_hash(app, fid, code): return audit.hashlib.sha1(f"{app}|{fid}|{code}".encode()).hexdigest()[:16]
+def night():
+    """The rows a nightly run keeps: run_once's upsert drops a row when ignored(load_ignores(), code, label, id) says so."""
+    rules = audit.load_ignores(); out = []; audit.collect(apps)
+    audit.stuck_pass(conn, apps, lambda app, fid, code, sev, label, folder, detail: None if audit.ignored(rules, code, label, fid_hash(app, fid, code)) else out.append((app, fid, code, label, detail)))
+    return [r for r in out if r[2] == "INDEXER_DOWN"]
+ix_r = [r for r in night() if r[0] == "radarr"]
+check("H5: Radarr's real health answer becomes an 'Indexer not working' row", len(ix_r) == 1 and "Public Tracker (Prowlarr)" in ix_r[0][4], ix_r)
+open(audit.IGNORE_FILE, "a").write(OLD_UI_LINE + "\n")
+check("H5: the line the old 'Ignore everywhere' wrote no longer hides it (the row comes back on the first night)", [r for r in night() if r[0] == "radarr"] == ix_r, night())
+rid = fid_hash("radarr", ix_r[0][1], "INDEXER_DOWN"); plant("radarr", ix_r[0][1], "INDEXER_DOWN", ix_r[0][3], ix_r[0][4], rid)
+code, obj = audit.ui_ignore(conn, {"code": "INDEXER_DOWN", "show": ""}, "test")
+check("H5: 'Ignore everywhere' on it turns the check's setting off, where Settings shows it", code == 200 and audit.setting("INDEXER_CHECK") == "off" and obj.get("setting") == "INDEXER_CHECK", (code, obj, audit.setting("INDEXER_CHECK")))
+check("…closes the open row, says how to undo it in plain words, and adds nothing to ignore.txt",
+      conn.execute("SELECT resolved_at FROM finding WHERE id=?", (rid,)).fetchone()[0] is not None and "Settings" in obj.get("note", "") and "_" not in obj.get("note", "")
+      and open(audit.IGNORE_FILE).read().count("INDEXER_DOWN") == 1, (obj, open(audit.IGNORE_FILE).read()[-200:]))
+check("…and the next night makes no indexer rows", not night())
+audit.ui_settings_post(conn, {"reset": ["INDEXER_CHECK"]}, "test")
+plant("radarr", ix_r[0][1], "INDEXER_DOWN", ix_r[0][3], ix_r[0][4], rid)
+code, obj = audit.ui_ignore(conn, {"id": rid}, "test")
+check("H5: Ignore on the row hides that warning the next night", code == 200 and not [r for r in night() if r[0] == "radarr"], night())
+W["health"]["radarr"] = [dict(REAL_HEALTH[0], message="Indexers unavailable due to failures for more than 6 hours: Paid Indexer (Prowlarr), Public Tracker (Prowlarr)")]
+later = [r for r in night() if r[0] == "radarr"]
+check("…but not a later warning that names another indexer", len(later) == 1 and "Paid Indexer" in later[0][4], later)
+W["health"]["radarr"] = []
+
+# ---- Take off the queue
+row = next(a for a in got if a[0] == "radarr")
 plant("radarr", row[1], row[2], row[4], row[6])
 audit.READ_ONLY = True; srv.calls.clear()
 try: code, obj = audit.ui_act(conn, {"id": "stuck1", "action": "unqueue"}, "test")

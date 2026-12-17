@@ -384,9 +384,11 @@ _NAME_MAP = {"REMEDIATE_MIN_AGE_HOURS": "REMEDIATE_MIN_AGE_H", "REMEDIATE_FILE_M
              "PAPERCLIP_MIN_SEVERITY": "PAPERCLIP_MIN_SEV", "PLEX_MIN_AGE_HOURS": "PLEX_MIN_AGE_H"}
 SETTINGS = {}   # UI-saved overrides (kv 'settings')
 OVR = {}        # per-run overrides, set by /run?KEY=VAL, cleared after the run
+CHECK_SWITCH = {"INDEXER_DOWN": "INDEXER_CHECK"}   # H5: checks about an app, not a title -> the setting that switches them off. 'Ignore everywhere' turns that setting off (shown on Settings, one click to undo)
 def setting(name):
     """Effective raw string value of a settable knob."""
     if name in OVR: return str(OVR[name])
+    if name in CHECK_SWITCH.values() and name in ignore_switched_off(): return "off"   # H5: an earlier 'Ignore everywhere' line in ignore.txt is that check's setting being off, until Settings turns it on
     if name in SETTINGS: return str(SETTINGS[name])
     v = E(name); return v if v is not None else SETTABLE[name][1]
 def validate_setting(name, value):
@@ -930,7 +932,7 @@ def stuck_pass(conn, apps, upsert, now=None):
 # Every arr Auditarr talks to (Sonarr, Radarr, Whisparr, Sportarr) speaks API v3, so queue/{id} and health live under /api/v3 for all of them.
 QUEUE_CODES = ("DOWNLOAD_STUCK", "IMPORT_STUCK")
 ARR_TITLES = {}   # app -> {series/movie id: (title, folder)}; filled by collect() so a stuck download can say what it is for
-QUEUE_FID = 10 ** 10; INDEXER_FID = 2 * 10 ** 10   # finding ids (negative, like missing items) that can never meet a file id or an episode id
+QUEUE_FID = 10 ** 10; INDEXER_FID = 2 * 10 ** 10   # finding ids (negative, like missing items) that can never meet a file id or an episode id; each adds an 8-hex-digit hash (< 4.3e9), so the two ranges never meet either
 INDEXER_SOURCES = ("IndexerLongTermStatusCheck", "IndexerSearchCheck", "IndexerRssCheck")   # failing for 6+ hours / nothing to search with / nothing for RSS
 def _ago(h): return f"{h / 24:.0f} days" if h >= 48 else f"{max(h, 1):.0f} hour{'s' if round(h) != 1 else ''}"
 def _when(v):
@@ -977,12 +979,13 @@ def stuck_downloads(app, records, now, titles=None, first_seen=None):
         out.append((fid, code, sev, label, folder, detail))
     return out
 def indexer_rows(app, health):
-    """F16: the app's own health warnings about indexers -> [(fid, code, sev, label, folder, detail)]."""
+    """F16: the app's own health warnings about indexers -> [(fid, code, sev, label, folder, detail)].
+    One row per warning text (H5): silencing a row hides that warning about those indexers, not every later warning of its kind from the same app."""
     out = []
     for h in health or []:
         src = str(h.get("source") or "")
         if src not in INDEXER_SOURCES: continue
-        fid = -(INDEXER_FID + INDEXER_SOURCES.index(src)); sev = "high" if str(h.get("type") or "").lower() == "error" or src != "IndexerLongTermStatusCheck" else "medium"
+        fid = -(INDEXER_FID + int(hashlib.sha1(f"{src}|{h.get('message') or ''}".encode()).hexdigest()[:8], 16)); sev = "high" if str(h.get("type") or "").lower() == "error" or src != "IndexerLongTermStatusCheck" else "medium"
         out.append((fid, "INDEXER_DOWN", sev, f"{SERVICE_NAMES.get(app, app.capitalize())} indexers", None, f"{src}: {str(h.get('message') or '')[:300]} | {h.get('type') or '?'}"))
     return out
 def queue_link(apps, app, code):
@@ -2095,6 +2098,26 @@ def ignored(rules, code, label, fid_hash):
         if c.lower() == fid_hash: return True
         if c in (code, "*") and (pat is None or pat.search(label)): return True
     return False
+def ignore_switched_off():
+    """H5: {setting: check} for the checks about apps that an earlier 'Ignore everywhere' switched off with a bare line in ignore.txt.
+    That line is honoured as the setting being off, and Settings says so (2026-11-23: one press hid failing indexers for weeks, out of sight)."""
+    try: lines = open(IGNORE_FILE, "rb").read().splitlines() if os.path.exists(IGNORE_FILE) else []
+    except OSError: return {}
+    return {CHECK_SWITCH[c]: c for c in map(bare_ignore_code, lines) if c in CHECK_SWITCH}
+def bare_ignore_code(line):
+    """The check code when an ignore.txt line is a bare whole-check rule (read the way load_ignores reads it, without compiling any pattern), else ''."""
+    rule = re.split(r"(?:^|\s+)#", line.decode("utf-8", "replace").strip(), maxsplit=1)[0].strip(); c, _, pat = rule.partition(":")
+    return "" if pat.strip() else c.strip().upper()
+def drop_bare_ignore(code):
+    """Take the bare whole-check line(s) for `code` out of ignore.txt (read the way load_ignores reads them); every other rule stays byte for byte, and the file ends with a newline."""
+    if not os.path.exists(IGNORE_FILE): return 0
+    lines = open(IGNORE_FILE, "rb").read().splitlines(keepends=True)
+    keep = [l for l in lines if bare_ignore_code(l) != code]
+    if len(keep) == len(lines): return 0
+    out = b"".join(keep); out += b"\n" if out and out[-1:] not in (b"\n", b"\r") else b""   # the other rules stay byte for byte; the file still ends with a newline
+    tmp = IGNORE_FILE + ".tmp"
+    with open(tmp, "wb") as f: f.write(out)
+    os.chmod(tmp, os.stat(IGNORE_FILE).st_mode & 0o7777); os.replace(tmp, IGNORE_FILE); return len(lines) - len(keep)
 
 def store_links(conn, apps, items, inv):
     """Deep links per file: Plex episode/movie page (by ratingKey) and the title's page in its arr."""
@@ -2425,6 +2448,7 @@ def run_once():
     if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
+    for k_, c_ in sorted(ignore_switched_off().items()): log(f"{CHECK_NAMES.get(c_, c_)}: switched off by an earlier 'Ignore everywhere' (a line in ignore.txt) - turn {k_} on in Settings to see it again")
     seen = set(); new = []
     def upsert(app, fid, code, sev, label, path, detail):
         fidh = hashlib.sha1(f"{app}|{fid}|{code}".encode()).hexdigest()[:16]
@@ -2731,7 +2755,8 @@ def resolve_finding(conn, fid, note=None):
 def add_ignore_rule(line):
     line = line.strip(); cut = line.find(" #"); key = (line[:cut] if cut >= 0 else line).strip()   # comment after the rule; plain split, no regex on user text
     if os.path.exists(IGNORE_FILE) and any(re.split(r"(?:^|\s+)#", l.strip(), 1)[0].strip() == key for l in open(IGNORE_FILE)): return   # already there
-    with open(IGNORE_FILE, "a") as f: f.write(line.rstrip() + "\n")
+    lead = "\n" if os.path.exists(IGNORE_FILE) and os.path.getsize(IGNORE_FILE) and open(IGNORE_FILE, "rb").read()[-1:] not in (b"\n", b"\r") else ""   # a file saved without a last newline: the rule must not glue onto its last line
+    with open(IGNORE_FILE, "a") as f: f.write(lead + line.rstrip() + "\n")
 def ui_ignore(conn, body, actor):
     """{id} -> silence this finding; {code, show} -> silence that check for every title starting with show."""
     if body.get("id"):
@@ -2744,6 +2769,13 @@ def ui_ignore(conn, body, actor):
         ids = [r[0] for r in conn.execute("SELECT id FROM finding WHERE resolved_at IS NULL AND check_code=? AND label LIKE ?", (body["code"].upper(), body["show"] + "%"))]
         for i in ids: resolve_finding(conn, i)
         record_action(conn, "on", "ignore", "ui", body["code"], body["show"], f"{body['code']} silenced for show by {actor}", f"{len(ids)} findings"); n = len(ids)
+    elif body.get("code") and body["code"].upper() in CHECK_SWITCH:   # H5: a check about apps, not titles: 'everywhere' is its setting, which Settings shows and can turn back on
+        code_ = body["code"].upper(); key = CHECK_SWITCH[code_]
+        ids = [r[0] for r in conn.execute("SELECT id FROM finding WHERE resolved_at IS NULL AND check_code=?", (code_,))]
+        for i in ids: resolve_finding(conn, i)
+        record_action(conn, "on", "ignore", "ui", code_, "every app", f"{code_} switched off by {actor} ({key} = off)", f"{len(ids)} findings")
+        st, obj = ui_settings_post(conn, {"set": {key: "off"}}, actor)   # also refreshes the reports
+        return (200, {"ok": True, "silenced": len(ids), "setting": key, "note": f'The "{CHECK_NAMES.get(code_, code_)}" check is off for every app now. Settings can turn it back on.'}) if st == 200 else (st, obj)
     elif body.get("code"):   # whole check, every title
         add_ignore_rule(f"{body['code'].upper()}   # every title, silenced via UI")
         ids = [r[0] for r in conn.execute("SELECT id FROM finding WHERE resolved_at IS NULL AND check_code=?", (body["code"].upper(),))]
@@ -4899,7 +4931,7 @@ def ui_state(conn):
     for f_ in latest.get("findings") or []:
         if f_.get("check") in SUB_CODES: f_["ai"] = aim.get(f_.get("title") or f_.get("label") or "", "")
     latest["jobs"] = {"active": act, "recent": recent, "held": len(HELD), "quiet": (sorted(set(HELD.values())) or [""])[0]}; latest["whisper_live"] = whisper_live(); latest["whisper_engine"] = _WL.get("engine", {}); latest["tests"] = tests_status()
-    latest["devices"] = {"available": {k: v[0] for k, v in DEVICE_PROFILES.items()}, "chosen": devices_chosen()}; latest["names"] = CHECK_NAMES; latest["sev_names"] = SEV_NAMES; latest["auth"] = {"enabled": bool(auth_conf(conn)), "user": (auth_conf(conn) or {}).get("user"), "viewer": ((auth_conf(conn) or {}).get("viewer") or {}).get("user"), "local_no_login": local_no_login(conn), "local_no_login_env": LOCAL_NO_LOGIN_ENV in ("0", "1")}
+    latest["devices"] = {"available": {k: v[0] for k, v in DEVICE_PROFILES.items()}, "chosen": devices_chosen()}; latest["names"] = CHECK_NAMES; latest["switches"] = CHECK_SWITCH; latest["sev_names"] = SEV_NAMES; latest["auth"] = {"enabled": bool(auth_conf(conn)), "user": (auth_conf(conn) or {}).get("user"), "viewer": ((auth_conf(conn) or {}).get("viewer") or {}).get("user"), "local_no_login": local_no_login(conn), "local_no_login_env": LOCAL_NO_LOGIN_ENV in ("0", "1")}
     latest["sandbox"] = SANDBOX; latest["orphan_skip"] = orphan_skip_info(conn)
     ab_ = about_info(fetch=False, conn=conn); latest["about"] = {"version": ab_["version"], "update_available": ab_["update_available"], "latest": ab_["latest"]["tag"]}
     try:
@@ -5054,7 +5086,8 @@ def ui_history(conn):
 def ui_settings_get():
     items = []
     for name, (kind, default, help_) in SETTABLE.items():
-        src = "per-run override" if name in OVR else "saved in UI" if name in SETTINGS else "container env" if E(name) is not None else "default"
+        off_by = ignore_switched_off().get(name) if name in CHECK_SWITCH.values() and name not in OVR else None   # H5
+        src = "per-run override" if name in OVR else "an earlier Ignore everywhere" if off_by else "saved in UI" if name in SETTINGS else "container env" if E(name) is not None else "default"
         val = setting(name); envv = E(name)
         if kind == "secret": val = ("••••" + val[-4:]) if val else ""; envv = "(set)" if envv else None
         items.append(dict(name=name, kind=kind, default=default, env=envv, saved=bool(SETTINGS.get(name)) if kind == "secret" else SETTINGS.get(name), value=val, source=src, help=help_))
@@ -5063,6 +5096,7 @@ def ui_settings_get():
             try: sk = orphan_skip_info(c_)
             finally: c_.close()
             items[-1]["notes"] = [f"{f}: {n}" for f, n in sk["notes"].items()] + [f"Left out: {b}" for b in sk["left_out"]]
+        if off_by: items[-1]["notes"] = [f'Off because "Ignore everywhere" was pressed on "{CHECK_NAMES.get(off_by, off_by)}" earlier. Turn it on to see these again.']
     warn = "REMEDIATE=on will be downgraded to dryrun: REMEDIATE_CONFIRM is not set in the container env" if setting("REMEDIATE") == "on" and REMEDIATE_CONFIRM != "I_UNDERSTAND_FILES_WILL_BE_DELETED" else ""
     return {"items": items, "warning": warn, "run_in_progress": RUN_LOCK.locked()}
 def ui_settings_post(conn, body, actor):
@@ -5079,6 +5113,11 @@ def ui_settings_post(conn, body, actor):
             else: new[k] = v
     except ValueError as e: return 400, {"error": str(e)}
     for k in reset: new.pop(k, None)
+    for k, c in ignore_switched_off().items():   # H5: turning a check on undoes the earlier 'Ignore everywhere' that switched it off
+        if (k in changes and str(changes[k]).strip().lower() == "on") or (k in reset and body.get("reset") != "all" and SETTABLE[k][1] == "on"):
+            try: drop_bare_ignore(c)
+            except OSError as e: return 500, {"error": f"could not take the old line out of ignore.txt: {e}"}
+            record_action(conn, "on", "ignore", "ui", c, "every app", f"{c} switched back on by {actor}: the earlier 'Ignore everywhere' line left ignore.txt", "ignore.txt")
     old_skip = list(ORPHAN_SKIP)
     conn.execute("INSERT OR REPLACE INTO kv VALUES('settings',?)", (json.dumps(new),)); conn.commit(); load_settings(conn)
     mask = lambda k, v: ("••••" + str(v)[-4:] if v else v) if SETTABLE[k][0] == "secret" else v   # secrets never leave the database in clear

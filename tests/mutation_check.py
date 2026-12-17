@@ -12,20 +12,37 @@ MUTANTS = [   # (name, exact text in audit.py, replacement that silently breaks 
     ("AUDIO_OFFSET threshold too high", "if off > 1.5:", "if off > 1500:"),
     ("duplicate detection off", 'code, sev = "DUPLICATE_VIDEO", "medium"', 'code, sev = "ORPHAN_FILE", "medium"'),
     ("read-only guard disabled", "    if not READ_ONLY: return\n    WRITE_LEDGER.append", "    if True: return\n    WRITE_LEDGER.append"),
+    ("track flags not read", '"stream_disposition=default,forced,hearing_impaired,attached_pic,comment,visual_impaired:"', '""'),   # 2026-12-16: every track looked flagless
+    ("seeding files not recognised", "try: return os.stat(path).st_nlink > 1", "try: return os.stat(path).st_nlink > 99"),   # 2026-12-16: in-place edits changed torrents
+]
+MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caught by its own suite (4th field; the default is synthetic_media.py)
+    ("a second trash move lands on the first", 'd = os.path.join(day if n == 1 else os.path.join(day, f"+{n}"), rel_dir)', "d = os.path.join(day, rel_dir)", "regressions.py"),
+    ("Put back replaces a newer subtitle in the library", "if os.path.lexists(so): kept.append(os.path.basename(so)); continue", "if False: kept.append(os.path.basename(so)); continue", "regressions.py"),
+    ("purge deletes what a waiting re-download needs", "if os.path.normpath(p) in keep: kept += 1; continue", "if False: kept += 1; continue", "regressions.py"),
+    ("another website may send changes", 'if fs == "cross-site": return True', 'if fs == "cross-site": return False', "authz.py"),
+    ("Remote-User believed from any address", "if not TRUST_PROXY_AUTH or not ip_in(ip, PROXY_NETS): return None", "if not TRUST_PROXY_AUTH: return None", "authz.py"),
+    ("a read-only account starts runs from the address bar", '            if role_ == "viewer": return self._json(403, {"error": "this account can look but not change anything"})\n            actor_ =', "            actor_ =", "authz.py"),
+    ("a content check has no time budget (#98)", "_BUDGET.until = t0 + VERIFY_BUDGET_S", "_BUDGET.until = None", "verify_budget.py"),
+    ("a forced flag alone makes a dialogue track signs-only (#104)", "    if FULL_SUB_TITLE.search(title): return False\n    pm = sub_lines_per_min(st)", "    return True\n    pm = sub_lines_per_min(st)"),
+    ("a skipped folder is walked anyway (#97)", "dirs[:] = [x for x in kept if os.path.join(d, x) not in skip]", "dirs[:] = kept"),   # synthetic_media.py: skipped folders
+    ("a trash move resets the file's time, and a seeding hard link's with it (#109)", "            moved.append(n)   # H6:", "            os.utime(dst, None); moved.append(n)   # H6:", "regressions.py"),
+    ("Fix the time bar writes its subtitle copies beside the video (#110)", 'srt = os.path.join(work, f"{i_}.srt")', 'srt = f"{tmp}.{i_}.srt"', "remux.py"),
+    ("Fix the time bar keeps its temporary folder (#110)", "        finally: shutil.rmtree(work, ignore_errors=True)", "        finally: pass", "remux.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]
 src = open(os.path.join(ROOT, "audit.py")).read(); bad = 0
 if arg == "anchors":   # every run: each mutant must still find its line (2026-11-12: Dedupearr lost one to a refactor; the one-a-day rotation would not have said so for weeks)
-    miss = [n for n, old, _ in MUTANTS if old not in src]
+    miss = [m[0] for m in MUTANTS if m[1] not in src]
     print(f"{len(MUTANTS) - len(miss)} of {len(MUTANTS)} mutant anchors found" + (": missing " + ", ".join(miss) if miss else "")); sys.exit(1 if miss else 0)
-for name, old, new in todo:
+for name, old, new, *suite in todo:
+    suite = suite[0] if suite else "synthetic_media.py"
     if old not in src: print(f"FAIL mutant '{name}': anchor text not found in audit.py (update the mutant)"); bad += 1; continue
     tmp = tempfile.mkdtemp(prefix="auditarr-mut-")
-    for f in ("audit.py",): shutil.copy(os.path.join(ROOT, f), tmp)
+    for f in ("audit.py", "ui.html"): shutil.copy(os.path.join(ROOT, f), tmp)
     shutil.copytree(os.path.join(ROOT, "tests"), os.path.join(tmp, "tests"), ignore=shutil.ignore_patterns("__pycache__", "homelab"))
     open(os.path.join(tmp, "audit.py"), "w").write(src.replace(old, new, 1))
-    p = subprocess.run([sys.executable, os.path.join(tmp, "tests", "synthetic_media.py")], capture_output=True, text=True, timeout=1200, env={**os.environ, "CONFIG_DIR": os.path.join(tmp, "cfg"), "REPORT_DIR": os.path.join(tmp, "cfg")})
+    p = subprocess.run([sys.executable, os.path.join(tmp, "tests", suite)], capture_output=True, text=True, timeout=1200, env={**os.environ, "CONFIG_DIR": os.path.join(tmp, "cfg"), "REPORT_DIR": os.path.join(tmp, "cfg")})
     caught = p.returncode != 0
     print(f"{'PASS' if caught else 'FAIL'} mutant '{name}': {'caught by the suite' if caught else 'SURVIVED - the suite did not notice'}  ({[l for l in p.stdout.splitlines() if l.startswith('FAIL')][:2]})")
     bad += 0 if caught else 1; shutil.rmtree(tmp, ignore_errors=True)

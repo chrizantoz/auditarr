@@ -31,7 +31,7 @@ Click a title to open its row. The **Plex ▶** link opens the item in Plex so y
 
 ## 🔗 The Setup tab (first time only)
 
-Three steps. **1 Connect your apps**: press **Find my apps** and Auditarr looks for Sonarr, Radarr, Whisparr, Bazarr and Plex on your server's Docker network and LAN; press **Use this** next to what it found. Or paste each app's address and API key (Sonarr and Radarr: Settings → General; Plex: the X-Plex-Token from any item's XML) and press **Test**; green means Auditarr can talk to it. Keys are kept in Auditarr's own database and shown masked afterwards. **2 Media folders**: the folders your apps use must be visible inside the Auditarr container at the same path; the page tells you which are and which are not. **3 Instant checks on import** (optional): press **Connect** per app and Sonarr/Radarr will tell Auditarr about every import, so a bad download is flagged within a minute instead of at night. **4 Your players**: tick what you watch on; compatibility notes then say which player needs a transcode, or vanish. **5 Protect the page**: set a user and password and the page asks for a sign-in from then on (a **Sign out** button appears in the top bar). Tick **No sign-in on my own network** and only visits through your domain or a reverse proxy are asked; at home, on the address and port, the page just opens. Leave it off if your router forwards the port straight to Auditarr instead of going through a reverse proxy or tunnel: some routers make every outside visitor look like they are at home. **5 First audit**: one button; the page follows it phase by phase. After that the audit runs nightly on its own and you live on the Findings tab.
+Three steps. **1 Connect your apps**: press **Find my apps** and Auditarr looks for Sonarr, Radarr, Whisparr, Bazarr and Plex on your server's Docker network and LAN; press **Use this** next to what it found. Or paste each app's address and API key (Sonarr and Radarr: Settings → General; Plex: the X-Plex-Token from any item's XML) and press **Test**; green means Auditarr can talk to it. Keys are kept in Auditarr's own database and shown masked afterwards. **2 Media folders**: the folders your apps use must be visible inside the Auditarr container at the same path; the page tells you which are and which are not. **3 Instant checks on import** (optional): press **Connect** per app and Sonarr/Radarr will tell Auditarr about every import, so a bad download is flagged within a minute instead of at night. The page also checks that those messages really arrive. If the address leads to a sign-in page (a reverse proxy with a login in front of Auditarr), it says **messages do not arrive** and why: type an address the apps can open directly into **Hook address**, such as your server's own address and port (`http://192.168.1.10:3091`), press **Save address**, then **Connect** again for each app. **4 Your players**: tick what you watch on; compatibility notes then say which player needs a transcode, or vanish. **5 Protect the page**: set a user and password and the page asks for a sign-in from then on (a **Sign out** button appears in the top bar). Tick **No sign-in on my own network** and only visits through your domain or a reverse proxy are asked; at home, on the address and port, the page just opens. Leave it off if your router forwards the port straight to Auditarr instead of going through a reverse proxy or tunnel: some routers make every outside visitor look like they are at home. **5 First audit**: one button; the page follows it phase by phase. After that the audit runs nightly on its own and you live on the Findings tab.
 
 ## 🗂️ The tabs
 
@@ -63,6 +63,7 @@ Three steps. **1 Connect your apps**: press **Find my apps** and Auditarr looks 
 | 🙈 **Ignore** | hides this one finding for good | delete its line in `ignore.txt` |
 | 🔁 **Download a better copy** | moves the file to the trash and tells the arr to download a replacement. Tracked: if nothing arrives in 4 days the original comes back by itself | **Undo** in the toast, or Trash → Put back |
 | 🗑️ **Move to trash** | same, for files no arr manages (duplicates, unknown files, samples) | Undo, or Trash → Put back |
+| 📁 **Skip this folder** | on an unknown file inside a folder of your own (home videos, an anime folder you sort by hand): asks first, naming the exact folder (the top folder just below the root folder) and how many rows it takes away, then the check for unknown files stops looking there. Those rows leave the list at once; every other folder is still checked. Not offered for a file straight in a root folder, or inside a folder an arr lists | **Undo** in the message, or take the folder off *Folders the check for unknown files leaves alone* in Settings |
 | 🏷️ **Set audio language** | the audio really is English (or whatever) but the file says "unknown": writes the correct label. No re-download | the old label is in the Actions log |
 | 💬 **Label subtitle tracks** | reads an unlabelled subtitle track, works out its language and labels it | same |
 | ✅ **xxx is correct** | tells Auditarr this show is supposed to be in that language (a Filipino drama, a Korean show). Clears every language finding for the show and stops future ones | remove the `audit-lang-xxx` tag on the show in Sonarr/Radarr |
@@ -88,11 +89,14 @@ The page starts in **Simple** view: plain names, one sentence per finding, the t
 
 Every section has a **?** button that explains it in a few sentences and links here.
 
+👋 **The guided first visit.** The first time you open the page in a browser (after setup, once the first audit has listed something), three short steps show you the **Today** panel, one row and its buttons. **Skip the tour** or Escape closes it, and it does not come back by itself. To see it again, press any **?** and then **Show the tour again**.
+
 ## 🧰 Buttons on a group header
 
 - **Ignore "…" everywhere ×N**: silence that kind of finding for every title. One line in `ignore.txt`, easy to undo. Use it for FYI groups you do not care about.
 - **Ignore "…" here ×N** (grouped by show): silence that kind of finding for this show only.
 - **Search all missing ×N** (grouped by show): one search command to the arr for every missing episode or movie of that title.
+- **Skip "…" ×N** (Unknown file rows): when several unknown files sit in the same folder of your own, skips that folder in one press. Same question and same undo as **Skip this folder** on a row.
 - The other group buttons are the row buttons applied to every matching file in the group (Download a better copy ×12, Find subtitles ×5, ...).
 
 ## 🛠️ The Tools box
@@ -113,7 +117,7 @@ Every section has a **?** button that explains it in a few sentences and links h
 | RUNTIME_SHORT / RUNTIME_LONG | much shorter or longer than TVDB says. Short usually means a truncated file, long is usually an extended cut or ads |
 | TITLE_MISMATCH | the title embedded in the file is a different episode's name |
 | DUPLICATE_VIDEO | two files for the same episode in one folder |
-| ORPHAN_FILE | a video on disk that no arr knows about. If it sits inside a folder an arr lists, the row says so, offers **Rescan the folder** first and never joins a group-wide Move to trash |
+| ORPHAN_FILE | a video on disk that no arr knows about. If it sits inside a folder an arr lists, the row says so, offers **Rescan the folder** first and never joins a group-wide Move to trash. A folder of your own inside a root folder can be left out with **Skip this folder** (setting `ORPHAN_SKIP`) |
 | BAD_DURATION_HEADER | the file claims a wrong length, players show the wrong time bar |
 | AUDIO_OFFSET | the audio starts late; often intentional (a cold open), then fix sync is hidden |
 | PLEX_MISSING | the file exists but Plex does not list it |
@@ -128,6 +132,7 @@ Every section has a **?** button that explains it in a few sentences and links h
 - When a whole season is consistently in one language, accepts that language for the show.
 - Re-grabs files that are truly broken, if **REMEDIATE** is on: only high findings of the kinds listed in `REMEDIATE_CHECKS`, only after the finding has survived two nights, at most 5 a night, and each item only once. The file goes to the trash first.
 - Learns from re-grabs: if the replacement shows the same finding, two releases agree and the finding drops to low.
+- Moves a half-made copy that a stopped repair left beside a file (a restart in the middle of a fix) to the trash, once nothing has touched it for 6 hours.
 - Reconciles with Plex, checks that tracked re-grabs arrived, backs up its own database, runs its self-test, sends the digest.
 
 ## 💬 Frequently asked
@@ -142,13 +147,17 @@ Every section has a **?** button that explains it in a few sentences and links h
 
 **Will AI subtitles slow down a movie someone is watching?** No. While Plex is playing something, AI subtitles and the other heavy checks wait and start by themselves when the stream ends (Settings → Quiet hours for heavy work). You can also give a daily window, for example 18:00-23:00. What you press on the page still runs at once, and subtitles for the episode someone is watching right now are never held back. The Actions tab says how many jobs wait and why.
 
+**A content check says it took too long. What now?** The check listens to three short clips, four and a half minutes of speech in all, and stops after 30 minutes. A speech-to-text service on a CPU with a large model can need longer, more so while it is busy with other work. A GPU, or a smaller model, makes it quick. Nothing is decided from a check that did not finish: the row keeps its problem and says the check took too long. The night tries again after a day, then after three days, then after a week, and then stops and says so on Today. On the Actions tab a job that waits, for example while someone watches on Plex, shows **waiting** and why; that time is not counted as running.
+
 **Do I need to reload the page after the nightly run?** No. A page left open checks once a minute whether a run started or finished and redraws by itself when you are not using it; if you are in the middle of something, a small refresh button appears instead.
 
 **Can my family open the page without breaking anything?** Yes. Once sign-in is on, Setup → Protect the page has a **read-only account**: give them that user and password. They see everything, every button is hidden, and even a hand-written request to change something is refused by the server.
 
 **The phone push: can it take me straight to the problem?** Tap it. It opens the page on the Findings tab (or the Trash tab when files were moved). If you reach the page through a public address, set `PUBLIC_URL` to it so the link works away from home.
 
-**Is anything deleted?** No. Moved files sit in the trash for 3 days (duplicates), 14 days (re-grabs) or 30 days (archive) and purge after that. The Trash tab shows the countdown.
+**Thousands of Unknown file rows come from one folder I keep myself.** That folder sits inside a Sonarr or Radarr root folder but no arr manages it, so every video in it is listed. Press **Skip this folder** on one of its rows (or on the group header): the page names the folder and how many rows go, and after you say yes they leave the list and the folder is no longer walked. Every other folder is still checked. Setup step 2 and About say how many folders are skipped; Settings → *Folders the check for unknown files leaves alone* holds the list (full paths as Auditarr sees them, matched exactly: capitals count and links are not followed). A folder outside every root folder is accepted but flagged, because the check never looks there anyway. To stop looking for unknown files everywhere, set `ORPHAN_SCAN=0` on the container.
+
+**Is anything deleted?** No. Moved files sit in the trash for 3 days (duplicates), 14 days (re-grabs) or 30 days (archive) and purge after that. The Trash tab shows the countdown. A file moved twice on one day (two repairs of the same file) keeps both earlier copies. **Put back** brings back the file with the subtitles that were moved with it, never over a newer file in the library. While a better copy is still being downloaded, its original stays in the trash, even past the countdown or after **Delete all now**, so it can come back if nothing arrives.
 
 ## FAQ
 

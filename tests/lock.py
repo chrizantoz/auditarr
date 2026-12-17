@@ -63,6 +63,8 @@ check("a marker this app left behind before a restart is taken over", tok and no
 m = theirs(f1); open(m, "w").write("")
 check("a marker still being written counts as held", audit.lock_holder(f1).startswith("Another app is working on this file") and busy(lambda: audit.lock_take(f1, "x")) != "")
 os.remove(m); a = theirs(f1, app="Auditarr"); f2 = os.path.join(lib, "other.mkv"); open(f2, "wb").write(b"y"); b = theirs(f2); f3 = os.path.join(lib, "old.mkv"); open(f3, "wb").write(b"z"); c3 = theirs(f3, age=7 * 3600)
+audit.READ_ONLY = True; n = audit.lock_sweep(); audit.READ_ONLY = False   # 2026-12-16: the staged copy shares the lock folder of the running one and cleared its live markers
+check("a read-only copy (a staged update) clears no marker: the ones it sees may belong to the running copy", n == 0 and os.path.exists(a) and os.path.exists(c3) and os.path.exists(b), (n, os.listdir(audit.LOCK_DIR)))
 n = audit.lock_sweep(); check("start-up clears this app's old markers and stale ones, never a fresh one of Dedupearr", n == 2 and not os.path.exists(a) and not os.path.exists(c3) and os.path.exists(b), (n, os.listdir(audit.LOCK_DIR)))
 os.remove(b)
 
@@ -75,5 +77,26 @@ check("a file that is gone takes no lock", audit.lock_take(os.path.join(lib, "go
 src = open(os.path.join(ROOT, "audit.py")).read()
 check("the nightly fixes skip a file Dedupearr holds", src.count("if lock_holder(") + src.count("or lock_holder(") >= 4)
 check("both in-place edits (default tracks, subtitle labels) run under the lock", src.count('tok = lock_take(path, "setting the default tracks")') == 1 and src.count('tok = lock_take(path, "labelling the subtitles")') == 1)
+
+# I (2026-12-16 review): at start-up the job workers and the page began before the sweep of old markers, so the sweep could remove a marker
+# a requeued job had just taken - and Dedupearr could then change the same file. Run the real start-up with stand-ins for the threads' work.
+import threading
+gate = threading.Event(); at_sweep = []
+def fake_worker(q=None): gate.wait()
+class NoServer:
+    def __init__(self, *a, **k): pass
+    def serve_forever(self): gate.wait()
+def fake_sweep(): at_sweep.append(sum(1 for t in threading.enumerate() if getattr(t, "_target", None) is fake_worker)); return 0   # job workers already running
+keep = (audit.sub_worker, audit.lock_sweep, audit.ThreadingHTTPServer, audit.guarded_run, audit.latest_release, audit.RUN_AT, os.environ.get("JOBS"), os.environ.get("RUN_ON_START"))
+audit.sub_worker, audit.lock_sweep, audit.ThreadingHTTPServer, audit.guarded_run, audit.latest_release, audit.RUN_AT = fake_worker, fake_sweep, NoServer, (lambda: None), (lambda *a, **k: None), "not-a-time"
+os.environ["JOBS"] = "off"; os.environ["RUN_ON_START"] = "0"
+try: audit.daemon()   # stops at the daily-run clock, which cannot read "not-a-time"
+except ValueError: pass
+finally:
+    gate.set(); audit.sub_worker, audit.lock_sweep, audit.ThreadingHTTPServer, audit.guarded_run, audit.latest_release, audit.RUN_AT = keep[:6]
+    for k_, v_ in (("JOBS", keep[6]), ("RUN_ON_START", keep[7])):
+        if v_ is None: os.environ.pop(k_, None)
+        else: os.environ[k_] = v_
+check("start-up clears old markers once, before any job worker runs", at_sweep == [0], at_sweep)
 
 print(f"\n{sum(results)} of {len(results)} checks passed"); sys.exit(0 if all(results) else 1)

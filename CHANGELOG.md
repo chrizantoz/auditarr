@@ -2,6 +2,14 @@
 
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
+## v0.12.0 — 2026-12-17
+- New (#49): a fix button that changed nothing goes away for that file. The row says "Tried on <date>, no change" and names the next option; the button comes back when the file or the check's answer changes. The nightly fixes follow the same rule.
+- New (#134): the indexer check can ask Prowlarr too (optional, Setup). An indexer whose last search failed shows even when Sonarr or Radarr no longer lists it; one that they already report gets no second row.
+- Fix: while the audit read files, it could keep the database locked for over a minute, and an import check or a button pressed meanwhile failed with "database is locked". Results are now written in short bursts, and a stopped audit keeps what it had read.
+- Fix (#44): About said "The built-in self-test did not pass" when only the public demo check had failed, and never showed the public demo lines. Every status sentence on Today and About is now tied to the result it talks about, and a test enforces it.
+- Fix (#61): Python warnings count in last night's errors by kind; one such warning (an outdated call) is gone.
+- Tests: the ids in the sample data are made up as well, and a check fails if a real one comes back.
+
 ## v0.11.0 — 2026-12-17
 - New (#39): **File name hides its real type** (`CONTAINER_MISNAMED`, low). A Matroska file named `.mp4`, `.m4v` or `.avi`, or MP4 and AVI with each other's ending, is now found from what ffprobe reports and explained: renaming it to its real ending and a rescan fixes it without re-encoding. A `.mkv` name stays with the existing check.
 - New (#61): About shows last night's errors and warnings from the log, counted by kind (the same error on 40 files is one kind). A kind not seen in the 7 nights before is marked **new**, and the morning message adds one line only then. Nothing shows on a clean night, and the counting can never break a run.

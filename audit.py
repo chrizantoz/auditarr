@@ -1403,13 +1403,17 @@ def probe_all(conn, items):
     log(f"ffprobe: {len(todo)} new/changed files (workers={PROBE_WORKERS})"); progress("ffprobe", f"{len(todo)} new/changed files", 0, len(todo))
     done = 0
     def work(it): ok, data = ffprobe(it["path"]); return it, ok, data
-    with ThreadPoolExecutor(PROBE_WORKERS) as ex:
-        for it, ok, data in ex.map(work, todo):
-            conn.execute("INSERT OR REPLACE INTO probe(path,size,mtime,probed_at,ok,data,ver) VALUES(?,?,?,?,?,?,?)", (it["path"], it["disk_size"], it["mtime"], time.time(), int(ok), json.dumps(data), PROBE_VERSION))
-            done += 1
-            if done % 25 == 0: progress(done=done, detail=os.path.basename(it["path"]))
-            if done % 200 == 0: conn.commit(); log(f"  probed {done}/{len(todo)}")
-    conn.commit()
+    conn.commit(); buf = []; flushed = time.time()   # the database is never held while waiting for a file: results are collected, then written and committed in one go
+    def flush():
+        if buf: conn.executemany("INSERT OR REPLACE INTO probe(path,size,mtime,probed_at,ok,data,ver) VALUES(?,?,?,?,?,?,?)", buf); conn.commit(); buf.clear()
+    try:
+        with ThreadPoolExecutor(PROBE_WORKERS) as ex:
+            for it, ok, data in ex.map(work, todo):
+                buf.append((it["path"], it["disk_size"], it["mtime"], time.time(), int(ok), json.dumps(data), PROBE_VERSION)); done += 1
+                if len(buf) >= 200 or time.time() - flushed > 10: flush(); flushed = time.time()
+                if done % 25 == 0: progress(done=done, detail=os.path.basename(it["path"]))
+                if done % 200 == 0: log(f"  probed {done}/{len(todo)}")
+    finally: flush()
     rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT path,ok,data FROM probe")}
     for it in items:
         r = rows.get(it.get("path"))
@@ -2968,7 +2972,7 @@ def resolve_finding(conn, fid, note=None):
     conn.execute("UPDATE finding SET resolved_at=? WHERE id=?", (time.time(), fid)); conn.commit()
 def add_ignore_rule(line):
     line = line.strip(); cut = line.find(" #"); key = (line[:cut] if cut >= 0 else line).strip()   # comment after the rule; plain split, no regex on user text
-    if os.path.exists(IGNORE_FILE) and any(re.split(r"(?:^|\s+)#", l.strip(), 1)[0].strip() == key for l in open(IGNORE_FILE)): return   # already there
+    if os.path.exists(IGNORE_FILE) and any(re.split(r"(?:^|\s+)#", l.strip(), maxsplit=1)[0].strip() == key for l in open(IGNORE_FILE)): return   # already there
     lead = "\n" if os.path.exists(IGNORE_FILE) and os.path.getsize(IGNORE_FILE) and open(IGNORE_FILE, "rb").read()[-1:] not in (b"\n", b"\r") else ""   # a file saved without a last newline: the rule must not glue onto its last line
     with open(IGNORE_FILE, "a") as f: f.write(lead + line.rstrip() + "\n")
 def ui_ignore(conn, body, actor):

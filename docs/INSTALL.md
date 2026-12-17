@@ -8,13 +8,13 @@ Auditarr opens your video files, so it must see them **at the same path your arr
 
 ## Unraid
 
-1. Docker tab → **Add Container** → at the bottom, paste the template URL: `https://raw.githubusercontent.com/chrizantoz/auditarr/main/docs/unraid-template.xml` (or search Community Apps once it is listed).
+1. **Apps** tab → search *Auditarr* → **Install**. Auditarr is in Community Applications; the template fills in the port, the config folder and the common settings.
 2. Set **TZ**, check the **Media** path (see above), leave everything else.
 3. Apply, then open the Web UI (port 3091).
 4. **Setup tab**: paste the address and API key of Sonarr, Radarr, Bazarr, Plex. Press **Test** on each; green means it works. **Save connections**.
 5. Step 3 on that page: **Start the first audit**. It opens every file once, about 25 minutes per 10,000 files. The page shows progress. From then on it runs every night at RUN_AT.
 
-Auditarr is in **Community Applications**: Apps tab → search *Auditarr* → Install. The template fills in the ports, the config folder and the common settings. (If it has not shown up on your server yet, the feed refreshes within a few hours; the template repository `https://github.com/chrizantoz/unraid-templates` can be added by hand under Docker → Template Repositories meanwhile.)
+Not in your Apps tab yet? The feed refreshes within a few hours. Meanwhile, add the template repository `https://github.com/chrizantoz/unraid-templates` by hand under Docker → Template Repositories. The template is also kept in this repository: `docs/unraid-template.xml`.
 
 ## Docker compose (any Linux / NAS)
 

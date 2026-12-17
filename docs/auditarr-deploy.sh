@@ -138,9 +138,12 @@ case "${1:-}" in
     new=$(docker inspect $IMG_REPO:latest --format '{{.Id}}'); cur=$(docker inspect media-audit --format '{{.Image}}' 2>/dev/null)
     [ "$new" = "$cur" ] && { log "no new image"; exit 0; }
     tag="$IMG_REPO@$(docker inspect $IMG_REPO:latest --format '{{index .RepoDigests 0}}' | cut -d@ -f2)"
-    if stage "$IMG_REPO:latest"; then
+    # #106: stage the exact image pulled, by id. Staging takes up to ~75 min, and anything else may pull a newer :latest meanwhile (a demo
+    # refresh, Watchtower); promoting by the name would then start a build that never went through staging.
+    if stage "$new"; then
       record_previous "$cur"
-      run_prod "$IMG_REPO:latest" && notify "Auditarr updated" "new image passed staging and is live: ${tag:0:60}" || notify "Auditarr update FAILED to start" "$tag" high
+      [ "$(docker inspect $IMG_REPO:latest --format '{{.Id}}' 2>/dev/null)" = "$new" ] || log "note: :latest moved while staging ran - promoting the image that passed; the newer one waits for the next update"
+      docker tag "$new" "$IMG_REPO:latest" && run_prod "$IMG_REPO:latest" && notify "Auditarr updated" "new image passed staging and is live: ${tag:0:60}" || notify "Auditarr update FAILED to start" "$tag" high
     else notify "Auditarr update held back" "new image failed staging - production unchanged. See /var/log/auditarr-deploy.log" high; fi ;;
   drill)   # fault drill: the running production image, staged read-only with services pointed at dead ports; rotates weekly (all three / bazarr / plex / whisparr / slow sonarr)
     img=$(docker inspect media-audit --format '{{.Config.Image}}' 2>/dev/null || echo $IMG_REPO:latest)

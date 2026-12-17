@@ -24,6 +24,7 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("a read-only account starts runs from the address bar", '            if role_ == "viewer": return self._json(403, {"error": "this account can look but not change anything"})\n            actor_ =', "            actor_ =", "authz.py"),
     ("a content check has no time budget (#98)", "_BUDGET.until = t0 + VERIFY_BUDGET_S", "_BUDGET.until = None", "verify_budget.py"),
     ("a forced flag alone makes a dialogue track signs-only (#104)", "    if FULL_SUB_TITLE.search(title): return False\n    pm = sub_lines_per_min(st)", "    return True\n    pm = sub_lines_per_min(st)"),
+    ("a skipped folder is walked anyway (#97)", "dirs[:] = [x for x in kept if os.path.join(d, x) not in skip]", "dirs[:] = kept"),   # synthetic_media.py: skipped folders
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

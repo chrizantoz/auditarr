@@ -22,7 +22,7 @@ Fixed, in the `latest` image (each with a test that would have caught it):
 - 🟢 **#99** CI builds even when Docker Hub refuses GitHub's runners.
 
 Next, in order:
-- 🟡 **H1** (#97) Skip chosen folders in the Unknown file check instead of switching it off (asked for by a user with an unmanaged folder inside an arr root). Built, in review.
+- 🟢 **H1** (#97) Skip chosen folders in the Unknown file check instead of switching it off (asked for by a user with an unmanaged folder inside an arr root). Built, in review.
 - 🟢 **H2** (#98, 2026-12-16) The content check has a 30-minute budget, and waiting no longer shows as running (a user saw one run for six hours on a CPU engine). Still open: subtitle-timing and language jobs share the queue without a total budget.
 - 🔴 **H3** The nightly self-test must not touch the real library: today it changes one real file's track choice and asks Plex to refresh every night.
 - 🔴 **H4** Content checks that already have a verdict are not run again every night unless the file changed.

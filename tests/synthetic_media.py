@@ -109,6 +109,91 @@ check("unknown video in the root -> ORPHAN_FILE", any(k == ("ORPHAN_FILE", os.pa
 check("the managed file itself is not an orphan", not any(k[1] == os.path.basename(managed) for k in found), found)
 check("tiny files are low severity", all(v == "low" for v in found.values()), found)
 
+# ---- #97 skipped folders (ORPHAN_SKIP): a folder of your own inside a root folder is left alone, everything else is still walked ----
+TVROOT = os.path.dirname(os.path.dirname(MEDIA)); ANIME = os.path.join(TVROOT, "Anime"); HOMEV = os.path.join(TVROOT, "Home Videos")
+os.makedirs(os.path.join(ANIME, "Lantern Tales", "Season 01")); os.makedirs(HOMEV)
+in_anime = [os.path.join(ANIME, "Lantern Tales", "Season 01", "Lantern.Tales.S01E01.mkv"), os.path.join(ANIME, "Loose.Anime.Clip.mkv")]
+home_clip = os.path.join(HOMEV, "Birthday.2020.mkv")
+for p_ in in_anime + [home_clip]: shutil.copy(managed, p_)
+walked = []; real_walk = os.walk
+def spy_walk(top, *a, **k):   # every folder the walk lists files of
+    for d_, dirs_, files_ in real_walk(top, *a, **k): walked.append(d_); yield d_, dirs_, files_
+def scan(**kw):
+    walked.clear(); os.walk = spy_walk
+    try: return {os.path.basename(p_): c_ for c_, _, p_, _ in audit.orphan_scan(items, {"sonarr": [TVROOT]}, **kw)}
+    finally: os.walk = real_walk
+got = scan(skip=[ANIME])
+check("skipped folder: none of its files becomes an unknown-file row", not any(os.path.basename(p_) in got for p_ in in_anime), got)
+check("skipped folder: the walk never goes into it, nor below it", walked and not any(audit.under(d_, ANIME) for d_ in walked), [d_ for d_ in walked if audit.under(d_, ANIME)])
+check("skipped folder: a sibling folder is still walked and its stray file still found", got.get(os.path.basename(home_clip)) == "ORPHAN_FILE" and HOMEV in walked, got)
+check("skipped folder: the show next to it still has its duplicate and its stray file found", got.get(os.path.basename(twin)) == "DUPLICATE_VIDEO" and got.get(os.path.basename(orphan)) == "ORPHAN_FILE", got)
+got = scan()
+check("nothing skipped: the same files are all found (the skip, not the files, made the difference)", all(os.path.basename(p_) in got for p_ in in_anime + [home_clip]), got)
+got = scan(skip=[TVROOT])
+check("skipping a whole root folder: nothing in it is walked or listed", not got and not walked, (got, walked[:3]))
+conn = audit.db(); audit.load_settings(conn)
+code_, obj_ = audit.ui_settings_post(conn, {"set": {"ORPHAN_SKIP": ANIME + "/"}}, "test")
+check("ORPHAN_SKIP saved on the Settings tab is tidied (no trailing slash) and read back as a list", code_ == 200 and audit.ORPHAN_SKIP == [ANIME] and audit.setting("ORPHAN_SKIP") == ANIME, (code_, obj_, audit.ORPHAN_SKIP))
+got = scan()
+check("...and the walk follows the saved list by itself", not any(os.path.basename(p_) in got for p_ in in_anime) and got.get(os.path.basename(home_clip)) == "ORPHAN_FILE", got)
+audit.remember_roots(conn, {"sonarr": 1}, {"sonarr": [TVROOT]})
+code_, obj_ = audit.ui_settings_post(conn, {"set": {"ORPHAN_SKIP": f"{ANIME},/srv/elsewhere/home videos"}}, "test")
+notes_ = (obj_.get("orphan_skip") or {}).get("notes") or {}
+check("a skipped folder outside every root folder is accepted but flagged in plain words", code_ == 200 and "/srv/elsewhere/home videos" in audit.ORPHAN_SKIP
+      and notes_.get("/srv/elsewhere/home videos") == audit.SAY_SKIP_OUTSIDE and ANIME not in notes_, (code_, notes_))
+check("...the Settings tab shows the same note under the list", any("not inside any Sonarr or Radarr root folder" in n_ for n_ in next(i_ for i_ in audit.ui_settings_get()["items"] if i_["name"] == "ORPHAN_SKIP").get("notes", [])))
+check("...and so do Setup and About", audit.orphan_skip_info(conn)["notes"] == notes_ and audit.about_info(conn=conn)["orphan_skip"]["folders"] == audit.ORPHAN_SKIP)
+check("a skipped folder that holds a whole root folder says nothing in it is checked", audit.skip_notes([os.path.dirname(TVROOT)], audit.known_roots(conn)) == {os.path.dirname(TVROOT): audit.SAY_SKIP_WHOLE_ROOT.format(root=TVROOT)})
+check("'Skip this folder' suggests the top folder just below the root folder", audit.skip_target(in_anime[0], audit.known_roots(conn)) == ANIME and audit.skip_target(home_clip, {}, f"1 MB in sonarr root {TVROOT} - not managed by any arr") == HOMEV
+      and audit.skip_target(os.path.join(TVROOT, "Loose.mkv"), audit.known_roots(conn)) is None, audit.skip_target(in_anime[0], audit.known_roots(conn)))
+audit.ui_settings_post(conn, {"reset": ["ORPHAN_SKIP"]}, "test"); conn.close()
+
+# ---- #97 the rows a skipped folder already had close on the next audit (a whole run against the fake Sonarr/Radarr, in-process) ----
+import mock_stack  # noqa: E402
+RUNT = os.path.join(TMP, "run"); W = mock_stack.default_world(os.path.join(RUNT, "tv"), os.path.join(RUNT, "movies"))
+for f_ in W["files"] + W["mfiles"]: os.makedirs(os.path.dirname(f_["path"]), exist_ok=True); shutil.copy(managed, f_["path"]); f_["size"] = os.path.getsize(f_["path"])
+r_anime = os.path.join(RUNT, "tv", "Anime", "Paper Moon"); os.makedirs(r_anime); r_home = os.path.join(RUNT, "tv", "Home Videos"); os.makedirs(r_home)
+r_strays = [os.path.join(r_anime, "Paper.Moon.S01E01.mkv"), os.path.join(r_anime, "Paper.Moon.S01E02.mkv")]; r_keep = os.path.join(r_home, "Birthday.2021.mkv")
+for p_ in r_strays + [r_keep]: shutil.copy(managed, p_)
+mock = mock_stack.start(W); MU = f"http://127.0.0.1:{mock.server_address[1]}"
+quiet = dict(SONARR_URL=f"{MU}/sonarr", SONARR_APIKEY="test", RADARR_URL=f"{MU}/radarr", RADARR_APIKEY="test", PLEX_CHECK="off", PLEX_REFRESH="off", PAPERCLIP="off", ARR_RESCAN="off", DEDUPE="off",
+             REMEDIATE="off", SUBTAG="off", AUTO_FIXHEADER="off", AUTO_VERIFY="off", AUTO_WHISPER="off", AUTO_ACCEPTLANG="off", AUTO_SUBSYNC="off", AUTO_AUDIO_LANG="off", TRACK_PREFS="off",
+             WATCH_STATS="off", HARDSUB_CHECK="off", WATCH_PRIORITY="off", MISSING_MIN_DAYS="0", STUCK_DOWNLOAD_DAYS="0", STUCK_IMPORT_HOURS="0", INDEXER_CHECK="off")
+saved_env = {k: os.environ.get(k) for k in list(quiet) + ["ORPHAN_SKIP"]}; os.environ.update(quiet); real_selftest = audit.run_selftest; audit.run_selftest = lambda: None
+def open_rows():
+    c_ = audit.db()
+    try: return {os.path.basename(p_ or ""): rid for rid, p_ in c_.execute("SELECT id, path FROM finding WHERE resolved_at IS NULL AND app='disk' AND check_code='ORPHAN_FILE'")}
+    finally: c_.close()
+try:
+    audit.run_once(); first = open_rows()
+    check("next run: before the skip, the strays in the folder are unknown-file rows", all(os.path.basename(p_) in first for p_ in r_strays + [r_keep]), sorted(first))
+    os.environ["ORPHAN_SKIP"] = os.path.join(RUNT, "tv", "Anime") + "/"   # put on the list in the container's environment: nothing closes the rows before the audit does
+    audit.run_once(); second = open_rows()
+    check("next run: after the folder is skipped, its old rows are closed by the audit", not any(os.path.basename(p_) in second for p_ in r_strays), sorted(second))
+    check("next run: the stray in the sibling folder is still an open row", os.path.basename(r_keep) in second and second[os.path.basename(r_keep)] == first[os.path.basename(r_keep)], sorted(second))
+    c_ = audit.db(); left = c_.execute("SELECT count(*) FROM finding WHERE resolved_at IS NOT NULL AND app='disk' AND id IN (%s)" % ",".join("?" * len(r_strays)), [first[os.path.basename(p_)] for p_ in r_strays]).fetchone()[0]; c_.close()
+    check("next run: the closed rows are kept in the history (closed, not deleted)", left == len(r_strays), left)
+    # the button's way: on the page, the rows close at once and Undo brings them back at once
+    c_ = audit.db(); c_.execute("UPDATE finding SET resolved_at=resolved_at-60 WHERE resolved_at IS NOT NULL"); c_.commit(); c_.close()   # real audits are minutes apart: a row closed within 1 s of a run's start counts as fixed mid-run and is not reopened
+    os.environ.pop("ORPHAN_SKIP"); audit.run_once(); conn = audit.db(); audit.load_settings(conn)
+    check("next run: with the folder off the list again, the next audit lists its strays again", all(os.path.basename(p_) in open_rows() for p_ in r_strays), sorted(open_rows()))
+    code_, obj_ = audit.ui_orphan_skip(conn, {"folder": os.path.join(RUNT, "tv", "Anime")}, "test")
+    check("Skip this folder: the folder's rows leave the list at once, the sibling's stays", code_ == 200 and obj_.get("closed") == len(r_strays) and not any(os.path.basename(p_) in open_rows() for p_ in r_strays)
+          and os.path.basename(r_keep) in open_rows() and obj_.get("note") == audit.SAY_SKIP_ADDED.format(folder=os.path.join(RUNT, "tv", "Anime"), rows=f"{len(r_strays)} findings"), (code_, obj_))
+    code_, obj_ = audit.ui_orphan_skip(conn, {"folder": os.path.join(RUNT, "tv", "Anime")}, "test")
+    check("Skip this folder twice: nothing changes the second time", code_ == 200 and obj_.get("changed") is False and audit.ORPHAN_SKIP == [os.path.join(RUNT, "tv", "Anime")], (code_, obj_))
+    code_, obj_ = audit.ui_orphan_skip(conn, {"folder": os.path.join(RUNT, "tv", "Anime"), "remove": True}, "test")
+    check("Undo: the folder leaves the list and its rows come back at once", code_ == 200 and obj_.get("back") == len(r_strays) and audit.ORPHAN_SKIP == [] and all(os.path.basename(p_) in open_rows() for p_ in r_strays), (code_, obj_))
+    code_, obj_ = audit.ui_orphan_skip(conn, {"folder": "Anime"}, "test")
+    check("Skip this folder refuses a folder that is not a full path, in plain words", code_ == 400 and obj_.get("error") == audit.SAY_SKIP_FULL_PATH, (code_, obj_))
+    conn.close()
+finally:
+    audit.run_selftest = real_selftest; mock.shutdown()
+    for k_, v_ in saved_env.items():
+        if v_ is None: os.environ.pop(k_, None)
+        else: os.environ[k_] = v_
+    c_ = audit.db(); audit.load_settings(c_); c_.close()
+
 # ---- read-only mode: every write path refuses and is counted ----
 audit.READ_ONLY = True; audit.WRITE_LEDGER.clear(); refused = 0
 for fn in (lambda: audit.guard_write("test"), lambda: audit.quarantine(None, ok_path, "test"), lambda: audit.restore_file(ok_path, ok_path + ".x"),

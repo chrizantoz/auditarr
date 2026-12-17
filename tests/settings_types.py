@@ -26,7 +26,7 @@ check("no setting value is compared or calculated with as raw text", not cmp_bad
 conn = audit.db()
 saved = {}
 for name, (kind, default, _) in audit.SETTABLE.items():
-    v = {"mode": "on", "onoff": "on", "int": "7" if default != "0" else "3", "num": "2.5", "sev": "medium", "csv": default or "eng"}.get(kind, default)
+    v = {"mode": "on", "onoff": "on", "int": "7" if default != "0" else "3", "num": "2.5", "sev": "medium", "csv": default or "eng", "paths": "/data/media/tv/Anime/, /data/media/tv/Anime,/data/media/tv/Home Videos"}.get(kind, default)
     if name == "DEVICES": v = default
     saved[name] = audit.validate_setting(name, v) if kind not in ("url", "secret") else default
 conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('settings', ?)", (json.dumps(saved),)); conn.commit()   # exactly what Settings → Save stores
@@ -38,6 +38,21 @@ def runs(name, fn):
     try: fn(); check(f"{name} runs with every setting saved as text", True)
     except TypeError as e: check(f"{name} runs with every setting saved as text", False, repr(e))
     except Exception as e: check(f"{name} runs with every setting saved as text (other errors are not type errors)", "not supported between" not in repr(e) and "unsupported operand" not in repr(e), repr(e))
+paths = {n: getattr(audit, audit._NAME_MAP.get(n, n), None) for n, (k, _, _) in audit.SETTABLE.items() if k == "paths"}
+check("a list of folders (paths) is a list of tidy full paths after a UI save: trailing slash gone, the repeat dropped", paths.get("ORPHAN_SKIP") == ["/data/media/tv/Anime", "/data/media/tv/Home Videos"]
+      and audit.setting("ORPHAN_SKIP") == "/data/media/tv/Anime,/data/media/tv/Home Videos", (paths, audit.setting("ORPHAN_SKIP")))
+check("...stored as one text value, the same as every other setting", saved["ORPHAN_SKIP"] == "/data/media/tv/Anime,/data/media/tv/Home Videos", saved["ORPHAN_SKIP"])
+def refused(v, want):
+    try: audit.validate_setting("ORPHAN_SKIP", v); return False
+    except ValueError as e: return want in str(e)
+check("ORPHAN_SKIP refuses a folder that is not a full path", refused("Anime", audit.SAY_SKIP_FULL_PATH) and refused("Anime, /data/media/tv/Home Videos", audit.SAY_SKIP_FULL_PATH))
+check("ORPHAN_SKIP refuses .. anywhere in a folder", refused("/data/media/tv/../movies", audit.SAY_SKIP_NO_UP) and refused("/data/..", audit.SAY_SKIP_NO_UP))
+check("ORPHAN_SKIP refuses / (that would skip everything)", refused("/", audit.SAY_SKIP_NOT_ALL) and refused("//", audit.SAY_SKIP_NOT_ALL))
+check("ORPHAN_SKIP tidies doubled slashes and ./ and accepts an empty list", audit.validate_setting("ORPHAN_SKIP", "//data//media/./tv/Anime/") == "/data/media/tv/Anime" and audit.validate_setting("ORPHAN_SKIP", " ") == "")
+check("ORPHAN_SKIP keeps a comma inside a folder name (a new folder starts only at ',/')", audit.parse_skip("/data/tv/Love, Death & Robots,/data/tv/Anime")[0] == ["/data/tv/Love, Death & Robots", "/data/tv/Anime"])
+check("ORPHAN_SKIP from the container env leaves out a bad entry, says why, and keeps the good ones", audit.parse_skip("/data/tv/Anime,/data/../x") == (["/data/tv/Anime"], ["/data/../x: " + audit.SAY_SKIP_NO_UP]))
+check("ORPHAN_SKIP is matched folder by folder, never by the start of a name", audit.under("/data/tv/Anime/x.mkv", "/data/tv/Anime") and audit.under("/data/tv/Anime", "/data/tv/Anime") and not audit.under("/data/tv/Anime Movies/x.mkv", "/data/tv/Anime"))
+runs("orphan_skip_info", lambda: audit.orphan_skip_info(conn))
 runs("plan_tonight", lambda: audit.plan_tonight(conn))
 runs("today_summary", lambda: audit.today_summary(conn))
 runs("health_info", lambda: audit.health_info())

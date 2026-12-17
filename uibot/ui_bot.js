@@ -175,6 +175,35 @@ async function edgeChecks(S) {
     check("arrgap: the listed folder gets a bulk Rescan the folder", seen.rescan > 0, seen.rescan + " bulk rescan buttons");
     check("arrgap: every such row offers Rescan the folder", [...gapIds].every(id => !!$(`#findings button[data-act=arrrescan][data-id="${id}"]`)));
   }
+  if (EDGE === "orphanskip") {   // #97: skip a folder of your own instead of switching the check for unknown files off everywhere
+    $$(".sev").forEach(c => { c.checked = true; }); const ANIME = "/data/media/tv/Anime", walked = f => f.app === "disk" && ["ORPHAN_FILE", "DUPLICATE_VIDEO"].includes(f.check);
+    const inAnime = S.findings.filter(f => walked(f) && f.path.startsWith(ANIME + "/")), offer = inAnime.filter(f => f.check === "ORPHAN_FILE");
+    $("#f-group").value = "check"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
+    const hdr = $$(".grp-head button[data-skipdir]"), hA = hdr.find(b => b.dataset.skipdir === ANIME);
+    check("orphanskip: the Unknown file group header offers to skip the folder most of its rows share, with how many rows", hA && hA.textContent.includes("Anime") && hA.textContent.includes("×" + offer.length) && hA.title.startsWith(ANIME), hdr.map(b => b.textContent).join(" | "));
+    check("orphanskip: ...and a second folder that several rows share gets its own button", hdr.some(b => b.dataset.skipdir === "/data/media/tv/Home Videos" && b.textContent.includes("×2")), hdr.map(b => b.dataset.skipdir).join(" | "));   // fixed: the world puts two home videos in one folder
+    check("orphanskip: every unknown file below a folder of the root offers Skip this folder for that top folder", offer.every(f => { const b = $(`#r-${f.id} button[data-skipdir]`); return b && b.dataset.skipdir === ANIME && b.textContent === "Skip this folder"; }), offer.map(f => f.id).join(","));
+    check("orphanskip: a file straight in the root folder offers no skip (it would skip the whole root)", !!$("#r-osroot") && !$("#r-osroot button[data-skipdir]"));
+    check("orphanskip: a file inside a folder an arr lists offers Rescan, never a skip", !!$("#r-osgap button[data-act=arrrescan]") && !$("#r-osgap button[data-skipdir]"));
+    check("orphanskip: a duplicate file has no skip button of its own", !!$("#r-osdup") && !$("#r-osdup button[data-skipdir]"));
+    const n0 = posts.length, rb = $(`#r-${offer[0].id} button[data-skipdir]`); rb.click(); await sleep(30); const ask = ($(".confirm") || {}).textContent || "";
+    check("orphanskip: pressing it asks first, names the exact folder and how many current findings it takes away, and posts nothing yet", posts.length === n0 && ask.includes(ANIME) && ask.includes(`${inAnime.length} current findings`) && /every other folder is still checked/.test(ask), ask);
+    $(".confirm button.primary").click(); await sleep(150);
+    const sent = posts.slice(n0).find(p => p.url.includes("api/orphan_skip")), sb = sent ? JSON.parse(sent.body) : {};
+    check("orphanskip: saying yes posts that one folder to the skip list", sent && sb.folder === ANIME && !sb.remove, posts.slice(n0).map(p => p.url + " " + p.body).join(" | "));
+    const undo = [...$("#toast").querySelectorAll("button")].find(b => b.textContent === "Undo");
+    check("orphanskip: the message that follows offers Undo", !!undo && !$("#toast").classList.contains("hidden"), $("#toast").textContent);
+    if (undo) { const n1 = posts.length; undo.click(); await sleep(150); const back = posts.slice(n1).find(p => p.url.includes("api/orphan_skip")), bb = back ? JSON.parse(back.body) : {};
+      check("orphanskip: Undo takes the same folder off the list again", back && bb.folder === ANIME && bb.remove === true, posts.slice(n1).map(p => p.url + " " + p.body).join(" | ")); }
+    const hA2 = $$(".grp-head button[data-skipdir]").find(b => b.dataset.skipdir === ANIME), n2 = posts.length; hA2.click(); await sleep(30); const ask2 = ($(".confirm") || {}).textContent || "";
+    check("orphanskip: the group button asks the same question for the same folder", ask2.includes(ANIME) && ask2.includes(`${inAnime.length} current findings`) && posts.length === n2, ask2);
+    $(".confirm button:not(.primary)").click(); await sleep(30); check("orphanskip: saying no posts nothing", posts.length === n2);
+    $("nav button[data-tab=setup]").click(); await sleep(250); const sk = S.orphan_skip.folders;
+    check("orphanskip: Setup says how many folders are skipped and lists each one", new RegExp(`skips ${sk.length} folders`).test(txt("#skip-count")) && sk.every(f => txt("#skip-list").includes(f)), txt("#skip-count") + " / " + txt("#skip-list"));
+    check("orphanskip: ...with the plain note for a folder outside every root folder", /not inside any Sonarr or Radarr root folder/.test(txt("#skip-list")), txt("#skip-list"));
+    $("nav button[data-tab=settings]").click(); await sleep(200); const box = $("#settings [data-set=ORPHAN_SKIP]");
+    check("orphanskip: Settings shows the list in its own box, in the simple view too, with the same note under it", box && box.value === sk.join(",") && !box.closest("tr").classList.contains("adv-only") && /not inside any Sonarr or Radarr root folder/.test(txt("#settings [data-notes=ORPHAN_SKIP]")), box ? box.value : "no box");
+  }
   check(`${EDGE}: no JavaScript errors`, errors.length === 0, errors.slice(0, 3).join(" | "));
   let bad = 0; for (const [ok, name, info] of results) { console.log((ok ? "PASS " : "FAIL ") + name + (info ? `  [${info}]` : "")); if (!ok) bad++; }
   console.log(`\n${bad} failure(s) of ${results.length} (edge case: ${EDGE})`); process.exit(bad ? 1 : 0);

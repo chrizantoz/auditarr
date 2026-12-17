@@ -126,6 +126,28 @@ check("content check out of time: the sentence is the pinned one", audit.say_ver
 lint("content check out of time (Actions)", audit.say_verify_slow()); lint("content check out of time (failed jobs)", audit.plain_failure("verify", "FAILED " + audit.say_verify_slow()) + " Retry runs it again once that is sorted.")
 lint("refused: sent from another website", audit.SAY_OTHER_SITE); lint("refused: not sent the way the page sends it", audit.SAY_SEND_AS_PAGE); lint("refused: read-only copy", audit.SAY_READ_ONLY)
 
+# #97 skipped folders (ORPHAN_SKIP): what the server and the page say about them, pinned word for word with sample values filled in, and linted
+A_ = "/data/media/tv/Anime"
+SKIP_GOLDEN = [
+ ("not a full path", audit.SAY_SKIP_FULL_PATH, "Write each folder as a full path that starts with /, for example /data/media/tv/Anime."),
+ ("contains ..", audit.SAY_SKIP_NO_UP, "A folder may not contain .. (one level up); write the full path to it instead."),
+ ("skips /", audit.SAY_SKIP_NOT_ALL, "Skipping / would leave nothing to check; to stop looking for unknown files everywhere, switch the check off on the container."),
+ ("outside every root folder", audit.SAY_SKIP_OUTSIDE, "This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."),
+ ("holds a whole root folder", audit.SAY_SKIP_WHOLE_ROOT.format(root="/data/media/tv"), "This folder holds the whole root folder /data/media/tv, so nothing in it is checked for unknown files."),
+ ("skipped", audit.SAY_SKIP_ADDED.format(folder=A_, rows="7 findings"), "/data/media/tv/Anime is skipped from now on: 7 findings left the list, and every other folder is still checked."),
+ ("checked again", audit.SAY_SKIP_REMOVED.format(folder=A_, rows="1 finding"), "/data/media/tv/Anime is checked for unknown files again: 1 finding came back, and the next audit finds any new ones."),
+ ("already skipped", audit.SAY_SKIP_ALREADY.format(folder=A_), "/data/media/tv/Anime was already skipped, so nothing changed."),
+ ("was not skipped", audit.SAY_SKIP_NOT_LISTED.format(folder=A_), "/data/media/tv/Anime was not skipped, so nothing changed."),
+ ("saved on Settings", audit.SAY_SKIP_SAVED.format(folders="2 folders", closed="7 findings", back="0 findings"), "The check for unknown files now skips 2 folders: 7 findings left the list and 0 findings came back."),
+]
+for where, got, want in SKIP_GOLDEN: check(f"golden skipped folders: {where}", got == want, f"got: {got}"); lint(f"skipped folders: {where}", got)
+SKIP_SAY_GOLDEN = {"ask": "Stop looking for unknown files in {dir}? {rows} leave the list now, and every other folder is still checked.",
+                   "none": "The check for unknown files looks in every root folder.", "some": "The check for unknown files skips {folders}; change the list in Settings.",
+                   "off": "The check for unknown files is switched off on the container."}
+ms = re.search(r"^const SKIP_SAY=\{(.*)\};$", ui, re.M); skip_say = dict(re.findall(r"(\w+):'([^']*)'", ms.group(1))) if ms else {}
+check("skipped folders: the page's own sentences are the pinned ones", skip_say == SKIP_SAY_GOLDEN, skip_say)
+for k, v in skip_say.items(): lint(f"skipped folders: page sentence {k}", v.replace("{dir}", A_).replace("{rows}", "7 current findings").replace("{folders}", "2 folders"))
+
 # U11 the guided first visit: its sentences are pinned word for word, and held to the same rules (two short sentences per step, no codes, no jargon, no setting names)
 TOUR_GOLDEN = [
  ("today", "Start with Today", "Auditarr checks your shows and movies every night and lists what it found on this page.",

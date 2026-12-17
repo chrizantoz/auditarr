@@ -118,6 +118,8 @@ The **About** tab shows the version you run, the newest release (checked once a 
 
 Every option has a sensible default and can be changed on the **Settings tab** (saved in the database — no file editing needed). If the same option is set in more than one place, this is the order that wins: a one-off `?KEY=` in the URL → what you saved in the UI → the container's environment variable → the built-in default. The Settings tab shows you where each current value is coming from.
 
+**Unknown files and folders you keep yourself.** Every night Auditarr walks the Sonarr and Radarr root folders and lists video files that no arr manages (*Unknown file*). If you keep a folder of your own inside a root folder (home videos, an anime folder you sort by hand), leave just that folder out instead of switching the check off: press **Skip this folder** on one of its rows, or list it under *Folders the check for unknown files leaves alone* on the Settings tab, or set `ORPHAN_SKIP` in the container's environment (full paths as Auditarr sees them, comma list: `ORPHAN_SKIP=/data/media/tv/Anime,/data/media/tv/Home Videos`). Nothing below a skipped folder is listed, or even walked, and its old rows close; every other folder is still checked. Setup and About say how many folders are skipped, and a folder that is not inside any root folder is flagged. Folders are matched exactly as written (capitals count, links are not followed). `ORPHAN_SCAN=0` (environment only) switches the walk off everywhere.
+
 ## 🧑‍💻 For developers
 
 🧪 **Testing** (full write-up: [docs/TESTING.md](docs/TESTING.md))

@@ -47,6 +47,8 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("one silenced indexer warning hides every later one (H5)", "fid = -(INDEXER_FID + int(hashlib.sha1(f\"{src}|{h.get('message') or ''}\".encode()).hexdigest()[:8], 16))", "fid = -(INDEXER_FID + INDEXER_SOURCES.index(src))", "stuck_downloads.py"),
     ("the busy marks take over the deploy's request counter INFLIGHT (#45)", "PRESSING = {}   # finding id ->", "PRESSING = INFLIGHT = {}   # finding id ->", "top_level_names.py"),
     ("a kind of log error seen every night is still called new (#61)", 'new=k not in before and k != LOG_KINDS_FULL', 'new=k != LOG_KINDS_FULL', "log_kinds.py"),
+    ("a fix that changed nothing keeps offering its button (#49)", "    fix_looked_again(conn, code, path, detail, started)   # #49", "    pass   # #49", "fix_tries.py"),
+    ("a retired fix button stays retired after the file changed (#49)", 'if after != check_said(f.get("detail")) or _size_mtime(f["path"]) != (size, mt): continue', 'if after != check_said(f.get("detail")): continue', "fix_tries.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

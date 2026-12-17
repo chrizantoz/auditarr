@@ -178,4 +178,19 @@ lk = copy.deepcopy(base); lk["about"] = json.load(open(os.path.join(SRC, "about.
 lk["about"]["log_kinds"] = [{"kind": "track prefs failed: PermissionError(#, '…')", "label": "track prefs failed", "n": 1, "new": True, "sample": "track prefs failed: PermissionError(13, 'Permission denied')"},
                             {"kind": "subsync auto-search: OperationalError('database is locked')", "label": "subsync auto-search", "n": 2, "new": False, "sample": "subsync auto-search: OperationalError('database is locked')"}]
 write("logkinds", lk)
+# tried (#49): a fix tried on a file whose check said the same afterwards is not offered again for that file; the row says when it was tried and
+# what to try next. The same problem on another file keeps its button, and a group button leaves the retired row out.
+g = copy.deepcopy(base); tpl = next(f for f in base["state"]["findings"] if f["app"] == "sonarr"); rows = []
+HDR_ = "container header says 98 min but the streams end at 24 min (expected 24) - the header is wrong; 'fix header' rewrites it losslessly"
+OFF_ = "audio track starts 1.80s after/before video with no matching cut in the picture - 'fix sync' removes the delay losslessly"
+for i, (code, det, tried) in enumerate([("BAD_DURATION_HEADER", HDR_, {"fixheader": "Tried on 2026-12-10, no change."}), ("BAD_DURATION_HEADER", HDR_, None),
+                                        ("SUBS_OUT_OF_SYNC", "external 'c.en.srt': subtitles 2.4s late (3/3 samples agree) | fix: shift | lang=en | src=sidecar:/c.en.srt",
+                                         {"subsync_fix": "Tried on 2026-12-11, no change. Next: 'Find subtitles' gets a different file, or 'Make AI subtitles' makes one from the audio."}),
+                                        ("AUDIO_OFFSET", OFF_, {"fixsync": "Tried on 2026-12-12, no change. Next: 'Download a better copy' gets a different release."}), ("AUDIO_OFFSET", OFF_, None), ("AUDIO_OFFSET", OFF_, None)]):
+    f = dict(tpl); f.update(id=f"tr{i}", app="sonarr", check=code, name=(base["state"].get("names") or {}).get(code, code), severity="medium", sev_name="waiting", library="TV", title=f"Lantern Bay S01E0{i + 1}", show="Lantern Bay",
+             path=f"/data/media/tv/Lantern Bay/Season 01/Lantern Bay - S01E0{i + 1}.mkv", detail=det, plain="Needs a fix.", ai=""); f.pop("busy", None); f.pop("tried", None)
+    if tried: f["tried"] = tried
+    rows.append(f)
+g["state"]["findings"] = rows + [f for f in base["state"]["findings"] if f["check"] not in ("BAD_DURATION_HEADER", "SUBS_OUT_OF_SYNC", "AUDIO_OFFSET")][:30]
+write("tried", g)
 print("edge fixtures:", ", ".join(sorted(os.listdir(DST))))

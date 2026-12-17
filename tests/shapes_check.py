@@ -34,6 +34,20 @@ def names(v, key=None):
     elif key in ("title", "originalTitle", "network", "studio", "role", "seriesTitle", "parentStudio") and isinstance(v, str) and v and not re.fullmatch(r"[A-Za-z_]+ \d+|/data/.*|Movies|Anime|TV", v): made.append((key, v[:30]))
 for f in files: names(json.load(open(f))["body"])
 check("the recorded shapes carry no real title, studio, network or role, only placeholders", not made, made[:4])
+# 2026-12-17: the TMDB/TVDB/IMDb (and TVmaze, TVRage, TPDB) ids still said which real title a shape or a folder was recorded from. Every such id is made up
+# now: it starts with 9 (99 from three digits on) and is as long as the one it replaced. OLD_IDS holds the first 10 sha1 hex digits of each replaced id of
+# five digits or more, so neither the titles nor their real ids are written here; any number in a shape or page fixture that hashes to one of them fails
+# (one replaced id is left out: it equals a Plex view-mode constant that the shapes carry).
+import glob, hashlib  # noqa: E402
+OLD_IDS = set("02e553047c 0852d52bfe 08812b98ec 0c416f01be 12e67b6837 161dbbdeab 177bd170bd 204a821837 2c001e6050 2e2dee5928 2eeaa6acd2 3020ae2f64 33a50a72bc 37f2e52399 39576f51d1 39a637883f 3c3661911e 413d95fcd8 420ccb0152 479900577c 4a2ceee43a 530cf8549e 580d851049 61dc3d8184 6523b60ddf 65d1fd0ac4 68c324401b 724480a9bf 772b6bc670 77d425036c 7900710add 7f829cd3a1 82dc81719b 85336b16d2 86d7ea1334 876d347916 891e5caeac 907f916b34 9797e7f13c 9eba5a32b4 9f42007e12 b4b83dedf1 b82958cdb2 bb1697c3c1 c157b6cc48 c1ff933a70 d19a26e130 d59acded77 d5d5d22100 d686864864 e18dd1e5e5 eac378a1ae f34dcf1e1f f5a3dbac26".split())
+ID_AT = re.compile(r'"(?:tmdbId|tvdbId|imdbId|tvMazeId|tvRageId|tpdbId)":\s*"?(?:tt)?(\d+)|\b(?:tmdb|tvdb|imdb)(?:id)?-(?:tt)?(\d+)|\btt(\d{6,9})\b')
+real_ids, old_ids = [], []
+for f in files + sorted(glob.glob(os.path.join(ROOT, "uibot", "fixtures", "*.json")) + glob.glob(os.path.join(ROOT, "uibot", "found", "*.json"))):
+    txt = open(f, encoding="utf-8").read(); rel = os.path.relpath(f, ROOT)
+    real_ids += [(rel, m.group(0)[-24:]) for m in ID_AT.finditer(txt) for n in [m.group(1) or m.group(2) or m.group(3)] if int(n) and not n.startswith("99" if len(n) > 2 else "9")]
+    old_ids += [(rel, n) for n in set(re.findall(r"\d{5,}", txt)) if hashlib.sha1(n.encode()).hexdigest()[:10] in OLD_IDS]
+check("every TMDB/TVDB/IMDb id in the shapes and page fixtures is a made-up one (starts with 9)", not real_ids, real_ids[:4])
+check("none of the replaced real ids is back anywhere in the shapes or page fixtures", not old_ids, old_ids[:4])
 # 2026-12-16: the AI-engine chip told every user that jobs fall back to one particular server's CPU, by its private name
 SRV = re.compile(r"shinra|capuya|\.ts\.net", re.I)   # the same private names as PRIVATE above
 own = [(n, i + 1, l.strip()[:90]) for n in ("audit.py", "ui.html") for i, l in enumerate(open(os.path.join(ROOT, n), encoding="utf-8")) if SRV.search(l)]

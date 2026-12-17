@@ -7,7 +7,7 @@
  "body": [
   {
    "seriesId": 1,
-   "tvdbId": 9105261,
+   "tvdbId": 9900001,
    "episodeFileId": 24716,
    "seasonNumber": 1,
    "episodeNumber": 1,
@@ -25,7 +25,7 @@
   },
   {
    "seriesId": 1,
-   "tvdbId": 11326656,
+   "tvdbId": 99000001,
    "episodeFileId": 24717,
    "seasonNumber": 1,
    "episodeNumber": 2,
@@ -43,7 +43,7 @@
   },
   {
    "seriesId": 1,
-   "tvdbId": 11326657,
+   "tvdbId": 99000002,
    "episodeFileId": 39,
    "seasonNumber": 1,
    "episodeNumber": 3,

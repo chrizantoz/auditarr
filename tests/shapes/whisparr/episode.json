@@ -7,7 +7,7 @@
  "body": [
   {
    "seriesId": 1,
-   "tvdbId": 247018,
+   "tvdbId": 990003,
    "episodeFileId": 16,
    "seasonNumber": 2017,
    "title": "title 37",
@@ -19,7 +19,7 @@
    "monitored": true,
    "actors": [
     {
-     "tpdbId": 83201,
+     "tpdbId": 99006,
      "name": "name 12",
      "character": "character 1",
      "gender": "female",
@@ -31,7 +31,7 @@
      ]
     },
     {
-     "tpdbId": 82861,
+     "tpdbId": 99002,
      "name": "name 13",
      "character": "character 2",
      "gender": "male",
@@ -47,7 +47,7 @@
   },
   {
    "seriesId": 1,
-   "tvdbId": 246992,
+   "tvdbId": 990002,
    "episodeFileId": 2150,
    "seasonNumber": 2017,
    "title": "title 38",
@@ -59,7 +59,7 @@
    "monitored": true,
    "actors": [
     {
-     "tpdbId": 82883,
+     "tpdbId": 99003,
      "name": "name 14",
      "character": "character 3",
      "gender": "female",
@@ -71,7 +71,7 @@
      ]
     },
     {
-     "tpdbId": 82837,
+     "tpdbId": 99001,
      "name": "name 15",
      "character": "character 4",
      "gender": "male",
@@ -87,7 +87,7 @@
   },
   {
    "seriesId": 1,
-   "tvdbId": 240325,
+   "tvdbId": 990001,
    "episodeFileId": 2144,
    "seasonNumber": 2017,
    "title": "title 39",
@@ -99,7 +99,7 @@
    "monitored": true,
    "actors": [
     {
-     "tpdbId": 83749,
+     "tpdbId": 99007,
      "name": "name 16",
      "character": "character 5",
      "gender": "female",
@@ -111,7 +111,7 @@
      ]
     },
     {
-     "tpdbId": 83036,
+     "tpdbId": 99005,
      "name": "name 17",
      "character": "character 6",
      "gender": "female",
@@ -123,7 +123,7 @@
      ]
     },
     {
-     "tpdbId": 82902,
+     "tpdbId": 99004,
      "name": "name 18",
      "character": "character 7",
      "gender": "male",

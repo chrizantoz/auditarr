@@ -44,6 +44,8 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("turning the indexer check on in Settings leaves the old ignore.txt line hiding it (H5)", "            try: drop_bare_ignore(c)", "            try: pass", "stuck_downloads.py"),
     ("taking the old line out leaves ignore.txt without a last newline (H5)", 'out = b"".join(keep); out += b"\\n" if out and out[-1:] not in (b"\\n", b"\\r") else b""', 'out = b"".join(keep)', "stuck_downloads.py"),
     ("a new ignore rule glues onto a last line saved without a newline", 'with open(IGNORE_FILE, "a") as f: f.write(lead + line.rstrip() + "\\n")', 'with open(IGNORE_FILE, "a") as f: f.write(line.rstrip() + "\\n")', "stuck_downloads.py"),
+    ("About blames the self-test when only the public demo failed (#44)", 'if not ts_["bots_ok"] or (bk_ and not bk_.get("ok")): msgs.append', 'if not ts_["ok"]: msgs.append', "status_sentences.py"),
+    ("Today blames a self-test on this server when none failed (#44)", 'which = "a self-test on this server is failing" if fails else ""', 'which = "a self-test on this server is failing"', "status_sentences.py"),
     ("one silenced indexer warning hides every later one (H5)", "fid = -(INDEXER_FID + int(hashlib.sha1(f\"{src}|{h.get('message') or ''}\".encode()).hexdigest()[:8], 16))", "fid = -(INDEXER_FID + INDEXER_SOURCES.index(src))", "stuck_downloads.py"),
     ("the busy marks take over the deploy's request counter INFLIGHT (#45)", "PRESSING = {}   # finding id ->", "PRESSING = INFLIGHT = {}   # finding id ->", "top_level_names.py"),
     ("a kind of log error seen every night is still called new (#61)", 'new=k not in before and k != LOG_KINDS_FULL', 'new=k != LOG_KINDS_FULL', "log_kinds.py"),

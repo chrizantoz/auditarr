@@ -5176,13 +5176,17 @@ def ui_update(conn, actor):
     record_action(conn, "on", "update", "ui", "", "Auditarr", f"update requested by {actor}", f"hook answered HTTP {code_}")
     return 200, {"ok": True, "note": "Update requested. The host pulls the new image and restarts Auditarr; this page comes back by itself in a minute or two."}
 def run_selftest():
-    """Run tests/selftest.py against ourselves (reversible API + detector sampling); results land in reports/selftest.json."""
+    """Run tests/selftest.py against ourselves (detector sampling + every endpoint, buttons only on rows and a file it makes itself); results land in reports/selftest.json."""
     try:
         subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "selftest.py")], capture_output=True, text=True, timeout=1800,
                        env={**os.environ, "SELFTEST_BASE": f"http://127.0.0.1:{HTTP_PORT}", "CONFIG_DIR": CONFIG_DIR})
         r = tests_status(); log(f"selftest: {r['selftest'].get('passed')}/{r['selftest'].get('total')} passed" + (f" - FAILED: {r['selftest'].get('failed')}" if r['selftest'].get('failed') else ""))
         if r["selftest"].get("failed"): ntfy("media-audit self-test FAILED", "\n".join(f"- {f['name']}: {f['info']}" for f in r["selftest"]["failed"][:8]), "high", "x")
     except Exception as e: log("selftest:", repr(e))
+    finally:   # H3: the self-test removes its own test rows straight from the database, and the page shows the reports: rebuild them, so none of it stays there
+        try:
+            c_ = db(); refresh_reports(c_); c_.close()
+        except Exception as e: log("selftest: reports:", repr(e))
 def tests_status():
     out = {}
     for name in ("selftest", "uibot"):

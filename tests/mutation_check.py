@@ -48,6 +48,10 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("the busy marks take over the deploy's request counter INFLIGHT (#45)", "PRESSING = {}   # finding id ->", "PRESSING = INFLIGHT = {}   # finding id ->", "top_level_names.py"),
     ("a kind of log error seen every night is still called new (#61)", 'new=k not in before and k != LOG_KINDS_FULL', 'new=k != LOG_KINDS_FULL', "log_kinds.py"),
     ("a fix that changed nothing keeps offering its button (#49)", "    fix_looked_again(conn, code, path, detail, started)   # #49", "    pass   # #49", "fix_tries.py"),
+    ("a Python warning on stderr is not counted with the log errors (#61)", """    try: count_log_line((f"{getattr(category, '__name__', 'Warning')}: {message}",))   # #61""", "    try: pass   # #61", "log_kinds.py"),
+    ("the night repairs a time bar again although the last repair changed nothing (#49)", 'same = [r_ for r_ in rows if fix_retired(conn, finding_row(conn, r_[0])).get("fixheader")]   # #49 night', 'same = []   # #49 night', "fix_tries.py"),
+    ("the night sets the default flags again on the very same file (#49)", 'if mode != "dryrun" and auto_no_change(conn, "fixdefaults", pth, why): same += 1; continue', 'if False: same += 1; continue', "fix_tries.py"),
+    ("a changed file is never given the night's fix again (#49)", 'if _size_mtime(path) != (r[1], r[2]): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)); return False', 'if False: return False', "fix_tries.py"),
     ("a retired fix button stays retired after the file changed (#49)", 'if after != check_said(f.get("detail")) or _size_mtime(f["path"]) != (size, mt): continue', 'if after != check_said(f.get("detail")): continue', "fix_tries.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))

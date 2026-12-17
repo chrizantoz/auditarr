@@ -84,4 +84,23 @@ try: audit.log("sub worker:", "RuntimeError('boom')"); ok = True
 except Exception as e: ok = repr(e)
 audit.LOG_KINDS["kinds"] = saved
 check("a crash inside the counter never breaks log()", ok is True, ok)
+
+# a Python warning is printed to stderr without passing log(): it is counted as well, and still shown
+import warnings, io, contextlib  # noqa: E402
+c3 = audit.db(); audit.log_kinds_begin(c3, 9000.0); err = io.StringIO()
+with warnings.catch_warnings(), contextlib.redirect_stderr(err):
+    warnings.simplefilter("always"); warnings.showwarning = audit._count_warning   # catch_warnings() puts the hook back afterwards
+    warnings.warn("datetime.datetime.utcnow() is deprecated and scheduled for removal", DeprecationWarning)
+    warnings.warn("datetime.datetime.utcnow() is deprecated and scheduled for removal", DeprecationWarning)
+ks = audit.log_kinds_snapshot(); k = [x for x in ks if x.startswith("DeprecationWarning: ")]
+check("the hook is in place from the start", warnings.showwarning is audit._count_warning, warnings.showwarning)
+check("a Python warning on stderr is counted by kind", len(k) == 1 and ks[k[0]]["n"] == 2, ks)
+check("…and is still shown as before", err.getvalue().count("DeprecationWarning: datetime") == 2, err.getvalue())
+saved = audit.LOG_KINDS["kinds"]; audit.LOG_KINDS["kinds"] = None; real_show = audit._SHOWWARNING
+def boom(*a_, **k_): raise RuntimeError("no stderr")
+audit._SHOWWARNING = boom
+try: audit._count_warning("x is deprecated", DeprecationWarning, "f.py", 1); audit._count_warning(object(), None, None, None); ok = True
+except Exception as e: ok = repr(e)
+audit.LOG_KINDS["kinds"] = saved; audit._SHOWWARNING = real_show; c3.close()
+check("a crash inside the warning hook never breaks the run", ok is True, ok)
 conn.close(); bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed"); sys.exit(1 if bad else 0)

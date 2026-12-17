@@ -73,4 +73,35 @@ check("a file that cannot be read afterwards retires nothing", retired("fb") == 
 
 audit.refresh_reports(conn); st = audit.ui_state(conn); by = {f["id"]: f for f in st.get("findings") or []}
 check("the page gets the sentence on the retired row only", "no change" in (by.get("fa", {}).get("tried") or {}).get("fixheader", "") and not by.get("fb", {}).get("tried") and not by.get("fc", {}).get("tried"), {k: v.get("tried") for k, v in by.items()})
+
+# the night's own fixes (no button): the automatic time-bar repair goes through the same door, so its try is noted and a no-change file is left alone
+logged = []; real_log = audit.log; audit.log = lambda *x: logged.append(" ".join(str(y) for y in x))
+n1, n2 = media("n1.mkv"), media("n2.mkv"); finding("fn1", "BAD_DURATION_HEADER", n1, HDR, 11); finding("fn2", "BAD_DURATION_HEADER", n2, HDR, 12)
+ids = lambda: [r[0] for r in audit.night_fixheader_picks(conn)]
+check("night: both new files are picked for the automatic time-bar repair", {"fn1", "fn2"} <= set(ids()) and "fa" not in ids(), ids())
+code, obj = audit.ui_act(conn, {"id": "fn1", "action": "fixheader"}, "nightly")
+check("night: the automatic repair notes its try like a button press does", code == 200 and conn.execute("SELECT 1 FROM fixtry WHERE kind='fixheader' AND path=? AND after IS NULL", (n1,)).fetchone(), (code, obj))
+audit_looks("fn1", "BAD_DURATION_HEADER", n1, HDR, 11); logged.clear(); got = ids()
+check("night: a file repaired before whose check says the same afterwards is not repaired again; the other one still is", "fn1" not in got and "fn2" in got, got)
+check("night: one plain line says so", len([x for x in logged if "left alone" in x]) == 1 and not audit._ERRLINE.search(" ".join(logged)), logged)
+open(n1, "ab").write(b"\2" * 8)
+check("night: a changed file is tried again", "fn1" in ids(), ids())
+# fix defaults has no button and no finding: its own reason stands in for the check's answer
+real = (audit.apply_defaults, audit.setting, audit.gate, audit.plan_defaults, audit.is_matroska, audit.shared_with_download, audit.queue_plex); calls = []; real_setting = audit.setting
+audit.apply_defaults = lambda *a_: (calls.append(a_[0]), (True, "ok"))[1]   # mkvpropedit "works" every time, yet the file reads the same afterwards
+audit.setting = lambda k: {"TRACK_PREFS": "on", "TRACK_PREFS_MAX": "50"}.get(k, real_setting(k)); audit.gate = lambda v, n_: v
+audit.plan_defaults = lambda it: (1, 1, "audio default None->1 (eng)"); audit.is_matroska = lambda it: True; audit.shared_with_download = lambda p_: False; audit.queue_plex = lambda p_: None
+t = media("t.mkv"); item = lambda: {"path": t, "mtime": os.stat(t).st_mtime, "missing": False, "intent": {"ignore": False}, "app": "sonarr", "fid": 21, "label": "Harbor Tales S01E21", "probe": {"streams": [{"codec_type": "audio", "disposition": {"default": 0}}]}}
+def forget(): conn.execute("DELETE FROM trackprefs WHERE path=?", (t,)); conn.commit()   # whatever made the night look again (the real case: 14 nights in a row)
+audit.do_track_prefs(conn, [item()])
+row = conn.execute("SELECT before, size, after FROM fixtry WHERE kind='auto:fixdefaults' AND path=?", (t,)).fetchone()
+check("night: fix defaults notes its try (why it ran, and the file it left)", calls == [t] and row and row[0] == "audio default None->1 (eng)" and row[1] == os.path.getsize(t) and row[2] is None, (calls, row))
+forget(); logged.clear(); audit.do_track_prefs(conn, [item()]); forget(); audit.do_track_prefs(conn, [item()])
+check("night: the very same file with the very same reason is not edited again, night after night", calls == [t], calls)
+check("night: each night says so in one plain line", len([x for x in logged if "left alone" in x]) == 2 and not audit._ERRLINE.search(" ".join(logged)), logged)
+audit.plan_defaults = lambda it: (2, 1, "audio default 1->2 (jpn)"); forget(); audit.do_track_prefs(conn, [item()])
+check("night: a different reason is a new try", calls == [t, t], calls)
+open(t, "ab").write(b"\3" * 8); forget(); audit.do_track_prefs(conn, [item()])
+check("night: a changed file is tried again", calls == [t, t, t], calls)
+audit.apply_defaults, audit.setting, audit.gate, audit.plan_defaults, audit.is_matroska, audit.shared_with_download, audit.queue_plex = real; audit.log = real_log
 conn.close(); bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed"); sys.exit(1 if bad else 0)

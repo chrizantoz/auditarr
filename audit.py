@@ -696,6 +696,13 @@ def count_log_line(parts):
             if k not in ks and len(ks) >= LOG_KINDS_MAX: k = LOG_KINDS_FULL
             e = ks.setdefault(k, {"n": 0, "sample": text[:200]}); e["n"] += 1
     except Exception: pass
+def _count_warning(message, category, filename, lineno, file=None, line=None):
+    """#61: a Python warning (a DeprecationWarning, say) goes straight to stderr, not through log(): count it like a log line, then show it as before."""
+    try: count_log_line((f"{getattr(category, '__name__', 'Warning')}: {message}",))   # #61
+    except Exception: pass
+    try: _SHOWWARNING(message, category, filename, lineno, file, line)
+    except Exception: pass
+import warnings; _SHOWWARNING = warnings.showwarning; warnings.showwarning = _count_warning
 def log_kinds_begin(conn, started):
     """At a run's start: the previous run's window closes (its row gets the final count) and a new one opens. Never breaks the run."""
     try:
@@ -2084,6 +2091,26 @@ def fix_retired(conn, f):
         nxt = RETIRE_NEXT.get((kind, f.get("check"))) or RETIRE_NEXT.get(kind)
         out[kind] = f"Tried on {time.strftime('%Y-%m-%d', time.localtime(ts))}, no change." + (f" Next: {nxt}" if nxt else "")
     return out
+# The night's own fixes (no button is pressed) use the same notes: kind "auto:<fix>", and the fix's own reason stands in for the check's answer.
+def auto_tried(conn, kind, path, said, now=None):
+    """A nightly fix finished on this file: note why it ran and which file (size, mtime) it left behind."""
+    sm = _size_mtime(path)
+    if sm and said: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", ("auto:" + kind, path, "(night)", str(said), sm[0], sm[1], now or time.time()))
+def auto_no_change(conn, kind, path, said):
+    """True when the night already ran this fix on this very file (same size and mtime) and it would run for the same reason again: the fix changed
+    nothing, so it is not repeated. A changed file drops the note and is tried again; a different reason is a new try."""
+    r = conn.execute("SELECT before, size, mtime FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)).fetchone()
+    if not r: return False
+    if _size_mtime(path) != (r[1], r[2]): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)); return False
+    if str(said) != r[0]: return False
+    conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (str(said), "auto:" + kind, path)); return True
+def night_fixheader_picks(conn):
+    """The time bars the night repairs now: [(finding id, path)], at most 10. Left out: a file that keeps failing (it waits, so it never blocks the rest)
+    and one repaired before whose check said the same on the very same file afterwards (#49; one plain log line says how many)."""
+    rows = [r_ for r_ in conn.execute("SELECT id, path FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen").fetchall() if not fix_wait(conn, "fixheader", r_[1] or "")]
+    same = [r_ for r_ in rows if fix_retired(conn, finding_row(conn, r_[0])).get("fixheader")]   # #49 night
+    if same: log(f"auto fixheader: {len(same)} file(s) left alone: repaired before on the very same file and the check said the same afterwards (tried again when the file changes)")
+    return [r_ for r_ in rows if r_ not in same][:10]
 def do_subtag(conn, items, found):
     """Label untagged embedded subtitle tracks so Plex/Bazarr/this audit can see them. Only touches metadata, never the streams.
     Only files whose checks complained about subtitles; each file+mtime is judged once (subtag_seen)."""
@@ -2317,7 +2344,7 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
 def do_track_prefs(conn, items):
     mode = gate(setting("TRACK_PREFS"), "TRACK_PREFS")
     if mode == "off": return 0, 0
-    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0
+    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0; same = 0
     failed = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'failed:%'")}   # a failure follows the shared back-off (#40) instead of the 'seen' rule
     was_shared = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'skipped: shared%'")}
     for it in items:
@@ -2336,7 +2363,9 @@ def do_track_prefs(conn, items):
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "ok")); continue
         if shared_with_download(pth):   # the download client is still seeding this very file: an edit would change the torrent's data. Plex's own choice (do_plex_select) still applies
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
-        ap, sp, why = plan; planned += 1
+        ap, sp, why = plan
+        if mode != "dryrun" and auto_no_change(conn, "fixdefaults", pth, why): same += 1; continue   # #49: set on this very file before, and the flags read the same afterwards
+        planned += 1
         if mode == "dryrun": record_action(conn, "dryrun", "fixdefaults", it["app"], it["fid"], it["label"], why, "would set flags"); done += 1; continue
         pr = it.get("probe") or {}; na = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "audio"); ns = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "subtitle")
         ok, msg = apply_defaults(pth, ap, sp, na, ns)
@@ -2345,13 +2374,14 @@ def do_track_prefs(conn, items):
         if ok:
             try: mt = os.stat(pth).st_mtime
             except OSError: mt = it.get("mtime")
-            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, mt, time.time(), why)); conn.execute("DELETE FROM probe WHERE path=?", (pth,)); queue_plex(pth); done += 1; fix_ok(conn, "fixdefaults", pth); note_changed(conn, pth, "fixdefaults")
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, mt, time.time(), why)); conn.execute("DELETE FROM probe WHERE path=?", (pth,)); queue_plex(pth); done += 1; fix_ok(conn, "fixdefaults", pth); note_changed(conn, pth, "fixdefaults"); auto_tried(conn, "fixdefaults", pth, why)
             record_action(conn, "on", "fixdefaults", it["app"], it["fid"], it["label"], why, "mkvpropedit ok")
         else:
             record_action(conn, "on", "fixdefaults", it["app"], it["fid"], it["label"], why, f"ERROR {msg}")
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), f"failed: {msg[-120:]}")); fix_failed(conn, "fixdefaults", pth, msg, it.get("mtime"))
     conn.commit()
     if done or planned: log(f"track prefs: {done} files' default flags set ({planned} needed it)")
+    if same: log(f"track prefs: {same} file(s) left alone: the default flags were set on the very same file before and read the same afterwards (tried again when the file changes)")
     if shared: log(f"track prefs: {shared} file(s) left alone: shared with a download that is still seeding (Plex picks the tracks for them instead)")
     return done, planned
 def do_plex_select(conn, items):
@@ -2668,7 +2698,7 @@ def run_once():
     if gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off" and quiet_reason():   # F21: a remux reads and writes a whole file; the next night tries again
         log(f"auto fixheader: waits for the next night - {quiet_reason()}")
     elif gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off":
-        picked = [r_ for r_ in conn.execute("SELECT id, path FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen").fetchall() if not fix_wait(conn, "fixheader", r_[1] or "")][:10]   # a file that keeps failing waits, so it never blocks the rest
+        picked = night_fixheader_picks(conn)
         for fid_, fpath_ in picked:
             if setting("AUTO_FIXHEADER") == "dryrun": record_action(conn, "dryrun", "fixheader", "nightly", fid_, finding_row(conn, fid_)["label"], "would repair the container header", "dryrun"); continue
             try:

@@ -3454,6 +3454,7 @@ def _ui_act(conn, body, actor):
         hdr = float((pr.get("format") or {}).get("duration") or 0); rd = real_duration(path)
         if not rd or abs(rd - hdr) <= 60: return 400, {"error": f"header ({hdr/60:.1f} min) already matches the streams ({(rd or 0)/60:.1f} min) - nothing to fix"}
         tmp = path[:-4] + ".fixheader.tmp.mkv"; dropped = []
+        import shutil, tempfile; work = tempfile.mkdtemp(prefix="auditarr-fixheader-")   # H7: subtitle tracks taken out for repair live here, never beside the video
         try:
             # which streams still have packets past the real audio/video end? (one end-window probe covers every stream)
             ends = {}; sub_idx = {st["index"] for st in pr.get("streams", []) if st.get("codec_type") == "subtitle"}
@@ -3470,10 +3471,10 @@ def _ui_act(conn, body, actor):
                 codec_of = {st["index"]: st.get("codec_name") for st in pr.get("streams", [])}
                 extra = []; repaired = []; really_drop = []
                 for i_ in bad_subs:
-                    srt = f"{tmp}.{i_}.srt"; limit = rd + 5; clamp_to = rd + 2
+                    srt = os.path.join(work, f"{i_}.srt"); limit = rd + 5; clamp_to = rd + 2
                     if codec_of.get(i_) in ("ass", "ssa"):
                         try:   # keep the styling: extract the native ASS, fix the Dialogue timing lines, mux back
-                            assf = f"{tmp}.{i_}.ass"
+                            assf = os.path.join(work, f"{i_}.ass")
                             x_ = subprocess.run(["mkvextract", "tracks", path, f"{i_}:{assf}"], capture_output=True, text=True, timeout=600)
                             if x_.returncode not in (0, 1): raise RuntimeError((x_.stderr or x_.stdout)[-200:])
                             def _at(h): hh, mm, ss = h.strip().split(":"); return int(hh) * 3600 + int(mm) * 60 + float(ss)
@@ -3526,9 +3527,7 @@ def _ui_act(conn, body, actor):
             try: os.remove(tmp)
             except OSError: pass
             return 500, {"error": f"remux failed, original untouched: {e}"}
-        for g_ in __import__("glob").glob(tmp + ".*.srt") + __import__("glob").glob(tmp + ".*.ass"):
-            try: os.remove(g_)
-            except OSError: pass
+        finally: shutil.rmtree(work, ignore_errors=True)   # on success and on every failure; only this job's own folder, never a file beside the video
         if changed_since(path, sig0): return swap_refused(conn, "fixheader", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, moved = quarantine(conn, path, f"ui fixheader by {actor}: header {hdr/60:.1f} min -> {rd/60:.1f} min", "regrab", sidecars=False); os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)

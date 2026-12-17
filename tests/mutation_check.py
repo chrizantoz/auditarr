@@ -25,6 +25,9 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("a content check has no time budget (#98)", "_BUDGET.until = t0 + VERIFY_BUDGET_S", "_BUDGET.until = None", "verify_budget.py"),
     ("a forced flag alone makes a dialogue track signs-only (#104)", "    if FULL_SUB_TITLE.search(title): return False\n    pm = sub_lines_per_min(st)", "    return True\n    pm = sub_lines_per_min(st)"),
     ("a skipped folder is walked anyway (#97)", "dirs[:] = [x for x in kept if os.path.join(d, x) not in skip]", "dirs[:] = kept"),   # synthetic_media.py: skipped folders
+    ("a trash move resets the file's time, and a seeding hard link's with it (#109)", "            moved.append(n)   # H6:", "            os.utime(dst, None); moved.append(n)   # H6:", "regressions.py"),
+    ("Fix the time bar writes its subtitle copies beside the video (#110)", 'srt = os.path.join(work, f"{i_}.srt")', 'srt = f"{tmp}.{i_}.srt"', "remux.py"),
+    ("Fix the time bar keeps its temporary folder (#110)", "        finally: shutil.rmtree(work, ignore_errors=True)", "        finally: pass", "remux.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

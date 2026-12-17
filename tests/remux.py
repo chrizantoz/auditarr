@@ -103,6 +103,43 @@ for tag in ("race", "ok"):   # Fix the time bar
     if tag == "race": race("Fix the time bar", p_, lambda: audit.ui_act(conn, {"id": "fhrace", "action": "fixheader"}, "test"))
     else: code, obj = audit.ui_act(conn, {"id": "fhok", "action": "fixheader"}, "test"); check("Fix the time bar: without an import meanwhile it still swaps", code == 200, (code, obj))
 audit.real_duration = real_rd
+
+# ---- H7 (2026-12-16): Fix the time bar takes subtitle tracks that run past the end out of the file, repairs them and puts them back. Those
+#      .srt/.ass files were written beside the video and removed only when the remux worked: a failed remux left them in the library, where
+#      players and Bazarr see extra subtitles. They live in the job's own temporary folder now, removed however the job ends; a subtitle that
+#      was beside the video before the job started is never touched.
+import tempfile as tempfile_  # noqa: E402
+ass = os.path.join(TMP, "s.ass"); open(ass, "w").write("[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, "
+    "StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n"
+    "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,hello\nDialogue: 0,0:03:10.00,0:03:20.00,Default,,0,0,0,,long after the end\n")
+late_srt = os.path.join(TMP, "late.srt"); open(late_srt, "w").write("1\n00:00:01,000 --> 00:00:03,000\nhello\n\n2\n00:03:10,000 --> 00:03:15,000\nlong after the end\n")
+lib7d = os.path.join(TMP, "media", "Other (2022)"); os.makedirs(lib7d)   # its own folder: a file named like a leftover must not confuse the other cases
+av7 = synth(os.path.join(TMP, "h7-av.mkv"), seconds=12); p7 = os.path.join(lib7d, "Other (2022) - S01E01 - Subs run long.mkv")   # 12 s of picture and sound, subtitles to 3:20: the header says 200 s
+real_run(["mkvmerge", "-q", "-o", p7, av7, "--language", "0:eng", late_srt, "--language", "0:eng", ass], check=True)
+before7 = {"Other (2022) - S01E01 - Subs run long.en.srt": "A SUBTITLE BAZARR SAVED", "Other (2022) - S01E01 - Subs run long.fixheader.tmp.mkv.2.srt": "AN OLDER FILE WITH THE NAME THE REPAIR USED"}
+for n7, t7 in before7.items(): open(os.path.join(lib7d, n7), "w").write(t7)
+def lib7(): return sorted(os.listdir(lib7d))
+names7 = lib7(); orig7 = digest(p7); systmp7 = os.path.join(TMP, "systmp7"); os.makedirs(systmp7); tempfile_.tempdir = systmp7   # where the job's own folder goes
+seen7 = {}
+def remux_fails(cmd, *a, **k):
+    if isinstance(cmd, list) and cmd[:1] == ["mkvmerge"] and "-o" in cmd and str(cmd[cmd.index("-o") + 1]).endswith(".fixheader.tmp.mkv"):
+        subs_ = [c for c in cmd if str(c).endswith((".srt", ".ass"))]; seen7.update(subs=subs_, there=all(os.path.exists(c) for c in subs_))
+        open(cmd[cmd.index("-o") + 1], "wb").write(b"half written"); return subprocess.CompletedProcess(cmd, 2, "", "simulated: the disk is full")
+    return real_run(cmd, *a, **k)
+finding("fh7", "BAD_DURATION_HEADER", p7); subprocess.run = remux_fails
+try: code, obj = audit.ui_act(conn, {"id": "fh7", "action": "fixheader"}, "test")
+finally: subprocess.run = real_run
+check("Fix the time bar (H7): the failing remux had both repaired tracks (.srt and .ass) to put back", len(seen7.get("subs", [])) == 2 and seen7.get("there"), seen7)
+check("Fix the time bar (H7): a failed remux says so and leaves the video exactly as it was", code == 500 and "original untouched" in obj.get("error", "") and digest(p7) == orig7, (code, obj))
+check("Fix the time bar (H7): a failed remux leaves no .srt, .ass or copy beside the video", lib7() == names7, lib7())
+check("Fix the time bar (H7): subtitles that were beside the video before are untouched", all(open(os.path.join(lib7d, n7)).read() == t7 for n7, t7 in before7.items()))
+check("Fix the time bar (H7): its temporary folder is gone too", os.listdir(systmp7) == [], os.listdir(systmp7))
+code, obj = audit.ui_act(conn, {"id": "fh7", "action": "fixheader"}, "test"); ok7, pr7 = audit.ffprobe(p7)
+check("Fix the time bar (H7): when the remux works, both subtitle tracks come back repaired and the time bar is right",
+      code == 200 and ok7 and sum(1 for s_ in pr7["streams"] if s_["codec_type"] == "subtitle") == 2 and float(pr7["format"]["duration"]) < 30 and "ASS track" in obj.get("note", ""), (code, obj))
+check("Fix the time bar (H7): after it works, nothing new is beside the video and the earlier subtitles are untouched",
+      lib7() == names7 and all(open(os.path.join(lib7d, n7)).read() == t7 for n7, t7 in before7.items()) and os.listdir(systmp7) == [], (lib7(), os.listdir(systmp7)))
+tempfile_.tempdir = None
 for tag in ("race", "ok"):   # Set audio language on an MP4 (a lossless copy, not an edit in place)
     p_ = os.path.join(lib, f"Show (2021) - S01E09 - Label {tag}.mp4")
     real_run(["ffmpeg", "-v", "error", "-y", "-i", src_mp4, "-map", "0:v", "-map", "0:a", "-c", "copy", "-metadata:s:a:0", "language=und", p_], check=True); finding(f"ft{tag}", "UND_AUDIO_NO_SUBS", p_)

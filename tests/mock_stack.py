@@ -12,7 +12,8 @@ def shape(name, default=None):
     try: return json.load(open(os.path.join(SHAPES, name + ".json")))["body"]
     except Exception: return default
 DROP = {"sonarr/episode": {"runtime", "overview", "lastSearchTime", "finaleType"}, "sonarr/series": {"runtime", "statistics", "seasons", "overview", "images", "alternateTitles"}, "radarr/movie": {"runtime", "overview", "images", "alternateTitles", "statistics", "movieFile", "sizeOnDisk"},
-        "sonarr/episodefile": {"mediaInfo", "languages", "quality", "size"}, "radarr/moviefile": {"mediaInfo", "languages", "quality", "size"}}   # measurements the hand-made world must own
+        "sonarr/episodefile": {"mediaInfo", "languages", "quality", "size"}, "radarr/moviefile": {"mediaInfo", "languages", "quality", "size"},
+        "whisparr/series": {"runtime", "statistics", "seasons", "overview", "images"}, "whisparr/episode": {"runtime", "overview", "lastSearchTime"}, "whisparr/episodefile": {"mediaInfo", "languages", "quality", "size"}}   # measurements the hand-made world must own
 def sample(name, where=None):
     """One recorded object from a shape file: the first row of data / MediaContainer.Metadata / MediaContainer.Directory, or the body itself."""
     b = shape(name)
@@ -176,7 +177,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {})
         return self._send(404, {})
     def _arr(self, app, method, parts, q, body):
-        W = self.server.world
+        W = self.server.world; ov = (W.get("apps") or {}).get(app)   # #42: an arr with a library of its own (every_arr_world): its series, episodes, files, root folder and status
+        if ov: W = dict(W, **ov)
         if parts == ["ping"]: return self._send(200, {"status": "OK"})
         if parts == [] or parts == [""]:
             body_ = f"<!doctype html><html><head><title>{app.capitalize()}</title></head><body></body></html>".encode()
@@ -187,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST": t = dict(id=len(W["tags"]) + 1, label=body.get("label")); W["tags"].append(t); return self._send(201, t)
             return self._send(200, W["tags"])
         if p == "rootfolder": return self._send(200, [{"path": W["tv_root"] if app != "radarr" else W["movie_root"]}])
-        if p == "system/status": return self._send(200, {"version": "4.0.0.0", "appName": app.capitalize()})
+        if p == "system/status": return self._send(200, W.get("status") or {"version": "4.0.0.0", "appName": app.capitalize()})
         if p == "notification":
             W.setdefault("notifications", [])
             if method == "POST": n = dict(body, id=len(W["notifications"]) + 1); W["notifications"].append(n); return self._send(201, n)
@@ -271,6 +273,29 @@ def stuck_world(W, days_ago=4):
                                                          sizeleft=0, added=iso(days_ago), title="Gamma.Movie.2022.1080p.WEB-grp",
                                                          statusMessages=[{"title": "Gamma.Movie.2022.1080p.WEB-grp", "messages": ["No files found are eligible for import"]}])]
     W.setdefault("health", {})["sonarr"] = [{"source": "IndexerLongTermStatusCheck", "type": "warning", "message": "Indexers unavailable due to failures for more than 6 hours: Test Indexer", "wikiUrl": ""}]
+    return W
+
+def every_arr_world(W, xxx_root, sports_root):
+    """#42: Whisparr and Sportarr next to Sonarr and Radarr, each with a small library of its own in the shapes audit.py reads from it.
+    Whisparr (recorded shapes): a scene's season is its year, it has no episode number and no airDateUtc, only releaseDate, and files are .mp4.
+    Sportarr (a Sonarr build, laid over Sonarr's shapes): the series summary says 0 files while it holds some (#29), an event is split into part
+    files and only part 1 is linked from the event, so part 2 carries the season and episode number on its file record (#28); its status says Sonarr.
+    Files: Whisparr 31 (clean) and 32 (no audio), Sportarr 41 (part 1, clean) and 42 (part 2, no audio); make them with synthlib before the run."""
+    T = lambda name, xs: [templated(name, x) for x in xs]; d = lambda days: iso(days)[:10]
+    xdir = os.path.join(xxx_root, "Studio Scenes"); sdir = os.path.join(sports_root, "Fight League"); sseason = os.path.join(sdir, "Season 2026")
+    W.setdefault("apps", {})["whisparr"] = dict(tv_root=xxx_root, status=over("whisparr/system_status", {}) or None,
+        series=T("whisparr/series", [dict(id=1, title="Studio Scenes", titleSlug="studio-scenes", path=xdir, runtime=30, monitored=True, seriesType="standard", tags=[], originalLanguage={"id": 1, "name": "English"}, statistics={"episodeFileCount": 2, "sizeOnDisk": 2})]),
+        episodes=T("whisparr/episode", [dict(id=201, seriesId=1, seasonNumber=2024, title="First Scene", releaseDate="2024-03-01", hasFile=True, episodeFileId=31, monitored=True),
+                                        dict(id=202, seriesId=1, seasonNumber=2024, title="Second Scene", releaseDate="2024-03-08", hasFile=True, episodeFileId=32, monitored=True),
+                                        dict(id=203, seriesId=1, seasonNumber=2026, title="Third Scene", releaseDate=d(40), hasFile=False, episodeFileId=0, monitored=True)]),
+        files=T("whisparr/episodefile", [dict(id=31, seriesId=1, seasonNumber=2024, path=os.path.join(xdir, "Studio Scenes - 2024-03-01 - First Scene.mp4"), size=0, dateAdded=iso(40), quality={"quality": {"name": "WEBDL-1080p", "resolution": 1080}}, mediaInfo={}, languages=[]),
+                                         dict(id=32, seriesId=1, seasonNumber=2024, path=os.path.join(xdir, "Studio Scenes - 2024-03-08 - Second Scene.mp4"), size=0, dateAdded=iso(40), quality={"quality": {"name": "WEBDL-1080p", "resolution": 1080}}, mediaInfo={}, languages=[])]))
+    W["apps"]["sportarr"] = dict(tv_root=sports_root, status=over("sonarr/system_status", {"appName": "Sonarr", "instanceName": "Sportarr"}),
+        series=T("sonarr/series", [dict(id=1, title="Fight League", titleSlug="fight-league", path=sdir, runtime=0, monitored=True, seriesType="standard", tags=[], originalLanguage={"id": 1, "name": "English"}, statistics={"episodeFileCount": 0, "sizeOnDisk": 2})]),
+        episodes=T("sonarr/episode", [dict(id=301, seriesId=1, seasonNumber=2026, episodeNumber=1, title="Final Night", hasFile=True, episodeFileId=41, monitored=True, airDateUtc=iso(20)),
+                                      dict(id=302, seriesId=1, seasonNumber=2026, episodeNumber=2, title="Rematch", hasFile=False, episodeFileId=0, monitored=True, airDateUtc=iso(10))]),
+        files=T("sonarr/episodefile", [dict(id=41, seriesId=1, seasonNumber=2026, episodeNumber=1, path=os.path.join(sseason, "Fight League - S2026E01 - Final Night pt1.mkv"), size=0, dateAdded=iso(20), quality={"quality": {"name": "HDTV-1080p", "resolution": 1080}}, mediaInfo={}, languages=[]),
+                                       dict(id=42, seriesId=1, seasonNumber=2026, episodeNumber=1, path=os.path.join(sseason, "Fight League - S2026E01 - Final Night pt2.mkv"), size=0, dateAdded=iso(20), quality={"quality": {"name": "HDTV-1080p", "resolution": 1080}}, mediaInfo={}, languages=[])]))
     return W
 
 def chaos(seed=11, p500=0.08, pslow=0.04, slow_s=2, vanish_app="radarr", vanish_from=2, vanish_len=12):

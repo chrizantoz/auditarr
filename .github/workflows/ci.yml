@@ -10,22 +10,23 @@ jobs:
       - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       - run: pip install -q -r requirements.txt && python -m py_compile audit.py tests/*.py
-      - run: pip install -q pyflakes && python -m pyflakes audit.py tests/*.py
+      - run: pip install -q pyflakes && python -m pyflakes audit.py tests/*.py && python tests/top_level_names.py
       - name: "ffmpeg + mkvtoolnix without Ubuntu mirrors (static ffmpeg from GitHub, mkvtoolnix from the Debian image)"
         timeout-minutes: 10
         run: sudo bash scripts/ci-media-tools.sh
       - run: python tests/synthetic_media.py
-      - run: python tests/plain_language.py && python tests/docs_check.py && python tests/contract.py && python tests/regressions.py && python tests/row_owners.py && python tests/authz.py && python tests/remux.py && python tests/watch_priority.py && python tests/errors_log.py && python tests/subsync.py && python tests/shapes_check.py && python tests/settings_types.py && python tests/lang_rule.py && python tests/sandbox_mode.py && python tests/fix_during_run.py && python tests/hardsub.py && python tests/lock.py && python tests/golden_digest.py && python tests/perf_budget.py && python tests/quiet_hours.py && python tests/stuck_downloads.py && python tests/scan_order.py && python tests/deploy_rollback.py && python tests/deploy_promote.py && python tests/deploy_gate.py && python tests/verify_budget.py && python tests/verify_once.py && python tests/selftest_safety.py
+      - run: python tests/plain_language.py && python tests/docs_check.py && python tests/contract.py && python tests/regressions.py && python tests/row_owners.py && python tests/authz.py && python tests/remux.py && python tests/watch_priority.py && python tests/errors_log.py && python tests/subsync.py && python tests/shapes_check.py && python tests/settings_types.py && python tests/lang_rule.py && python tests/sandbox_mode.py && python tests/fix_during_run.py && python tests/hardsub.py && python tests/lock.py && python tests/golden_digest.py && python tests/perf_budget.py && python tests/quiet_hours.py && python tests/stuck_downloads.py && python tests/scan_order.py && python tests/deploy_rollback.py && python tests/deploy_promote.py && python tests/deploy_gate.py && python tests/verify_budget.py && python tests/verify_once.py && python tests/selftest_safety.py && python tests/log_kinds.py
       - run: python tests/fuzz_detectors.py 3000 7 && python tests/fuzz_detectors.py 1500 ${{ github.run_number }}
       - run: python tests/mutation_check.py anchors && python tests/mutation_check.py   # every mutant's line exists (every run) + one rotating mutant per day; 'all' locally
       - uses: actions/setup-node@v7
         with: { node-version: "24" }
       - run: cd uibot && npm install --silent && node ui_bot.js ../ui.html fixtures
       - run: cd uibot && node fuzz_ui.js ../ui.html fixtures 250 ${{ github.run_number }}   # Q34: mangled API answers must not break the page; a new seed every run
-      - run: cd uibot && python3 lint_checks.py && python3 lint_buttons.py && python3 edge_fixtures.py && for c in empty tidy huge down errors arrgap signin deeplink mp4mkv langgroup busy subsgroup livebusy stuck agreed hookblocked orphanskip; do node ui_bot.js ../ui.html fixtures-edge/$c || exit 1; done
+      - run: cd uibot && python3 lint_checks.py && python3 lint_buttons.py && python3 edge_fixtures.py && for c in empty tidy huge down errors arrgap signin deeplink mp4mkv langgroup busy subsgroup livebusy stuck agreed hookblocked orphanskip logkinds; do node ui_bot.js ../ui.html fixtures-edge/$c || exit 1; done
       - run: cd uibot && npx playwright install chromium-headless-shell >/dev/null && node browser_bot.js ../ui.html fixtures
       - run: sudo mkdir -p /data && sudo chown $USER /data && python tests/e2e_stack.py
       - run: python tests/e2e_chaos.py
+      - run: python tests/e2e_every_arr.py   # #42: Sonarr, Radarr, Whisparr and Sportarr connected at once, each in its own shapes; the page bot then opens what that audit made
       - name: "base images: Docker Hub, else the official mirror on AWS (Docker Hub sometimes refuses GitHub's shared runners)"
         run: for img in $(awk 'toupper($1)=="FROM"{print $2}' Dockerfile uibot/Dockerfile | sort -u); do docker pull -q "$img" || { docker pull -q "public.ecr.aws/docker/library/$img" && docker tag "public.ecr.aws/docker/library/$img" "$img"; }; done
       - name: "image, with the NEW_KINDS file baked in as its label (#108: the staged update reads it back from exactly this kind of image)"
@@ -44,6 +45,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: ui-screenshots, path: uibot/screens/*.png, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v7
+        if: failure()   # #56: a state that broke the page, saved by fuzz_ui.js; unzip into uibot/found/ and commit the new file(s) git status shows
+        with: { name: fuzz-found-cases, path: uibot/found/*.json, if-no-files-found: ignore }
   image:
     needs: test
     if: github.event_name == 'push'

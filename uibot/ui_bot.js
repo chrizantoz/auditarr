@@ -175,6 +175,15 @@ async function edgeChecks(S) {
     check("arrgap: the listed folder gets a bulk Rescan the folder", seen.rescan > 0, seen.rescan + " bulk rescan buttons");
     check("arrgap: every such row offers Rescan the folder", [...gapIds].every(id => !!$(`#findings button[data-act=arrrescan][data-id="${id}"]`)));
   }
+  if (EDGE === "tried") {   // #49: a fix that changed nothing is not offered again for that file; the row says when, and what next
+    $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "show"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
+    const btn = (a, id) => $(`#findings button[data-act=${a}][data-id="${id}"]`), txt = id => ($(`#r-${id}`) || {}).textContent || "", bulk = a => (($(`button[data-bulk=${a}]`) || {}).dataset || {}).ids;
+    check("tried: Fix the time bar is gone from the row it changed nothing on, and the row says when it was tried", !btn("fixheader", "tr0") && /Tried on 2026-12-10, no change\./.test(txt("tr0")), txt("tr0").slice(0, 300));
+    check("tried: the same problem on another file keeps its button", !!btn("fixheader", "tr1") && !/Tried on/.test(txt("tr1")));
+    check("tried: Re-time is gone, Find subtitles and Make AI subtitles are offered, and the row names them as the next step", !btn("subsync_fix", "tr2") && !!btn("subsearch", "tr2") && !!btn("whisper", "tr2") && /no change\. Next: 'Find subtitles'/.test(txt("tr2")), txt("tr2").slice(0, 300));
+    check("tried: Fix audio delay is gone and the row points to a better copy", !btn("fixsync", "tr3") && /Next: 'Download a better copy'/.test(txt("tr3")) && !!btn("fixsync", "tr4"));
+    check("tried: the group button leaves the retired row out", bulk("fixsync") === "tr4,tr5", bulk("fixsync"));
+  }
   if (EDGE === "orphanskip") {   // #97: skip a folder of your own instead of switching the check for unknown files off everywhere
     $$(".sev").forEach(c => { c.checked = true; }); const ANIME = "/data/media/tv/Anime", walked = f => f.app === "disk" && ["ORPHAN_FILE", "DUPLICATE_VIDEO"].includes(f.check);
     const inAnime = S.findings.filter(f => walked(f) && f.path.startsWith(ANIME + "/")), offer = inAnime.filter(f => f.check === "ORPHAN_FILE");

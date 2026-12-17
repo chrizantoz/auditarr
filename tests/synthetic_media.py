@@ -87,6 +87,14 @@ check("players that cannot -> HI10P note names them", "affects: PlayStation 5, L
 check("...and the sentence says so in plain words", "your PlayStation 5, LG TV (webOS app) cannot play it directly" in audit.plain_sentence("HI10P", "low", "x", d, "sonarr"), audit.plain_sentence("HI10P", "low", "x", d, "sonarr"))
 os.environ.pop("DEVICES", None)
 
+# #39: the container behind a .mp4 / .avi name, as ffprobe reports it (the other way round of MP4_IN_MKV)
+p = make("alpha.show.s01e01.mkv-inside.mp4", seconds=5, extra=["-f", "matroska"])
+check("a Matroska file under a .mp4 name -> CONTAINER_MISNAMED low", sev(item(p), "CONTAINER_MISNAMED") == "low" and "MP4_IN_MKV" not in codes(item(p)), codes(item(p)))
+p = make("alpha.show.s01e01.mkv-inside.avi", seconds=5, extra=["-f", "matroska"])
+check("a Matroska file under a .avi name -> CONTAINER_MISNAMED", "CONTAINER_MISNAMED" in codes(item(p)), codes(item(p)))
+for nm_, fmt_ in (("alpha.show.s01e01.real.mp4", "mp4"), ("alpha.show.s01e01.real.m4v", "mp4"), ("alpha.show.s01e01.real.avi", "avi"), ("alpha.show.s01e01.real.mkv", "matroska")):
+    p = make(nm_, seconds=5, extra=["-f", fmt_]); check(f"a correctly named {fmt_} file ({os.path.splitext(nm_)[1]}) -> no container finding", not codes(item(p)) & {"CONTAINER_MISNAMED", "MP4_IN_MKV"}, codes(item(p)))
+
 # a stale arr record: the path is gone
 it = item(ok_path); it["path"] = os.path.join(MEDIA, "gone.mkv"); it["missing"] = True
 check("arr lists a file that is not on disk -> MISSING_FILE high + rescan", sev(it, "MISSING_FILE") == "high" and it.get("needs_rescan"), codes(it))

@@ -28,6 +28,7 @@ Checks (code -> meaning):
   AV1               AV1 video (low)
   INTERLACED        interlaced video (low)
   MP4_IN_MKV        an MP4 file with a .mkv name: default tracks cannot be set, some players misread it -> 'Rewrap the file' (low)
+  CONTAINER_MISNAMED  #39: the other way round - Matroska under a .mp4/.m4v/.avi name, or MP4 and AVI swapped -> rename to the real ending (low)
   TRUEHD_ONLY       only TrueHD/DTS-HD audio, no lossy fallback track (low)
   DUB_ONLY          anime whose file has no Japanese / original-language audio track (dub-only release)
   MISSING_EPISODE / MISSING_MOVIE   monitored, released >= MISSING_MIN_DAYS ago, no file (medium within a year, low if older)
@@ -493,7 +494,7 @@ CHECK_NAMES = {"WRONG_LANGUAGE": "Wrong language", "DUB_NOT_WANTED": "Not the la
  "MISSING_FILE": "File vanished", "ZERO_SIZE": "Empty file", "CORRUPT_HEADER": "Unreadable file", "NO_AUDIO": "No audio", "NO_VIDEO": "No video",
  "RUNTIME_SHORT": "Too short", "RUNTIME_LONG": "Too long", "RUNTIME_DISAGREE": "Length changed", "SAMPLE_FILE": "Sample, not the episode", "TITLE_MISMATCH": "Title names another episode",
  "DUPLICATE_VIDEO": "Duplicate file", "ORPHAN_FILE": "Unknown file", "BAD_DURATION_HEADER": "Wrong time bar", "AUDIO_OFFSET": "Audio starts late", "SUBS_OUT_OF_SYNC": "Subtitles out of sync", "JOBFAIL": "A job failed", "PLEX_MISSING": "Not in Plex",
- "RES_MISLABELED": "Lower resolution than labelled", "HI10P": "10-bit video (some players transcode)", "AV1": "AV1 video (some players transcode)", "INTERLACED": "Interlaced video", "MP4_IN_MKV": "File type does not match its name",
+ "RES_MISLABELED": "Lower resolution than labelled", "HI10P": "10-bit video (some players transcode)", "AV1": "AV1 video (some players transcode)", "INTERLACED": "Interlaced video", "MP4_IN_MKV": "File type does not match its name", "CONTAINER_MISNAMED": "File name hides its real type",
  "TRUEHD_ONLY": "Lossless-only audio", "DV_PROFILE5": "Dolby Vision without fallback", "DV_PROFILE7": "Dolby Vision dual layer", "SPACE": "Space to free", "GAVEUP": "The night gave up on a fix", "UNFOUND": "Nothing found for weeks",
  "TRASH": "Trash purges soon", "SELFTEST": "Self-test failing", "HEALTH": "Audit not running",
  "DOWNLOAD_STUCK": "Download stuck", "IMPORT_STUCK": "Download not imported", "INDEXER_DOWN": "Indexer not working"}
@@ -614,6 +615,11 @@ def plain_sentence(code, sev, label, detail, app=None):
     if code == "HI10P": return "10-bit H.264 video: normal for anime, but TVs and consoles cannot play it directly, so Plex transcodes."
     if code == "AV1": return "AV1 video: the PS5 and older TVs cannot play it directly, so Plex transcodes."
     if code == "MP4_IN_MKV": return "This video is an MP4 file under a Matroska name. It plays, but its default audio and subtitles cannot be set and some players misread it. 'Rewrap the file' fixes that without re-encoding."
+    if code == "CONTAINER_MISNAMED":
+        m_ = re.search(r"container is (\w+) under an? (\.\w+) name", d); real, ext_ = (m_.group(1), m_.group(2)) if m_ else ("another type", "")
+        named = {".mp4": "an MP4", ".m4v": "an MP4", ".avi": "an AVI"}.get(ext_.lower(), "another")
+        return (f"This video is {({'MP4': 'an MP4', 'AVI': 'an AVI'}.get(real, 'a ' + real)) if m_ else 'another type of'} file under {named} name. Players that trust the name refuse it"
+                + ("; Matroska repairs skip it" if real == "Matroska" else "") + f". Renaming it to the {real if m_ else 'right'} ending and rescanning in {who} fixes it without re-encoding.")
     if code == "INTERLACED": return "Old-style interlaced video (TV broadcast). Plays fine; some players show comb lines."
     if code == "TRUEHD_ONLY": return "Only lossless audio tracks. Some players cannot play those and need a transcode."
     if code == "DV_PROFILE5": return "Dolby Vision without a normal fallback: looks green and purple on most players. Re-download."
@@ -1591,6 +1597,11 @@ def check(it, bz_eps, bz_movs, profile=None, rt_profile=None):
     if ok and (it.get("path") or "").lower().endswith(".mkv") and not is_matroska(it):
         fmt_ = str(((pr or {}).get("format") or {}).get("format_name") or "mov,mp4")
         F("MP4_IN_MKV", "low", f"container is {'MP4' if fmt_.startswith('mov') else fmt_.split(',')[0]} under a .mkv name - default tracks cannot be set and some players misread it; 'Rewrap the file' puts it in a real Matroska file without re-encoding")
+    # #39: the other way round - the name says MP4 or AVI, ffprobe's format_name says something else it knows (never a guess: no format, no finding)
+    ext_ = os.path.splitext(it.get("path") or "")[1].lower(); kind_ = container_kind(fmt.get("format_name")) if ok and ext_ in NAME_CONTAINER else None
+    if kind_ and kind_ != NAME_CONTAINER[ext_]:
+        F("CONTAINER_MISNAMED", "low", f"container is {CONTAINER_LABEL[kind_][0]} under a {ext_} name - some players trust the name and refuse it" + ("; the Matroska repairs (default tracks, time bar, sync) skip it" if kind_ == "matroska" else "")
+          + f"; renaming it to {CONTAINER_LABEL[kind_][1]} and a rescan in the app fixes it without re-encoding")
     # player compatibility
     if PLAYER_CHECKS and ok and v:
         v0 = v[0]; codec = (v0.get("codec_name") or "").lower(); pix = v0.get("pix_fmt") or ""
@@ -2173,6 +2184,14 @@ def plan_defaults(it):
     if ap is None and sp is None: return None
     if (ap is None or ap == cur_a) and (sp is None or sp == cur_s): return None
     return (ap, sp, f"audio default {cur_a}->{ap} ({want_a[0]}), subs default {cur_s}->{sp} ({want_s})")
+NAME_CONTAINER = {".mp4": "mp4", ".m4v": "mp4", ".avi": "avi"}   # #39: endings checked against the container ffprobe reports (.mkv is MP4_IN_MKV's)
+CONTAINER_LABEL = {"matroska": ("Matroska", ".mkv"), "mp4": ("MP4", ".mp4"), "avi": ("AVI", ".avi")}
+def container_kind(format_name):
+    """ffprobe's format_name ('matroska,webm', 'mov,mp4,m4a,3gp,3g2,mj2', 'avi') -> 'matroska' | 'mp4' | 'avi'; None for anything else or nothing."""
+    names = set(str(format_name or "").lower().split(","))
+    if names & {"matroska", "webm"}: return "matroska"
+    if names & {"mov", "mp4"}: return "mp4"
+    return "avi" if "avi" in names else None
 MKV_MAGIC = b"\x1a\x45\xdf\xa3"   # every Matroska file starts with the EBML header id
 def is_matroska(it):
     """True unless the probe or the file's first bytes say the container is something else (a .mkv name is not proof: some releases
@@ -2715,7 +2734,7 @@ JOB_MADE = {"SUBS_OUT_OF_SYNC"}   # findings a background check makes (subtitle 
 #   "job":   made by a background check (JOB_MADE)  -> only when the file is gone or replaced
 ROW_MAKER = {**{c: "check" for c in ("AUDIO_OFFSET", "BAD_DURATION_HEADER", "CORRUPT_HEADER", "DUB_NOT_WANTED", "DUB_ONLY", "INTERLACED", "MISSING_FILE", "NO_AUDIO", "NO_SUBS",
                                      "NO_VIDEO", "RES_MISLABELED", "RUNTIME_DISAGREE", "RUNTIME_LONG", "RUNTIME_SHORT", "SAMPLE_FILE", "TITLE_MISMATCH", "TRUEHD_ONLY",
-                                     "UND_AUDIO_NO_SUBS", "WRONG_LANGUAGE", "ZERO_SIZE", "MP4_IN_MKV", "HI10P", "AV1", "DV_PROFILE5", "DV_PROFILE7")},
+                                     "UND_AUDIO_NO_SUBS", "WRONG_LANGUAGE", "ZERO_SIZE", "MP4_IN_MKV", "CONTAINER_MISNAMED", "HI10P", "AV1", "DV_PROFILE5", "DV_PROFILE7")},
              **{c: "audit" for c in ("PLEX_MISSING", "MISSING_EPISODE", "MISSING_MOVIE", "MISSING_SCENE", "ORPHAN_FILE", "DUPLICATE_VIDEO", "DOWNLOAD_STUCK", "IMPORT_STUCK", "INDEXER_DOWN")},
              **{c: "job" for c in JOB_MADE}}
 TODAY_ONLY = {"HEALTH", "JOBFAIL", "SELFTEST", "SPACE", "TRASH", "UNFOUND", "GAVEUP"}   # notices on the Today page, never rows in the finding table

@@ -303,7 +303,7 @@ function row(f){const working=/^\[working:/.test(f.detail||''), agree=/^\[two re
  if(f.app==='disk'&&GAP(f))acts+=B('arrrescan','primary');
  if(f.app==='disk')acts+=B('quarantine','danger');
  if(SKIPPABLE(f))acts+=` <button class="b" data-skipdir="${esc(f.skip_dir)}" title="${esc(f.skip_dir)}: ${esc(BTN.orphanskip[1])}">${BTN.orphanskip[0]}</button>`;   /* #97 */
- if(isArr&&!['HI10P','AV1','INTERLACED','TRUEHD_ONLY','DV_PROFILE7','UND_AUDIO_NO_SUBS','WRONG_LANGUAGE','PLEX_MISSING','MISSING_EPISODE','MISSING_MOVIE','MISSING_SCENE','BAD_DURATION_HEADER','MP4_IN_MKV','DOWNLOAD_STUCK','IMPORT_STUCK','INDEXER_DOWN'].includes(f.check)&&!/quarantined by re-grab/.test(f.detail))acts+=B('regrab','danger');
+ if(isArr&&!['HI10P','AV1','INTERLACED','TRUEHD_ONLY','DV_PROFILE7','UND_AUDIO_NO_SUBS','WRONG_LANGUAGE','PLEX_MISSING','MISSING_EPISODE','MISSING_MOVIE','MISSING_SCENE','BAD_DURATION_HEADER','MP4_IN_MKV','CONTAINER_MISNAMED','DOWNLOAD_STUCK','IMPORT_STUCK','INDEXER_DOWN'].includes(f.check)&&!/quarantined by re-grab/.test(f.detail))acts+=B('regrab','danger');
  if(isArr&&f.check==='AV1')acts+=B('regrab','danger');
  if(isArr&&f.check==='HI10P'&&f.library!=='Anime')acts+=B('regrab','danger');
  if(isArr&&f.check==='WRONG_LANGUAGE'&&f.severity==='high')acts+=B('regrab','danger');

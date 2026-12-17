@@ -68,6 +68,10 @@ GOLDEN = [
   "The download finished, but 4 days after the grab Radarr has still not brought it into the library (details say why). 'Take off the queue' stops the wait; the download itself stays in your download client."),
  ("INDEXER_DOWN", "medium", "Sonarr indexers", "IndexerLongTermStatusCheck: Indexers unavailable due to failures for more than 6 hours: A | warning", "sonarr",
   "Sonarr stopped using some indexers because they kept failing, so its searches skip them. Check them in its indexer settings, or in Prowlarr if you use it."),
+ ("CONTAINER_MISNAMED", "low", "Show S01E01", "container is Matroska under a .mp4 name - some players trust the name and refuse it; the Matroska repairs (default tracks, time bar, sync) skip it; renaming it to .mkv and a rescan in the app fixes it without re-encoding", "sonarr",
+  "This video is a Matroska file under an MP4 name. Players that trust the name refuse it; Matroska repairs skip it. Renaming it to the Matroska ending and rescanning in Sonarr fixes it without re-encoding."),
+ ("CONTAINER_MISNAMED", "low", "Movie (2020)", "container is MP4 under a .avi name - some players trust the name and refuse it; renaming it to .mp4 and a rescan in the app fixes it without re-encoding", "radarr",
+  "This video is an MP4 file under an AVI name. Players that trust the name refuse it. Renaming it to the MP4 ending and rescanning in Radarr fixes it without re-encoding."),
  ("INDEXER_DOWN", "high", "Radarr indexers", "IndexerSearchCheck: No indexers available with Automatic Search enabled | warning", "radarr",
   "Radarr has no indexer it can use right now, so nothing new can be found. Check its indexer settings, or Prowlarr if you use it."),
 ]
@@ -95,6 +99,7 @@ SAMPLE_DETAIL = {"WRONG_LANGUAGE": "audio=['fre'] original=eng wanted=['eng']", 
  "DOWNLOAD_STUCK": "queue: not finished - status downloading, downloading/ok, 60% done, grabbed 2026-11-14 10:00 (4 days ago) | client Deluge | queue=1 | download=AB",
  "IMPORT_STUCK": "queue: finished, not imported - status completed, importBlocked/warning, 100% done, grabbed 2026-11-14 10:00 (4 days ago) | client Deluge | queue=1 | download=AB",
  "INDEXER_DOWN": "IndexerLongTermStatusCheck: Indexers unavailable due to failures for more than 6 hours: A | warning",
+ "CONTAINER_MISNAMED": "container is Matroska under a .avi name - some players trust the name and refuse it; the Matroska repairs (default tracks, time bar, sync) skip it",
  "AV1": "AV1 video", "SUBS_OUT_OF_SYNC": "external 'x.en.srt': subtitles 2.4s late (3/3 samples agree) | fix: shift | lang=en | src=sidecar:/x.en.srt", "INTERLACED": "interlaced video (tt)", "TRUEHD_ONLY": "only lossless audio (TrueHD)", "DV_PROFILE5": "Dolby Vision profile 5", "DV_PROFILE7": "Dolby Vision profile 7 (dual layer, compat id 6)"}
 for code in audit.CHECK_NAMES:
     if code in audit.TODAY_ONLY: continue   # Today-page notices carry their own sentence (one list in audit.py, #47)

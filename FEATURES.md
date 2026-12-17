@@ -36,7 +36,7 @@ The left column is the internal code (handy for searching); the middle column is
 | MISSING_EPISODE / MISSING_MOVIE / MISSING_SCENE | monitored and released, but still no file — shown with the arr's own evidence (queue, last grab/fail, last search, blocklist) | 🟡 medium / 🟢 low |
 | DOWNLOAD_STUCK | a download still not finished 3 days after the arr grabbed it, or one the download client reports as failed or stalled (one row per download, so a season pack is one row) | 🟡 medium; 🟠 high when stalled or failed |
 | IMPORT_STUCK | the download finished but 24 hours after the grab the arr still has not brought it into the library (the arr's own reason is in the details) | 🟡 medium; 🟠 high when the arr says the import is blocked |
-| INDEXER_DOWN | the arr's own warning that it stopped using indexers because they kept failing for hours, or that it has none left to search with | 🟡 medium / 🟠 high |
+| INDEXER_DOWN | the arr's own warning that it stopped using indexers because they kept failing for hours, or that it has none left to search with. With Prowlarr connected (optional, `PROWLARR_URL` + `PROWLARR_APIKEY` or the Setup page; read-only): one row per indexer Prowlarr has backed off, or whose most recent search failed after the last one that worked, so a failure between two back-offs is not missed. An indexer an arr already warns about gets one row, not two | 🟡 medium / 🟠 high |
 
 🏷️ **Tell it how you want a title handled** with arr tags: `audit-ignore`, `audit-lang-xxx`, `audit-nosubs`, `audit-noremediate`. For one-offs, use `ignore.txt` or the ignore buttons in the UI.
 

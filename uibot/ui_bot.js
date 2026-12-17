@@ -16,7 +16,7 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
     if (opts && opts.method === "POST") { posts.push({ url: u, body: opts.body }); return body(JSON.stringify({ ok: true, silenced: 1, note: "test", done: 1, failed: [], failed_count: 0, saved: {}, applies: "x", queued: 1, dest: "/data/media/.trash/x.mkv" })); }
     if (u.includes("api/state")) { if (DEEP) await new Promise(r => setTimeout(r, 80)); return body(data.state); } if (u.includes("api/history")) return body(data.history);
     if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
-    if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media" }));
+    if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex", "prowlarr"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr" || k === "prowlarr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media" }));
     if (u.includes("api/hooks") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "hooks.json"))) return body(fs.readFileSync(path.join(dataDir, "hooks.json"), "utf8"));   // edge worlds that bring their own hook status
     if (u.includes("api/run")) return body("{}"); return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
   };
@@ -44,10 +44,14 @@ async function edgeChecks(S) {
     await sleep(200); check("fresh: setup shows the three steps and a card per app", /Connect your apps/.test(txt("#setup")) && $$("#setup .card").length >= 4 && $$("#setup button[data-test]").length >= 4, $$("#setup .card").length + " cards");   // fixed: one card per supported app (Sonarr, Radarr, Whisparr, Bazarr, Plex)
     check("fresh: first-audit button is disabled until an arr is connected", !!$("#runnow2") && $("#runnow2").disabled);
     $("#setup button[data-test]").click(); await sleep(100); check("fresh: Test posts to /api/test_connection", posts.some(p => p.url.includes("api/test_connection")));
+    const pc = $("#setup .card[data-svc=prowlarr]");   // #134: Prowlarr is an optional card of its own, and its address and key are saved like the others
+    check("fresh: Setup has a Prowlarr card, marked optional, that says what it is for and that it is only read", !!pc && /Prowlarr/.test(pc.querySelector("h3").textContent) && /optional/.test(pc.querySelector(".st").textContent) && /Indexer not working/.test(pc.textContent) && /only reads/.test(pc.textContent) && /:9696$/.test(pc.querySelector("[data-f=url]").placeholder) && !!pc.querySelector("button[data-test=prowlarr]"), pc ? pc.textContent.slice(0, 200) : "no card");
+    if (pc) { pc.querySelector("[data-f=url]").value = "http://192.168.1.10:9696"; pc.querySelector("[data-f=key]").value = "0123456789abcdef0123456789abcdef"; }
     const card = $("#setup .card[data-svc=sonarr]"); card.querySelector("[data-f=url]").value = "http://192.168.1.10:8989"; card.querySelector("[data-f=key]").value = "abcdef0123456789abcdef0123456789";
     let threw = ""; try { $("#save-setup").click(); await sleep(150); } catch (e) { threw = String(e); }
     const saved = posts.find(p => p.url.includes("api/settings")); let sb = saved && saved.body; try { sb = typeof sb === "string" ? JSON.parse(sb) : sb; } catch (e) { sb = null; }
     check("fresh: Save connections posts the typed address and key to /api/settings", !!sb && sb.set && sb.set.SONARR_URL === "http://192.168.1.10:8989" && sb.set.SONARR_APIKEY === "abcdef0123456789abcdef0123456789", threw || JSON.stringify(sb).slice(0, 160) || "no post");
+    check("fresh: Save connections posts Prowlarr's address and key too", !!sb && sb.set && sb.set.PROWLARR_URL === "http://192.168.1.10:9696" && sb.set.PROWLARR_APIKEY === "0123456789abcdef0123456789abcdef", JSON.stringify(sb || {}).slice(0, 300));
     check("fresh: Save connections does not throw", errors.length === 0 && !threw, errors.concat(threw ? [threw] : []).slice(0, 2).join(" | "));
   }
   if (EDGE === "huge") {
@@ -97,6 +101,7 @@ async function edgeChecks(S) {
     check("stuck: both queue rows offer Take off the queue as their main button", ["stk1", "stk2"].every(id => $(`#findings button.primary[data-act=unqueue][data-id="${id}"]`)));
     check("stuck: no queue row offers a re-download or a search", ["stk1", "stk2"].every(id => !$(`#findings button[data-act=regrab][data-id="${id}"]`) && !$(`#findings button[data-act=search][data-id="${id}"]`)));
     check("stuck: the failing-indexer row has no fix button, only Ignore", !$('#r-stk3 button[data-act]') && !!$('#r-stk3 button[data-ign]'));
+    check("stuck: a failing indexer reported by Prowlarr is a row of its own with no fix button, only Ignore, shown as Prowlarr with a link to it (#134)", !!$('#r-stk4') && !$('#r-stk4 button[data-act]') && !!$('#r-stk4 button[data-ign]') && !!$('#r-stk4 a[href="http://prowlarr.test"]') && /prowlarr/i.test($('#r-stk4 a[href="http://prowlarr.test"]').textContent) && /Prowlarr says/.test($('#r-stk4').textContent), ($('#r-stk4') || {}).textContent);
     check("stuck: the button's tooltip says nothing is deleted", /nothing is deleted/.test(($('button[data-act=unqueue][data-id="stk1"]') || {}).title || ""));
     check("stuck: the row links to the app's queue page", !!$('#r-stk1 a[href="http://sonarr.test/activity/queue"]'));
     const n0 = posts.length; $('#findings button[data-act=unqueue][data-id="stk2"]').click(); await sleep(30);

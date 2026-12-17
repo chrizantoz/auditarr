@@ -26,6 +26,8 @@
   <Config Name="RADARR_APIKEY" Target="RADARR_APIKEY" Default="" Mode="" Description="optional" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
   <Config Name="BAZARR_URL" Target="BAZARR_URL" Default="" Mode="" Description="optional" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="BAZARR_APIKEY" Target="BAZARR_APIKEY" Default="" Mode="" Description="optional" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
+  <Config Name="PROWLARR_URL" Target="PROWLARR_URL" Default="" Mode="" Description="optional" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="PROWLARR_APIKEY" Target="PROWLARR_APIKEY" Default="" Mode="" Description="optional" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
   <Config Name="PLEX_URL" Target="PLEX_URL" Default="" Mode="" Description="optional" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="PLEX_TOKEN" Target="PLEX_TOKEN" Default="" Mode="" Description="optional" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
   <Config Name="NTFY_URL" Target="NTFY_URL" Default="" Mode="" Description="morning digest push, e.g. https://ntfy.sh/your-topic (empty = none)" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>

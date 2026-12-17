@@ -129,9 +129,11 @@ for fid_, app_, code_, name_, sev_, title_, det_, plain_ in (
         ("stk2", "radarr", "IMPORT_STUCK", "Download not imported", "high", "Gamma Movie (2022)", "queue: finished, not imported - status completed, importBlocked/warning, 100% done, grabbed 2026-11-14 10:00 (4 days ago) | client Deluge | release 'Gamma.Movie.2022' | says: No files found are eligible for import | queue=78 | download=DEF",
          "The download finished, but 4 days after the grab Radarr has still not brought it into the library (details say why). 'Take off the queue' stops the wait; the download itself stays in your download client."),
         ("stk3", "sonarr", "INDEXER_DOWN", "Indexer not working", "medium", "Sonarr indexers", "IndexerLongTermStatusCheck: Indexers unavailable due to failures for more than 6 hours: Test Indexer | warning",
-         "Sonarr stopped using some indexers because they kept failing, so its searches skip them. Check them in its indexer settings, or in Prowlarr if you use it.")):
+         "Sonarr stopped using some indexers because they kept failing, so its searches skip them. Check them in its indexer settings, or in Prowlarr if you use it."),
+        ("stk4", "prowlarr", "INDEXER_DOWN", "Indexer not working", "medium", "Gap Indexer", "ProwlarrIndexer: Gap Indexer | its last 2 searches failed, last success 2026-11-17 09:00 | failing since 2026-11-17 23:00 (6 hours) | torrent",
+         "Prowlarr says this indexer has been failing for 6 hours, so searches skip it or come back empty. Open Prowlarr, press Test on it, and check its address and login.")):
     rows.append(dict(id=fid_, app=app_, check=code_, name=name_, severity=sev_, sev_name=sev_, title=title_, path=None, detail=det_, plain=plain_, first_seen="2026-11-18T05:00", age_days=0.2,
-                     library="Movies" if app_ == "radarr" else "TV", upcoming=False, watching=False, plex=None, arr=f"http://{app_}.test/{'settings/indexers' if code_ == 'INDEXER_DOWN' else 'activity/queue'}"))
+                     library="Movies" if app_ == "radarr" else "TV", upcoming=False, watching=False, plex=None, arr="http://prowlarr.test" if app_ == "prowlarr" else f"http://{app_}.test/{'settings/indexers' if code_ == 'INDEXER_DOWN' else 'activity/queue'}"))
 g["state"]["findings"] = rows + base["state"]["findings"][:30]
 write("stuck", g)
 # agreed (2026-11-24): a movie whose re-grabbed replacement has the same 10-bit video. The page hides the re-grab on that row on purpose, and its code (HI10P)

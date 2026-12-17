@@ -326,6 +326,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "WHISPARR_URL": ("url", "", "Whisparr address (optional)"), "WHISPARR_APIKEY": ("secret", "", "Whisparr API key (optional)"),
  "SPORTARR_URL": ("url", "", "Sportarr address (optional)"), "SPORTARR_APIKEY": ("secret", "", "Sportarr API key (optional)"),
  "BAZARR_URL": ("url", "", "Bazarr address, e.g. http://192.168.1.10:6767"), "BAZARR_APIKEY": ("secret", "", "Bazarr API key (Settings > General); blank = env or the mounted config.yaml"),
+ "PROWLARR_URL": ("url", "", "Prowlarr address, e.g. http://192.168.1.10:9696 (optional): the indexers Prowlarr reports as failing join the indexer check"), "PROWLARR_APIKEY": ("secret", "", "Prowlarr API key (optional; Settings > General); blank = env or the mounted config.xml"),
  "DEDUPEARR_URL": ("url", "", "Dedupearr address, e.g. http://192.168.1.10:3092 (optional): its summary of the disk joins the daily phone message"), "DEDUPEARR_KEY": ("secret", "", "Dedupearr key (optional): only when Dedupearr asks for a sign-in. The same text as DIGEST_KEY on its container"),
  "PLEX_URL": ("url", "", "Plex address, e.g. http://192.168.1.10:32400"), "PLEX_TOKEN": ("secret", "", "Plex token (X-Plex-Token); blank = env or the mounted Preferences.xml"),
  "HOOK_URL": ("url", "", "the address Sonarr and Radarr use to reach Auditarr for the import hook, e.g. http://192.168.1.10:3091 - one they can open directly, with no sign-in page in front (blank = http://HOST_IP:HTTP_PORT, else PUBLIC_URL)"),
@@ -580,6 +581,9 @@ def plain_sentence(code, sev, label, detail, app=None):
         if "failed" in d.split(" | ")[0]: return f"The download client reports this download as failed. 'Take off the queue' clears it so it can be searched again; {keep}"
         return f"This download has been in the queue for {ago} without finishing{' and looks stalled' if 'stalled' in d.split(' | ')[0] else ''}. 'Take off the queue' stops the wait so it can be searched again; {keep}"
     if code == "INDEXER_DOWN":
+        if d.startswith("ProwlarrIndexer:"):
+            since = (re.search(r"failing since [^(|]*\(([^)]*)\)", d) or [None, "a while"])[1]
+            return f"Prowlarr says this indexer has been failing for {since}, so searches skip it or come back empty. Open Prowlarr, press Test on it, and check its address and login."
         if "IndexerSearchCheck" in d or "IndexerRssCheck" in d: return f"{who} has no indexer it can use right now, so nothing new can be found. Check its indexer settings, or Prowlarr if you use it."
         return f"{who} stopped using some indexers because they kept failing, so its searches skip them. Check them in its indexer settings, or in Prowlarr if you use it."
     if code == "MISSING_FILE": return f"{who} still lists this file but it is not on disk." + (" A re-download is in progress." if "re-grab" in d else " A rescan will fix the record.")
@@ -713,6 +717,12 @@ def bazarr_conf():
             import yaml; key = (yaml.safe_load(open(yml)).get("auth") or {}).get("apikey")
         except Exception as e: log("bazarr yaml:", e)
     return (conn_value("BAZARR_URL") or (f"http://{HOST_IP}:6767" if HOST_IP else "")).rstrip("/"), key
+def prowlarr_conf():
+    """#134: (address, key) of Prowlarr, or ("", None) when it is not set up - then nothing asks it."""
+    key = conn_value("PROWLARR_APIKEY"); xml = os.path.join(ARR_DIR, "prowlarr.xml")
+    if not key and os.path.exists(xml): key = read_key(xml)
+    url = (conn_value("PROWLARR_URL") or (f"http://{HOST_IP}:9696" if HOST_IP else "")).rstrip("/")
+    return (url, key) if url and key else ("", None)
 TWO_LETTER = {"eng":"en","jpn":"ja","spa":"es","fre":"fr","ger":"de","kor":"ko","chi":"zh","por":"pt","ita":"it","rus":"ru","ara":"ar","hin":"hi","dut":"nl","pol":"pl","tur":"tr",
               "swe":"sv","nor":"no","dan":"da","fin":"fi","heb":"he","tha":"th","vie":"vi","ind":"id","cze":"cs","hun":"hu","gre":"el","ukr":"uk","rum":"ro","bul":"bg","fil":"tl","may":"ms"}
 def bazarr_wanted():
@@ -925,6 +935,15 @@ def stuck_pass(conn, apps, upsert, now=None):
             if setting("INDEXER_CHECK") == "on": rows += indexer_rows(app, ev["health"])
         for fid, code, sev, label, folder, detail in rows:
             upsert(app, fid, code, sev, label, folder, detail); links.append((app, fid, None, queue_link(apps, app, code))); n += 1
+    p_url, p_key = prowlarr_conf()   # #134: Prowlarr's own view of its indexers, when it is set up
+    if not p_key or setting("INDEXER_CHECK") != "on": asked.add(("prowlarr", "health"))   # not asked on purpose: rows from an earlier night close
+    else:
+        try:
+            ans = prowlarr_answers(p_url, p_key, now); asked.add(("prowlarr", "health")); dep_status("prowlarr", True)
+            named = arr_named_indexers([h for ev in MISSING_EV.values() for h in ev.get("health") or []])
+            for fid, code, sev, label, folder, detail in prowlarr_rows(*ans, now, named):
+                upsert("prowlarr", fid, code, sev, label, folder, detail); links.append(("prowlarr", fid, None, p_url)); n += 1
+        except Exception as e: log("prowlarr indexers:", repr(e)); dep_status("prowlarr", False, repr(e))
     conn.executemany("INSERT OR REPLACE INTO links VALUES(?,?,?,?)", links)
     conn.execute("INSERT OR REPLACE INTO kv VALUES('queue_first_seen',?)", (json.dumps({k: v for k, v in seen_q.items() if k in live}),)); conn.commit()
     if n: log(f"stuck downloads / indexers: {n} row(s)")
@@ -987,6 +1006,49 @@ def indexer_rows(app, health):
         if src not in INDEXER_SOURCES: continue
         fid = -(INDEXER_FID + int(hashlib.sha1(f"{src}|{h.get('message') or ''}".encode()).hexdigest()[:8], 16)); sev = "high" if str(h.get("type") or "").lower() == "error" or src != "IndexerLongTermStatusCheck" else "medium"
         out.append((fid, "INDEXER_DOWN", sev, f"{SERVICE_NAMES.get(app, app.capitalize())} indexers", None, f"{src}: {str(h.get('message') or '')[:300]} | {h.get('type') or '?'}"))
+    return out
+PROWLARR_WINDOW_H = 24   # how far back Prowlarr's history is read for "its last search failed"
+def prowlarr_answers(base, key, now):
+    """#134: three read-only questions to Prowlarr (API v1): its indexers, the ones it has backed off right now, and the last day of search history."""
+    get = lambda path: _probe(f"{base}/api/v1/{path}", {"X-Api-Key": key}, timeout=budget_left(60))
+    since = datetime.datetime.fromtimestamp(now - PROWLARR_WINDOW_H * 3600, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ixs, sts = get("indexer"), get("indexerstatus")
+    if not isinstance(ixs, list) or not isinstance(sts, list): raise ValueError("unexpected answer from Prowlarr")
+    try: hist = get(f"history/since?date={since}")
+    except Exception as e: log("prowlarr history:", repr(e)); hist = None   # an older Prowlarr: the backed-off list alone still counts
+    return ixs, sts, hist if isinstance(hist, list) else []
+def arr_named_indexers(health):
+    """Indexer names the arrs' own warnings already name ('...: A (Prowlarr), B'), lower case: those have a row, Prowlarr adds no second one."""
+    out = set()
+    for h in health or []:
+        if str(h.get("source") or "") not in INDEXER_SOURCES or ": " not in str(h.get("message") or ""): continue
+        for nm in str(h["message"]).rsplit(": ", 1)[1].split(","): out.add(re.sub(r"\s*\(Prowlarr\)\s*$", "", nm.strip(), flags=re.I).strip().lower())
+    return out - {""}
+PROWLARR_SEARCH_EVENTS = {"indexerquery", "indexerrss", "indexerauth", "2", "3", "4"}   # a search, an RSS read, a login (a failed grab is about one release, not the indexer)
+def prowlarr_rows(indexers, statuses, history, now, arr_named=()):
+    """#134: Prowlarr's answers -> [(fid, 'INDEXER_DOWN', sev, label, None, detail)], one row per failing indexer that is switched on.
+    Failing = Prowlarr has it backed off right now (indexerstatus), or - an app lists an indexer only while it is backed off, so a night can fall
+    between two back-offs - its most recent search in the history failed (most recent failure newer than most recent success)."""
+    fmt = lambda t: datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+    blocked = {s.get("indexerId"): s for s in statuses or [] if isinstance(s, dict)}; ev = {}
+    for i in indexers or []:   # some versions carry the status on the indexer itself
+        if isinstance(i, dict) and isinstance(i.get("status"), dict) and i.get("id") not in blocked: blocked[i.get("id")] = i["status"]
+    for h in history or []:
+        if isinstance(h, dict) and str(h.get("eventType")).lower() in PROWLARR_SEARCH_EVENTS and _when(h.get("date")): ev.setdefault(h.get("indexerId"), []).append((_when(h["date"]), bool(h.get("successful"))))
+    out = []
+    for i in indexers or []:
+        if not isinstance(i, dict) or not i.get("enable") or not i.get("name"): continue
+        name = str(i["name"])[:120]; st = blocked.get(i.get("id")) or {}; evs = sorted(ev.get(i.get("id"), [])); till = _when(st.get("disabledTill"))
+        ok = [t for t, good in evs if good]; last_ok = ok[-1] if ok else None; fails = [t for t, good in evs if not good and (last_ok is None or t > last_ok)]
+        if till and till > now:
+            since = _when(st.get("initialFailure")) or _when(st.get("mostRecentFailure")) or (fails[0] if fails else now)
+            why = f"Prowlarr stopped using it until {fmt(till)} after repeated failures" + (f", last failure {fmt(_when(st['mostRecentFailure']))}" if _when(st.get("mostRecentFailure")) else "")
+        elif fails:
+            since = fails[0]; why = f"its last {len(fails)} search{'es' if len(fails) != 1 else ''} failed" + (f", last success {fmt(last_ok)}" if last_ok else f", no success in the last {PROWLARR_WINDOW_H} hours")
+        else: continue
+        if name.lower() in arr_named: continue   # an arr's own warning names it: that row stands, no second one
+        fid = -(INDEXER_FID + int(hashlib.sha1(f"prowlarr|{name}".encode()).hexdigest()[:8], 16))
+        out.append((fid, "INDEXER_DOWN", "medium", name, None, f"ProwlarrIndexer: {name} | {why} | failing since {fmt(since)} ({_ago(max(now - since, 0) / 3600)}) | {i.get('protocol') or '?'}"))
     return out
 def queue_link(apps, app, code):
     base = (ARR_LINK.get(app) or apps.get(app, ("",))[0] or "").rstrip("/")
@@ -2869,7 +2931,7 @@ def _probe(url, headers=None, timeout=8):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read(); ct = r.headers.get("Content-Type") or ""
         return json.loads(raw) if "json" in ct or raw[:1] in b"{[" else raw.decode("utf-8", "replace")
-SERVICE_NAMES = {"sonarr": "Sonarr", "radarr": "Radarr", "whisparr": "Whisparr", "sportarr": "Sportarr", "bazarr": "Bazarr", "plex": "Plex"}
+SERVICE_NAMES = {"sonarr": "Sonarr", "radarr": "Radarr", "whisparr": "Whisparr", "sportarr": "Sportarr", "bazarr": "Bazarr", "plex": "Plex", "prowlarr": "Prowlarr"}
 KEY_PLACE = {"plex": "Plex Web → open any item → ⋯ → Get info → View XML; the X-Plex-Token is at the end of that page's address.", "bazarr": "Bazarr → Settings → General → Security → API Key."}
 def plain_error(kind, e):
     """U15: turn an exception from talking to a service into (what happened, what to do), in plain words."""
@@ -2891,7 +2953,7 @@ def plain_error(kind, e):
     return f"Unexpected answer from {name}.", repr(e)[:120]
 def discover_services(extra=None):
     """U14 setup auto-discovery: look for Sonarr, Radarr, Whisparr, Bazarr and Plex on the Docker network and the LAN, and say whether a key was found in mounted config files."""
-    ports = {"sonarr": 8989, "radarr": 7878, "whisparr": 6969, "sportarr": 1867, "bazarr": 6767, "plex": 32400}
+    ports = {"sonarr": 8989, "radarr": 7878, "whisparr": 6969, "sportarr": 1867, "bazarr": 6767, "plex": 32400, "prowlarr": 9696}
     hosts = []
     if HOST_IP: hosts.append(HOST_IP)
     try:   # the container's default gateway is the Docker host on a bridge network
@@ -2925,7 +2987,7 @@ def discover_services(extra=None):
             st, body = fetch(f"{base}/ping")
             if '"status"' not in body.lower() and "ok" not in body.lower() and "pong" not in body.lower(): return None   # Sportarr answers "pong"
             st2, html = fetch(f"{base}/")
-            m = re.search(r"<title>\s*(Sonarr|Radarr|Whisparr|Sportarr)", html, re.I); found = (m.group(1).lower() if m else None)
+            m = re.search(r"<title>\s*(Sonarr|Radarr|Whisparr|Sportarr|Prowlarr)", html, re.I); found = (m.group(1).lower() if m else None)
             if found == "sonarr":   # #25: Sportarr is a Sonarr build; a copy whose page still says Sonarr names itself in its instance name (the key in that answer is never kept)
                 try:
                     _s, ij = fetch(f"{base}/initialize.json", "application/json")
@@ -2942,13 +3004,14 @@ def discover_services(extra=None):
     for kind, r in found.items():
         if kind in ARR_KINDS: key = bool(conn_value(f"{kind.upper()}_APIKEY")) or (os.path.exists(os.path.join(ARR_DIR, f"{kind}.xml")) and bool(read_key(os.path.join(ARR_DIR, f"{kind}.xml"))))
         elif kind == "bazarr": key = bool(bazarr_conf()[1])
+        elif kind == "prowlarr": key = bool(conn_value("PROWLARR_APIKEY")) or (os.path.exists(os.path.join(ARR_DIR, "prowlarr.xml")) and bool(read_key(os.path.join(ARR_DIR, "prowlarr.xml"))))
         else: key = bool(plex_token())
         out.append(dict(kind=kind, name=SERVICE_NAMES[kind], url=r["url"], key_found=bool(key)))
     return dict(found=out, scanned=len(cands), hosts=list(dict.fromkeys(hosts)))
 def test_connection(kind, url, key):
     """One real request to a service with the given address and key. Returns what a person needs to know: reachable?, version, root folders and whether this container can see them, and on failure what happened and what to do."""
     url = (url or "").rstrip("/"); out = {"kind": kind, "ok": False}
-    if not url: out["error"] = "No address yet."; out["fix"] = f"Type the address you open {SERVICE_NAMES.get(kind, kind)} at in your browser, for example http://192.168.1.10:{ {'sonarr': 8989, 'radarr': 7878, 'whisparr': 6969, 'bazarr': 6767, 'plex': 32400}[kind] if kind in SERVICE_NAMES else 80}."; return out
+    if not url: out["error"] = "No address yet."; out["fix"] = f"Type the address you open {SERVICE_NAMES.get(kind, kind)} at in your browser, for example http://192.168.1.10:{ {'sonarr': 8989, 'radarr': 7878, 'whisparr': 6969, 'bazarr': 6767, 'plex': 32400}.get(kind, 9696) if kind in SERVICE_NAMES else 80}."; return out
     try:
         if kind in ARR_KINDS:
             if not key: out["error"] = "No API key yet."; out["fix"] = f"Copy it from {KEY_PLACE.get(kind, SERVICE_NAMES[kind] + ' → Settings → General → Security → API Key.')}"; return out
@@ -2959,6 +3022,9 @@ def test_connection(kind, url, key):
             if not key: out["error"] = "No API key yet."; out["fix"] = f"Copy it from {KEY_PLACE['bazarr']}"; return out
             st = _probe(f"{url}/api/system/status", {"X-API-KEY": key}); d = st.get("data", st) if isinstance(st, dict) else {}
             out.update(ok=True, version=d.get("bazarr_version") or d.get("version"), name="Bazarr")
+        elif kind == "prowlarr":
+            if not key: out["error"] = "No API key yet."; out["fix"] = "Copy it from Prowlarr → Settings → General → Security → API Key."; return out
+            st = _probe(f"{url}/api/v1/system/status", {"X-Api-Key": key}); out.update(ok=True, version=st.get("version"), name="Prowlarr")
         elif kind == "plex":
             if not key: out["error"] = "No token yet."; out["fix"] = KEY_PLACE["plex"]; return out
             idn = _probe(f"{url}/identity?X-Plex-Token={key}", {"Accept": "application/json"}); mc = idn.get("MediaContainer", {}) if isinstance(idn, dict) else {}
@@ -2973,13 +3039,14 @@ def test_connection(kind, url, key):
 def ui_setup(conn):
     """What the setup page shows: per service where its details come from and whether it answers, which media folders are visible, and whether a first run happened."""
     apps = arr_apps(); bz_url, bz_key = bazarr_conf(); services = []
-    for kind in ARR_KINDS + ("bazarr", "plex"):
+    for kind in ARR_KINDS + ("bazarr", "plex", "prowlarr"):
         if kind == "bazarr": url, key = bz_url, bz_key
+        elif kind == "prowlarr": url, key = prowlarr_conf(); url = url or conn_value("PROWLARR_URL") or ""
         elif kind == "plex": url, key = PLEX_URL, plex_token()
         else: url, key = (apps.get(kind) or (None, None, None))[:2]
         src = "saved in the setup page" if SETTINGS.get(f"{kind.upper()}_URL") or SETTINGS.get(f"{kind.upper()}_APIKEY" if kind != "plex" else "PLEX_TOKEN") else ("container env" if E(f"{kind.upper()}_URL") or E(f"{kind.upper()}_APIKEY") or E("PLEX_TOKEN") else ("mounted config file" if key else "not configured"))
-        t = test_connection(kind, url, key) if key else {"kind": kind, "ok": False, "error": "not configured" if kind not in OPTIONAL_ARRS else "optional, not configured"}
-        t.update(url=url or "", has_key=bool(key), source=src, optional=kind in OPTIONAL_ARRS); services.append(t)
+        t = test_connection(kind, url, key) if key else {"kind": kind, "ok": False, "error": "not configured" if kind not in OPTIONAL_ARRS and kind != "prowlarr" else "optional, not configured"}
+        t.update(url=url or "", has_key=bool(key), source=src, optional=kind in OPTIONAL_ARRS or kind == "prowlarr"); services.append(t)
     runs = conn.execute("SELECT count(*) FROM run WHERE finished IS NOT NULL").fetchone()[0]
     required_ok = all(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr")) and any(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr"))
     roots = [r for x in services for r in x.get("roots", [])]
@@ -5525,11 +5592,11 @@ class Handler(SimpleHTTPRequestHandler):
                     except ValueError as e: code, obj = 400, {"error": str(e)}
             elif p == "/api/test_connection":
                 from urllib.parse import urlparse as _up
-                known = {_up(u).netloc for u in [conn_value(f"{k}_URL") or "" for k in ("SONARR", "RADARR", "WHISPARR", "BAZARR")] + [PLEX_URL or ""] if u}
+                known = {_up(u).netloc for u in [conn_value(f"{k}_URL") or "" for k in ("SONARR", "RADARR", "WHISPARR", "BAZARR", "PROWLARR")] + [PLEX_URL or ""] if u}
                 k_ = str(body.get("kind") or ""); key_ = body.get("key") or ""
                 if SANDBOX and _up(str(body.get("url") or "")).netloc not in known: code, obj = 403, SANDBOX_NOTE   # the playground tests only its own fake hosts
                 else:
-                    if str(key_).startswith("••••") or not key_: key_ = conn_value(f"{k_.upper()}_APIKEY" if k_ != "plex" else "PLEX_TOKEN") or ((arr_apps().get(k_) or (None, None))[1] if k_ in ARR_KINDS else bazarr_conf()[1] if k_ == "bazarr" else plex_token())
+                    if str(key_).startswith("••••") or not key_: key_ = conn_value(f"{k_.upper()}_APIKEY" if k_ != "plex" else "PLEX_TOKEN") or ((arr_apps().get(k_) or (None, None))[1] if k_ in ARR_KINDS else bazarr_conf()[1] if k_ == "bazarr" else prowlarr_conf()[1] if k_ == "prowlarr" else plex_token())
                     code, obj = 200, test_connection(k_, body.get("url") or "", key_)
             elif p == "/api/archive":
                 try: code, obj = ui_archive(conn, body, actor)

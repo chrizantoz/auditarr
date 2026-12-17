@@ -1,0 +1,63 @@
+{
+ "_meta": {
+  "endpoint": "indexer",
+  "recorded": "2026-12-17T00:00",
+  "note": "written by hand from Prowlarr's published API v1 schema (IndexerResource, IndexerStatusResource, HistoryResource), not recorded from a live server; every name is made up"
+ },
+ "body": [
+  {
+   "id": 1,
+   "name": "name 1",
+   "fields": [],
+   "implementationName": "Cardigann",
+   "implementation": "Cardigann",
+   "configContract": "CardigannSettings",
+   "infoLink": "https://example.invalid/info",
+   "tags": [],
+   "indexerUrls": [
+    "https://example.invalid/"
+   ],
+   "legacyUrls": [],
+   "definitionName": "name1",
+   "description": "description 1",
+   "language": "en-US",
+   "encoding": "UTF-8",
+   "enable": true,
+   "redirect": false,
+   "supportsRss": true,
+   "supportsSearch": true,
+   "supportsRedirect": false,
+   "supportsPagination": false,
+   "appProfileId": 1,
+   "protocol": "torrent",
+   "privacy": "public",
+   "capabilities": {
+    "limitsMax": 100,
+    "limitsDefault": 100,
+    "categories": [],
+    "supportsRawSearch": false,
+    "searchParams": [
+     "q"
+    ],
+    "tvSearchParams": [
+     "q",
+     "season",
+     "ep"
+    ],
+    "movieSearchParams": [
+     "q"
+    ],
+    "musicSearchParams": [
+     "q"
+    ],
+    "bookSearchParams": [
+     "q"
+    ]
+   },
+   "priority": 25,
+   "downloadClientId": 0,
+   "added": "2026-01-05T10:00:00Z",
+   "sortName": "name 1"
+  }
+ ]
+}

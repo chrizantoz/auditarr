@@ -1,0 +1,17 @@
+{
+ "_meta": {
+  "endpoint": "system/status",
+  "recorded": "2026-12-17T00:00",
+  "note": "written by hand from Prowlarr's published API v1 schema (IndexerResource, IndexerStatusResource, HistoryResource), not recorded from a live server; every name is made up"
+ },
+ "body": {
+  "appName": "Prowlarr",
+  "instanceName": "Prowlarr",
+  "version": "2.0.5.5160",
+  "isProduction": true,
+  "isDocker": true,
+  "branch": "master",
+  "authentication": "forms",
+  "urlBase": ""
+ }
+}

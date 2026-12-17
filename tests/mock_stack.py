@@ -114,6 +114,7 @@ class Handler(BaseHTTPRequestHandler):
         if app in ("sonarr", "radarr", "whisparr", "sportarr"): return self._arr(app, method, parts[1:], q, body)
         if app == "bazarr": return self._bazarr(method, parts[1:], q, body)
         if app == "plex": return self._plex(method, parts[1:], q)
+        if app == "prowlarr": return self._prowlarr(method, parts[1:])
         return self._send(404, {})
     SPEECH = [0.4, 1.9, 4.1, 5.0, 7.3, 8.1, 10.6, 12.2, 13.0, 15.5, 17.1, 19.4, 20.2, 22.8, 24.1, 26.6, 27.9, 29.5, 31.0, 33.4, 35.2, 37.7, 38.9, 41.3, 43.0, 45.6, 47.2, 49.9, 51.4, 53.8, 55.1, 57.6, 59.0]
     def _asr(self, parts, q):
@@ -223,6 +224,20 @@ class Handler(BaseHTTPRequestHandler):
             f = next((x for x in W["files"] if x["id"] == int(p.split("/")[1])), None)
             return self._send(200, f) if f and os.path.exists(f["path"]) else self._send(404, {})
         return self._send(404, {})
+    def _prowlarr(self, method, parts):
+        """#134: a fake Prowlarr (API v1), read-only: its indexers, the ones backed off now, and its search history. W["prowlarr"] = {"indexers", "status", "history"}."""
+        P = self.server.world.get("prowlarr") or {}
+        if parts == ["ping"]: return self._send(200, {"status": "OK"})
+        if parts in ([], [""]):
+            body_ = b"<!doctype html><html><head><title>Prowlarr</title></head><body></body></html>"
+            self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(body_))); self.end_headers(); self.wfile.write(body_); return
+        if parts[:2] != ["api", "v1"] or method != "GET": return self._send(404 if method == "GET" else 405, {})
+        p = "/".join(parts[2:])
+        if p == "system/status": return self._send(200, shape("prowlarr/system_status", {"appName": "Prowlarr", "version": "2.0.0"}))
+        if p == "indexer": return self._send(200, P.get("indexers", []))
+        if p == "indexerstatus": return self._send(200, P.get("status", []))
+        if p == "history/since": return self._send(200, P.get("history", []))
+        return self._send(404, {})
     def _bazarr(self, method, parts, q, body):
         W = self.server.world; p = "/".join(parts[1:]) if parts and parts[0] == "api" else "/".join(parts)
         if parts in ([], [""]):
@@ -271,6 +286,18 @@ def stuck_world(W, days_ago=4):
                                                          sizeleft=0, added=iso(days_ago), title="Gamma.Movie.2022.1080p.WEB-grp",
                                                          statusMessages=[{"title": "Gamma.Movie.2022.1080p.WEB-grp", "messages": ["No files found are eligible for import"]}])]
     W.setdefault("health", {})["sonarr"] = [{"source": "IndexerLongTermStatusCheck", "type": "warning", "message": "Indexers unavailable due to failures for more than 6 hours: Test Indexer", "wikiUrl": ""}]
+    return W
+
+def prowlarr_world(W, hours_ago=30):
+    """#134: a fake Prowlarr with four indexers. 'Backed Off Indexer' is backed off right now; 'Gap Indexer' is not backed off but its last two
+    searches failed after one that worked (the night an arr would miss); 'Fine Indexer' failed once and worked since; 'Test Indexer' is backed
+    off too, and it is the one stuck_world()'s Sonarr already warns about (one row, not two); a switched-off indexer never counts."""
+    ix = lambda i, name, **kw: over("prowlarr/indexer", dict(dict(id=i, name=name, enable=True, protocol="torrent"), **kw), (0,))
+    ev = lambda n, i, h, ok, kind="indexerQuery": over("prowlarr/history_since", dict(id=n, indexerId=i, date=iso(h / 24), successful=ok, eventType=kind), (0,))
+    blocked = lambda n, i: over("prowlarr/indexerstatus", dict(id=n, indexerId=i, disabledTill=iso(-0.25), mostRecentFailure=iso(1 / 24), initialFailure=iso(hours_ago / 24)), (0,))
+    W["prowlarr"] = dict(indexers=[ix(1, "Backed Off Indexer"), ix(2, "Gap Indexer"), ix(3, "Fine Indexer"), ix(4, "Test Indexer"), ix(5, "Switched Off Indexer", enable=False)],
+                         status=[blocked(1, 1), blocked(2, 4), blocked(3, 5)],
+                         history=[ev(1, 2, 20, True), ev(2, 2, 5, False), ev(3, 2, 2, False, "indexerRss"), ev(4, 3, 9, False), ev(5, 3, 1, True), ev(6, 3, 0.5, False, "releaseGrabbed"), ev(7, 1, 1, False)])
     return W
 
 def chaos(seed=11, p500=0.08, pslow=0.04, slow_s=2, vanish_app="radarr", vanish_from=2, vanish_len=12):

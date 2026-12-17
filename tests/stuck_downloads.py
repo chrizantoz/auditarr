@@ -164,7 +164,7 @@ check("nothing in Auditarr ever asks an app to delete from the download client o
 PR = audit.prowlarr_rows; t0 = now
 ixs = [dict(id=1, name="Alpha Indexer", enable=True, protocol="torrent"), dict(id=2, name="Beta Indexer", enable=True, protocol="usenet"), dict(id=3, name="Off Indexer", enable=False)]
 hev = lambda i, h, ok, kind="indexerQuery": dict(indexerId=i, date=iso(h / 24), successful=ok, eventType=kind)
-r_ = PR(ixs, [dict(indexerId=1, disabledTill=iso(-0.2), mostRecentFailure=iso(0.1), initialFailure=iso(2)), dict(indexerId=3, disabledTill=iso(-0.2), initialFailure=iso(2))], [], t0)
+r_ = PR(ixs, [dict(indexerId=1, disabledTill=iso(-0.2), mostRecentFailure=iso(0.1), initialFailure=iso(2.2)), dict(indexerId=3, disabledTill=iso(-0.2), initialFailure=iso(2))], [], t0)
 check("#134: an indexer Prowlarr has backed off is one row named after it, with why and since when; a switched-off one is not",
       [(x[1], x[2], x[3]) for x in r_] == [("INDEXER_DOWN", "medium", "Alpha Indexer")] and "stopped using it until" in r_[0][5] and "failing since" in r_[0][5] and "(2 days)" in r_[0][5], r_)
 check("#134: a back-off that already ended, with no failed search since, is no row", PR(ixs, [dict(indexerId=1, disabledTill=iso(0.1), initialFailure=iso(2))], [], t0) == [])

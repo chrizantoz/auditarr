@@ -26,6 +26,7 @@ jobs:
       - run: cd uibot && npx playwright install chromium-headless-shell >/dev/null && node browser_bot.js ../ui.html fixtures
       - run: sudo mkdir -p /data && sudo chown $USER /data && python tests/e2e_stack.py
       - run: python tests/e2e_chaos.py
+      - run: python tests/e2e_every_arr.py   # #42: Sonarr, Radarr, Whisparr and Sportarr connected at once, each in its own shapes; the page bot then opens what that audit made
       - name: "base images: Docker Hub, else the official mirror on AWS (Docker Hub sometimes refuses GitHub's shared runners)"
         run: for img in $(awk 'toupper($1)=="FROM"{print $2}' Dockerfile uibot/Dockerfile | sort -u); do docker pull -q "$img" || { docker pull -q "public.ecr.aws/docker/library/$img" && docker tag "public.ecr.aws/docker/library/$img" "$img"; }; done
       - name: "image, with the NEW_KINDS file baked in as its label (#108: the staged update reads it back from exactly this kind of image)"

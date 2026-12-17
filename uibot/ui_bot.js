@@ -204,6 +204,19 @@ async function edgeChecks(S) {
     $("nav button[data-tab=settings]").click(); await sleep(200); const box = $("#settings [data-set=ORPHAN_SKIP]");
     check("orphanskip: Settings shows the list in its own box, in the simple view too, with the same note under it", box && box.value === sk.join(",") && !box.closest("tr").classList.contains("adv-only") && /not inside any Sonarr or Radarr root folder/.test(txt("#settings [data-notes=ORPHAN_SKIP]")), box ? box.value : "no box");
   }
+  if (EDGE === "everyarr") {   // #42: what one real audit made with Sonarr, Radarr, Whisparr and Sportarr connected at once (tests/e2e_every_arr.py writes this world from the daemon)
+    const LIB = { sonarr: "TV", radarr: "Movies", whisparr: "XXX", sportarr: "Sports" }, runTxt = txt("#s-run");
+    check("everyarr: the header counts the files of every arr", Object.keys(LIB).every(a => new RegExp(`\\b${a} [1-9]`).test(runTxt)), runTxt.slice(0, 160));
+    check("everyarr: the library filter offers every arr's library", Object.values(LIB).every(l => $$("#f-lib option").some(o => o.value === l)), $$("#f-lib option").map(o => o.value).join(","));
+    $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "library"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
+    for (const [app, lib] of Object.entries(LIB)) {
+      const mine = S.findings.filter(f => f.app === app), rows = mine.map(f => $(`#r-${f.id}`));
+      check(`everyarr: every ${app} row is on the page, under ${lib}`, mine.length > 0 && rows.every(r => r && r.closest("details.grp-d").dataset.k === lib), `${rows.filter(Boolean).length} of ${mine.length} rows`);
+      check(`everyarr: each ${app} row links to its title in ${app}, named ${app}`, mine.length > 0 && mine.every(f => { const a = $(`#r-${f.id} a[title="open in ${app}"]`); return f.arr && a && a.getAttribute("href") === f.arr && a.textContent === app; }), mine.map(f => f.arr).join(" "));
+    }
+    const shown = txt("#findings") + txt("#s-run") + txt("#today-body");
+    check("everyarr: nothing on the page reads undefined, NaN or [object Object]", !/undefined|NaN|\[object /.test(shown), (shown.match(/.{0,40}(undefined|NaN|\[object ).{0,40}/) || [""])[0]);
+  }
   check(`${EDGE}: no JavaScript errors`, errors.length === 0, errors.slice(0, 3).join(" | "));
   let bad = 0; for (const [ok, name, info] of results) { console.log((ok ? "PASS " : "FAIL ") + name + (info ? `  [${info}]` : "")); if (!ok) bad++; }
   console.log(`\n${bad} failure(s) of ${results.length} (edge case: ${EDGE})`); process.exit(bad ? 1 : 0);

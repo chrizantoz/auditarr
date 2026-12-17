@@ -51,7 +51,7 @@ DB_PATH      = os.path.join(CONFIG_DIR, "state.db"); IGNORE_FILE = os.path.join(
 ARR_DIR      = E("ARR_CONFIG_DIR", "/arr")
 HOST_IP      = E("HOST_IP", "")   # the docker host where the arrs answer; blank = every address must be given explicitly (Setup tab or *_URL env)
 PREF_AUDIO   = set(E("PREFERRED_AUDIO", "eng").split(",")); PREF_SUBS = set(E("PREFERRED_SUBS", "eng").split(","))
-PROBE_WORKERS= int(E("PROBE_WORKERS", "4")); PROBE_MAX = int(E("PROBE_MAX", "20000")); PROBE_VERSION = 3   # 3: the track flags (default, forced, cover picture) are really read
+PROBE_WORKERS= int(E("PROBE_WORKERS", "4")); PROBE_MAX = int(E("PROBE_MAX", "20000")); PROBE_VERSION = 4   # 3: the track flags (default, forced, cover picture) are really read; 4: subtitle line counts (a forced flag on a dialogue track)
 RUN_AT       = E("RUN_AT", "05:00"); HTTP_PORT = int(E("HTTP_PORT", "3091"))
 NTFY_URL     = E("NTFY_URL", ""); NTFY_TOKEN_FILE = E("NTFY_TOKEN_FILE", ""); NTFY_MIN_SEV = E("NTFY_MIN_SEVERITY", "medium")
 REPORT_URL   = E("REPORT_URL", f"http://{HOST_IP}:{HTTP_PORT}/latest.html")
@@ -1200,7 +1200,7 @@ def record_action(conn, mode, kind, app, target, label, detail, result):
 PROBE_ENTRIES = ("format=duration,size,format_name:format_tags=title:"
     "stream=index,codec_type,codec_name,profile,pix_fmt,color_transfer,field_order,start_time,width,height,channels:"
     "stream_disposition=default,forced,hearing_impaired,attached_pic,comment,visual_impaired:"   # a section of its own: 'disposition' inside stream= returns no flags at all (ffmpeg 7 and later)
-    "stream_tags=language,title:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id")
+    "stream_tags=language,title,NUMBER_OF_FRAMES,NUMBER_OF_FRAMES-eng,DURATION,DURATION-eng:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id")
 def ffprobe(path):
     try: p = run_capped(["ffprobe", "-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", path], 120, text=True)   # #98: killed and reaped on a timeout; inside a content check, never past its budget
     except subprocess.TimeoutExpired: return False, {"error": "ffprobe timeout"}
@@ -1260,9 +1260,28 @@ def sniff_sub(path, stream_index, seconds=300):
     elif ascii_ratio > 0.9 and en > 0.06: lang = "eng"
     else: lang = None
     return lang, len(cues) / (seconds / 60)
+SIGNS_TITLE = re.compile(r"sign|song|forced", re.I)
+FULL_SUB_TITLE = re.compile(r"\b(?:sdh|cc|full|dialog(?:ue)?)\b", re.I)
+def sub_lines_per_min(st):
+    """Lines a minute of one subtitle track, from the statistics mkvmerge writes into the file (NUMBER_OF_FRAMES over DURATION); None when the
+    file does not say or the track is under 5 minutes long."""
+    t = st.get("tags") or {}
+    try:
+        n = int(str(t.get("NUMBER_OF_FRAMES") or t.get("NUMBER_OF_FRAMES-eng")).strip())
+        h, m, sec = str(t.get("DURATION") or t.get("DURATION-eng")).split(":"); mins = (int(h) * 3600 + int(m) * 60 + float(sec)) / 60
+    except (TypeError, ValueError, AttributeError): return None
+    return n / mins if mins >= 5 else None
 def is_signs(st):
-    """Forced / signs & songs tracks are not dialogue subtitles."""
-    return bool((st.get("disposition") or {}).get("forced")) or bool(re.search(r"sign|song|forced", (st.get("tags") or {}).get("title") or "", re.I))
+    """Forced / signs & songs tracks are not dialogue subtitles. The track's name decides first: 'Signs & Songs' or 'Forced' is signs, whatever
+    the flags say. A forced flag on its own is not enough: release groups set it on whole dialogue tracks (2026-12-16: an 'English (SDH)' track
+    with 1,059 lines, flagged forced, made nine episodes look subtitle-less). So a flagged track named as a full one (SDH, CC, Full) or with as many
+    lines as dialogue (4 or more a minute, the same line tag_subs draws between sparse and dialogue) counts as dialogue."""
+    title = (st.get("tags") or {}).get("title") or ""
+    if SIGNS_TITLE.search(title): return True
+    if not (st.get("disposition") or {}).get("forced"): return False
+    if FULL_SUB_TITLE.search(title): return False
+    pm = sub_lines_per_min(st)
+    return not (pm is not None and pm >= 4 and st.get("codec_name") in TEXT_SUB_CODECS)
 # ---------- files shared with a download (hard links) ----------
 SHARED_NOTE = "skipped: shared with a download that is still seeding (hard link) - Plex picks the track instead"
 SHARED_REFUSAL = ("This file is also the copy your download client is still sharing, so changing it here would change that download too. "

@@ -1096,6 +1096,7 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS trackprefs(path TEXT PRIMARY KEY, mtime REAL, ts REAL, note TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS changed(path TEXT PRIMARY KEY, ts REAL, what TEXT)")   # every media file Auditarr itself changed: Dedupearr reads it at /api/changed
     c.execute("CREATE TABLE IF NOT EXISTS hardsub(path TEXT PRIMARY KEY, mtime REAL, verdict TEXT, score REAL, best_t REAL, ts REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS verdict(finding TEXT PRIMARY KEY, path TEXT, size INTEGER, mtime REAL, concl TEXT, ts REAL)")   # H4: a content check's verdict and the file it was made on
     c.execute("CREATE TABLE IF NOT EXISTS plexsel(rk TEXT PRIMARY KEY, ts REAL, audio_id TEXT, sub_id TEXT)")
     c.execute("""CREATE TABLE IF NOT EXISTS watch(app TEXT, parent_id INTEGER, season INTEGER, title TEXT, library TEXT, files INTEGER, bytes INTEGER, leaf INTEGER, viewed INTEGER,
         plays INTEGER, last_played REAL, added REAL, status TEXT, show_rk TEXT, item_rk TEXT, updated REAL)""")
@@ -2530,16 +2531,7 @@ def run_once():
                 if code_ != 200: record_action(conn, "on", "fixheader", "nightly", fid_, finding_row(conn, fid_)["label"], "auto repair", f"not done: {obj_.get('error', '')[:120]}"); fix_failed(conn, "fixheader", fpath_ or "", obj_.get("error", ""))
                 else: fix_ok(conn, "fixheader", fpath_ or "")
             except Exception as e: log("auto fixheader:", repr(e)); fix_failed(conn, "fixheader", fpath_ or "", repr(e))
-    auto_verified = 0
-    if gate(setting("AUTO_VERIFY"), "AUTO_VERIFY") == "on" and apps:
-        up_ = upcoming_set(conn); cand_ = conn.execute("SELECT id, app, fid, label, path FROM finding WHERE resolved_at IS NULL AND check_code IN ('RUNTIME_LONG','RUNTIME_SHORT','TITLE_MISMATCH') AND detail NOT LIKE '[verified%' AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC LIMIT 300").fetchall()
-        cand_.sort(key=lambda r_: 0 if (r_[1], r_[2]) in up_ else 1)   # F2: what is about to be watched gets checked first
-        for fid_, app_, afid_, label_, path_ in cand_[:int(setting("AUTO_VERIFY_MAX"))]:
-            if fid_ in {json.loads(r[0]).get("finding") for r in conn.execute("SELECT job FROM jobs WHERE status IN ('queued','running')")}: continue
-            it_ = next((x for x in items if x["app"] == app_ and x["fid"] == afid_), None)
-            if not it_ or not it_["ep_ids"] or not it_.get("path") or it_.get("missing"): continue
-            if fix_wait(conn, "verify", it_["path"], it_.get("mtime")): continue   # #98: a check that ran out of time waits 1, then 3, then 7 days; never every night
-            enqueue(dict(type="verify", finding=fid_, app=app_, fid=afid_, path=it_["path"], parent_id=it_["parent_id"], ep_ids=it_["ep_ids"], label=label_, actor="nightly")); auto_verified += 1
+    auto_verified = queue_nightly_verify(conn, apps, items)
     if auto_fixed or auto_verified: log(f"night automation: {auto_fixed} headers repaired, {auto_verified} content checks queued")
     try: auto_sync = do_auto_subsync(conn, apps, items); auto_sync and log(f"night automation: {auto_sync} subtitle timing check(s) queued")
     except Exception as e: note_error("nightly auto (subsync) failed:", repr(e))
@@ -2730,6 +2722,7 @@ def upsert_finding(conn, fidh, app, fid, code, sev, label, path, detail, started
     was running (a button pressed mid-audit): the check's older view must not re-open it - the next check decides."""
     row = conn.execute("SELECT first_seen, resolved_at FROM finding WHERE id=?", (fidh,)).fetchone()
     if row and row[1] is not None and float(row[1]) >= float(started) - 1: return "skipped"
+    detail, sev = with_verdict(conn, fidh, code, sev, path, detail)   # H4: the fresh detail would drop the content check's verdict; it is put back while the file is the same
     if row is None or row[1] is not None:
         conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,0,1,0)", (fidh, app, fid, code, sev, label, path, detail, started, started)); return "new"
     conn.execute(f"UPDATE finding SET last_seen=?, detail=?, severity=?, label=?, path=?{', seen_runs=seen_runs+1' if count_run else ''} WHERE id=?", (started, detail, sev, label, path, fidh)); return "kept"
@@ -2809,6 +2802,18 @@ def do_auto_whisper(conn, apps, plan=None):
         enqueue(job); n += 1
     if n and plan is None: log(f"auto-whisper: {n} AI-subtitle job(s) {'would be ' if mode == 'dryrun' else ''}queued - Bazarr found nothing for {days:g}+ days")
     return n
+def queue_nightly_verify(conn, apps, items):
+    """Nightly (AUTO_VERIFY): queue content checks for runtime/title rows, at most AUTO_VERIFY_MAX. Returns how many were queued."""
+    if gate(setting("AUTO_VERIFY"), "AUTO_VERIFY") != "on" or not apps: return 0
+    up_ = upcoming_set(conn); cand_ = verify_candidates(conn); n = 0   # H4: none that already has a verdict on the file that is there now
+    cand_.sort(key=lambda r_: 0 if (r_[1], r_[2]) in up_ else 1)   # F2: what is about to be watched gets checked first
+    for fid_, app_, afid_, label_, path_, _code in cand_[:int(setting("AUTO_VERIFY_MAX"))]:
+        if fid_ in {json.loads(r[0]).get("finding") for r in conn.execute("SELECT job FROM jobs WHERE status IN ('queued','running')")}: continue
+        it_ = next((x for x in items if x["app"] == app_ and x["fid"] == afid_), None)
+        if not it_ or (it_.get("kind") == "series" and not it_.get("ep_ids")) or not it_.get("path") or it_.get("missing"): continue   # a movie has no episode list; the check reads the movie by its id
+        if fix_wait(conn, "verify", it_["path"], it_.get("mtime")): continue   # #98: a check that ran out of time waits 1, then 3, then 7 days; never every night
+        enqueue(dict(type="verify", finding=fid_, app=app_, fid=afid_, path=it_["path"], parent_id=it_["parent_id"], ep_ids=it_["ep_ids"], label=label_, actor="nightly")); n += 1
+    return n
 def plan_tonight(conn):
     """What the next nightly run would do on its own, from the current findings - the same selection code the night uses, nothing executed."""
     apps = arr_apps(); now = time.time(); out = {"gates": {k: setting(k) for k in ("REMEDIATE", "AUTO_WHISPER", "AUTO_ACCEPTLANG", "AUTO_FIXHEADER", "AUTO_VERIFY", "DEDUPE")}}
@@ -2817,8 +2822,8 @@ def plan_tonight(conn):
     al = []; do_auto_audiolang(conn, plan=al); out["audio_lang"] = al
     a = []; do_auto_acceptlang(conn, apps, plan=a); out["accept_language"] = a
     out["fix_headers"] = [dict(label=l, why="repair the wrong time bar") for (l,) in conn.execute("SELECT label FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen LIMIT 10")] if gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off" else []
-    out["verify"] = [dict(label=l, why=f"check it is the right {'movie' if a_ == 'radarr' else 'episode'} ({check_name(c)})") for l, c, a_, p_ in conn.execute("SELECT label, check_code, app, path FROM finding WHERE resolved_at IS NULL AND check_code IN ('RUNTIME_LONG','RUNTIME_SHORT','TITLE_MISMATCH') AND detail NOT LIKE '[verified%' AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC LIMIT 300").fetchall()
-                     if not fix_wait(conn, "verify", p_ or "")][:int(setting("AUTO_VERIFY_MAX"))] if gate(setting("AUTO_VERIFY"), "AUTO_VERIFY") == "on" else []   # #98: a check waiting after running out of time is not planned
+    out["verify"] = [dict(label=l, why=f"check it is the right {'movie' if a_ == 'radarr' else 'episode'} ({check_name(c)})") for _id, a_, _fid, l, p_, c in verify_candidates(conn)
+                     if not fix_wait(conn, "verify", p_ or "")][:int(setting("AUTO_VERIFY_MAX"))] if gate(setting("AUTO_VERIFY"), "AUTO_VERIFY") == "on" else []   # #98: a check waiting after running out of time is not planned; H4: nor one with a verdict
     rg = []
     if gate(setting("REMEDIATE"), "REMEDIATE") != "off":
         allowed = set(setting("REMEDIATE_CHECKS").split(",")); min_age = float(setting("REMEDIATE_MIN_AGE_HOURS")); min_runs = int(setting("REMEDIATE_MIN_RUNS"))
@@ -4683,8 +4688,43 @@ def do_auto_audiolang(conn, plan=None):
         if mode == "dryrun": record_action(conn, "dryrun", "langdetect", app_, afid_, label_, "would detect the spoken language", "dryrun"); n += 1; continue
         enqueue(dict(type="langdetect", finding=fid_, app=app_, fid=afid_, path=path_, label=label_, actor="nightly")); n += 1
     return n
+# ---------- H4: a content check's verdict stays with the file it was made on ----------
+# Every audit writes each row's detail fresh, and that wiped the '[verified …]' note the check had put in front. The night then saw a row with
+# no verdict and checked the same unchanged file again: 14 of 14 nightly content checks in one week. The verdict is now kept apart, with the
+# file's path, size and modified time; every audit puts it back on the row, and the night checks again only once the file is different.
+VERIFY_CODES = ("RUNTIME_LONG", "RUNTIME_SHORT", "TITLE_MISMATCH")   # the rows the night gives a content check by itself (AUTO_VERIFY)
+NO_VERDICT = ("ERROR", "could not read the movie from the arr", "ffprobe failed", "episode not found in the arr", "not enough episode descriptions", "no synopsis in the arr")
+# ^ the check could not run, or had nothing to compare with: no answer about the file. It waits 1, 3, then 7 days, like a check that ran out of time.
+def file_ident(path):
+    """(size, modified time) of the file at `path`, or None when it is not there."""
+    try: st = os.stat(path); return st.st_size, st.st_mtime
+    except (OSError, TypeError, ValueError): return None
+def kept_verdict(conn, finding, path):
+    """(conclusion, when) of the last content check on this row, if it was made on the very file at `path` now (same path, size and modified
+    time); else None. Read-only: a verdict for an older file simply no longer counts, and the next finished check replaces it."""
+    r = conn.execute("SELECT path, size, mtime, concl, ts FROM verdict WHERE finding=?", (finding,)).fetchone()
+    if not r or not path or os.path.normpath(r[0] or "") != os.path.normpath(path): return None
+    now_ = file_ident(path)
+    return (r[3], r[4]) if now_ and now_[0] == r[1] and abs(now_[1] - (r[2] or 0)) < 1 else None
+def verdict_severity(code, concl, sev):
+    """The row's severity once the content check has spoken."""
+    if concl.startswith(("MISLABELED", "MULTI-EPISODE", "DUPLICATE CONTENT")): return "high"
+    if code == "TITLE_MISMATCH" and concl.startswith(("NOT A COPY", "CONTENT MATCHES", "CONSISTENT", "PROBABLY CORRECT")): return "low"   # odd embedded title, right content
+    if code in VERIFY_CODES and sev == "high": return "medium"
+    return sev
+def with_verdict(conn, finding, code, sev, path, detail):
+    """(detail, severity) as the audit writes a row: the check's fresh words, with a kept verdict put back in front."""
+    v = kept_verdict(conn, finding, path)
+    if not v: return detail, sev
+    return f"[verified {datetime.datetime.fromtimestamp(v[1]):%H:%M}: {v[0]}] || {detail}", verdict_severity(code, v[0], sev)
+def verify_candidates(conn):
+    """[(id, app, fid, label, path, code)]: open rows the night may give a content check, newest first. The nightly run and Tonight's plan both
+    read this, so the plan says what the night does. A row with a verdict on the file that is there now is not one (H4). Those rows are left out
+    before the list is cut to 300, so a long run of newer rows with verdicts never hides an older row that still needs its check."""
+    rows = conn.execute(f"SELECT id, app, fid, label, path, check_code FROM finding WHERE resolved_at IS NULL AND check_code IN ({','.join('?' * len(VERIFY_CODES))}) AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC", VERIFY_CODES).fetchall()
+    return [r_ for r_ in rows if not kept_verdict(conn, r_[0], r_[4])][:300]
 def _verify_job(job):
-    t0 = time.time(); slow = False; _BUDGET.until = t0 + VERIFY_BUDGET_S   # #98: the whole check, every clip and every engine, shares one budget
+    t0 = time.time(); slow = False; ident = file_ident(job["path"]); _BUDGET.until = t0 + VERIFY_BUDGET_S   # #98: the whole check, every clip and every engine, shares one budget
     try:
         try: concl, det = verify_content(job["app"], job["fid"], job["path"], job["parent_id"], job["ep_ids"], arr_apps())
         except TooSlow: slow = True
@@ -4696,23 +4736,25 @@ def _verify_job(job):
         row = conn.execute("SELECT detail FROM finding WHERE id=?", (job["finding"],)).fetchone()
         base_detail = re.sub(r"^(\[(?:verified|check took too long) [^\]]*\]\s*(\|\|\s*)?)+", "", row[0]) if row else ""
         if slow:   # no verdict, no change of severity; the night tries again after a pause that grows each time (1, 3, then 7 days)
+            conn.execute("DELETE FROM verdict WHERE finding=?", (job["finding"],))   # H4: this check decided nothing, so no older verdict stands in for it
             conn.execute("UPDATE finding SET detail = ? WHERE id=? AND resolved_at IS NULL", (f"{VERIFY_SLOW_MARK} {datetime.datetime.now():%H:%M}] || {base_detail}", job["finding"]))
             record_action(conn, "on", "verify", job["app"], job["fid"], job["label"], f"content check by {job['actor']} ({(time.time()-t0):.0f}s)", f"FAILED {say_verify_slow()}")
             fix_failed(conn, "verify", job.get("path") or "", f"took over {VERIFY_BUDGET_S // 60} min"); conn.commit(); refresh_reports(conn)
             return "failed"
-        if not concl.startswith("ERROR"): fix_ok(conn, "verify", job.get("path") or "")
-        conn.execute("UPDATE finding SET detail = ? WHERE id=? AND resolved_at IS NULL", (f"[verified {datetime.datetime.now():%H:%M}: {concl}] || {base_detail}", job["finding"]))
+        t1 = time.time()
+        if concl.startswith(NO_VERDICT):   # H4: no answer about the file; nothing is kept, and the night waits 1, 3, then 7 days before it asks again
+            conn.execute("DELETE FROM verdict WHERE finding=?", (job["finding"],)); fix_failed(conn, "verify", job.get("path") or "", concl)
+        else:   # H4: a verdict, kept with the file it was made on: every audit puts it back on the row, and the night does not ask again until the file changes
+            fix_ok(conn, "verify", job.get("path") or "")
+            if ident: conn.execute("INSERT OR REPLACE INTO verdict(finding, path, size, mtime, concl, ts) VALUES(?,?,?,?,?,?)", (job["finding"], job["path"], ident[0], ident[1], concl, t1))
+        conn.execute("UPDATE finding SET detail = ? WHERE id=? AND resolved_at IS NULL", (f"[verified {datetime.datetime.fromtimestamp(t1):%H:%M}: {concl}] || {base_detail}", job["finding"]))
         record_action(conn, "on", "verify", job["app"], job["fid"], job["label"], f"content check by {job['actor']} ({(time.time()-t0):.0f}s)", f"{concl} | {det}"[:400])
-        chk = (conn.execute("SELECT check_code FROM finding WHERE id=?", (job["finding"],)).fetchone() or [""])[0]
+        chk, sev0 = conn.execute("SELECT check_code, severity FROM finding WHERE id=?", (job["finding"],)).fetchone() or ("", "")
         if chk in ("RUNTIME_LONG", "RUNTIME_SHORT") and (concl.startswith("CONTENT MATCHES") or concl.startswith("CONSISTENT with")):
             add_ignore_rule(f"{job['finding']}   # verified {chk} {job['label']} - right episode, just a different cut"); resolve_finding(conn, job["finding"])
             record_action(conn, "on", "auto-silence", job["app"], job["fid"], job["label"], f"{chk} verified as the right episode", "silenced - extended/alternate cut, nothing to fix")
-        elif concl.startswith(("MISLABELED", "MULTI-EPISODE", "DUPLICATE CONTENT")):
-            conn.execute("UPDATE finding SET severity='high' WHERE id=? AND resolved_at IS NULL", (job["finding"],))
-        elif chk == "TITLE_MISMATCH" and concl.startswith(("NOT A COPY", "CONTENT MATCHES", "CONSISTENT", "PROBABLY CORRECT")):
-            conn.execute("UPDATE finding SET severity='low' WHERE id=? AND resolved_at IS NULL", (job["finding"],))   # odd embedded title, right content
-        elif chk in ("RUNTIME_LONG", "RUNTIME_SHORT", "TITLE_MISMATCH"):
-            conn.execute("UPDATE finding SET severity=CASE WHEN severity='high' THEN 'medium' ELSE severity END WHERE id=? AND resolved_at IS NULL", (job["finding"],))
+        elif chk:   # the same rule the audit uses when it puts a kept verdict back
+            conn.execute("UPDATE finding SET severity=? WHERE id=? AND resolved_at IS NULL", (verdict_severity(chk, concl, sev0), job["finding"]))
         conn.commit(); refresh_reports(conn)
     finally: conn.close()
 FOLLOW_WAITS = (90, 240, 600)   # seconds before each look: Plex and the arrs take a minute or more to pick a file up

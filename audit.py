@@ -1117,7 +1117,8 @@ def sample_hash(path, chunk=4 << 20):
 def moved_with(dest, orig, logmap=None):
     """#B: the sidecars that went to the trash in the same move as `dest`, as [(place in the trash, place in the library)].
     Moves since #A are written in LOG.txt; for an older move: subtitle/info files beside it whose name continues its own (sidecar_names),
-    that nothing logged as moved on its own, stamped into the trash within two minutes of it. A sidecar itself comes back alone."""
+    that nothing logged as moved on its own, stamped into the trash within two minutes of it (moves back then set every file's time to the
+    time of the move; since H6 a move keeps the file's own times, so only the log ties a move's files together). A sidecar itself comes back alone."""
     logmap = trash_log() if logmap is None else logmap; e = logmap.get(dest)
     if e and e["move"]:
         if e["main"]: return []
@@ -1814,9 +1815,7 @@ def _quarantine(conn, path, why, kind, sidecars):
             except OSError as e:
                 if n == base: raise
                 log(f"trash: {n} stays where it is ({e!r})"); continue
-            try: os.utime(dst, None)                       # stamp the quarantine time; purge must never see the original mtime
-            except OSError: pass
-            moved.append(n)
+            moved.append(n)   # H6: the file keeps its own times (a hard link shares them with a seeding torrent); when it was moved is in LOG.txt and the date folder
         ts = datetime.datetime.now().isoformat(timespec='seconds')
         with open(os.path.join(TRASH_DIR, "LOG.txt"), "a", encoding="utf-8", errors="surrogateescape") as f:
             f.write("".join(_trash_log_line(ts, why, os.path.join(d, n), os.path.join(place, n), move, None if n == base else dest) for n in moved))

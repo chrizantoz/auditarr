@@ -542,16 +542,16 @@ def rows16(name): return sorted((t for t in audit.trash_list() if t["name"] == n
 # re-grab of a replacement with the same name), and the automatic restore then brought back the replacement: the true original was gone.
 try:
     back = trash16()
-    p = put16("media/tv/Show/Season 01/Show - S01E01.mkv", "ORIGINAL"); t0 = time.time()
+    p = put16("media/tv/Show/Season 01/Show - S01E01.mkv", "ORIGINAL"); m1 = time.time() - 9 * 86400; os.utime(p, (m1, m1))
     d1, _ = audit.quarantine(conn, p, "ui fixheader by test", "regrab", sidecars=False)
-    open(p, "w").write("AFTER THE FIRST FIX"); d2, _ = audit.quarantine(conn, p, "ui fixtag mp4 remux by test", "regrab", sidecars=False)
+    open(p, "w").write("AFTER THE FIRST FIX"); m2 = time.time() - 3600; os.utime(p, (m2, m2)); d2, _ = audit.quarantine(conn, p, "ui fixtag mp4 remux by test", "regrab", sidecars=False)
     r_ = rows16("Show - S01E01.mkv")
     check("A: two moves of one file on one day keep both versions in the trash", d1 != d2 and sorted(open(x).read() for x in (d1, d2)) == ["AFTER THE FIRST FIX", "ORIGINAL"], (d1, d2))
     check("A: the Trash tab lists both, each with its own reason and the library path", len(r_) == 2 and {x["why"] for x in r_} == {"ui fixheader by test", "ui fixtag mp4 remux by test"} and all(x["original"] == p for x in r_), r_)
     day_ = datetime.date.today().isoformat()
     check("A: the first move keeps the usual place, the second goes into a numbered folder under the same date",
           d1 == os.path.join(TRASH16, "regrab", day_, "media/tv/Show/Season 01/Show - S01E01.mkv") and d2 == os.path.join(TRASH16, "regrab", day_, "+2", "media/tv/Show/Season 01/Show - S01E01.mkv"), (d1, d2))
-    check("A: both carry the time they were moved, not the file's own time", all(abs(os.stat(x).st_mtime - t0) < 60 for x in (d1, d2)))
+    check("A: both keep the file's own time, not the time they were moved (H6)", [os.stat(x).st_mtime for x in (d1, d2)] == [m1, m2], [os.stat(x).st_mtime for x in (d1, d2)])
     os.remove(os.path.join(TRASH16, "LOG.txt"))
     check("A: without the log, the library path of the numbered copy is still read from its place", [x["original"] for x in rows16("Show - S01E01.mkv")] == [p, p], rows16("Show - S01E01.mkv"))
     # purge still goes by the date folder, numbered folders included
@@ -699,6 +699,42 @@ try:
     back()
 except Exception as e:
     import traceback; traceback.print_exc(); check("J: leftover case runs", False, repr(e))
+
+# H6 (2026-12-16): a move to the trash set the moved file's time to 'now'. A library file is often a hard link of a torrent download: one file
+# with two names, so the seeding copy's time changed too (a torrent client may then re-check or re-download it). The file keeps its own times
+# now; when it went to the trash is read from the log and its date folder, so the Trash tab, purge and Put back work as before.
+try:
+    back = trash16(); hdir6 = "media/tv/Linked/Season 01"
+    v6 = put16(f"{hdir6}/Linked - S01E01.mkv", "SEEDING"); s6 = put16(f"{hdir6}/Linked - S01E01.en.srt", "SUBS")
+    seed6 = os.path.join(MEDIA16, "torrents", "Linked.S01E01.mkv"); os.makedirs(os.path.dirname(seed6)); os.link(v6, seed6)   # the torrent client's name for the same file
+    vt6 = (1_700_000_000_123_456_789, 1_700_000_100_987_654_321); st6 = (1_765_000_000_111_111_111, 1_765_000_000_222_222_222)   # a month-old video, a newer subtitle (atime, mtime in ns)
+    os.utime(v6, ns=vt6); os.utime(s6, ns=st6)
+    def times6(p_): st_ = os.stat(p_); return (st_.st_atime_ns, st_.st_mtime_ns)
+    d6, m6 = audit.quarantine(conn, v6, "ui regrab by test", "regrab")
+    sd6 = os.path.join(os.path.dirname(d6), os.path.basename(s6))
+    check("H6: the seeding copy keeps its times when its library name goes to the trash", times6(seed6) == vt6, (times6(seed6), vt6))
+    check("H6: in the trash, the file and its subtitle keep their own times, and the file is still the torrent's (same file, two names)",
+          m6 == [os.path.basename(v6), os.path.basename(s6)] and times6(d6) == vt6 and times6(sd6) == st6 and os.stat(d6).st_ino == os.stat(seed6).st_ino, (m6, times6(d6), times6(sd6)))
+    r6 = rows16(os.path.basename(v6)); today6 = datetime.date.today()
+    check("H6: the Trash tab still knows when it was moved and when it is purged", len(r6) == 1 and r6[0]["quarantined"][:10] == today6.isoformat() and r6[0]["day"] == today6.isoformat()
+          and r6[0]["purge_on"] == (today6 + datetime.timedelta(days=audit.TRASH_KEEP["regrab"])).isoformat(), r6)
+    check("H6: a month-old file moved today is not purged early (purge goes by the day it was moved)", audit.purge_trash(conn) == 0 and os.path.exists(d6) and os.path.exists(sd6))
+    c6_, o6_ = audit.ui_restore(conn, {"dest": d6}, "test")
+    check("H6: Put back brings the file back with exactly its own times, still the torrent's file", c6_ == 200 and times6(v6) == vt6 and times6(seed6) == vt6 and os.stat(v6).st_ino == os.stat(seed6).st_ino, (c6_, o6_, times6(v6)))
+    check("H6: the subtitle comes back with it (the log ties them together, not their times), with its own time", times6(s6) == st6 and open(s6).read() == "SUBS", times6(s6) if os.path.exists(s6) else "missing")
+    # the trash on another disk: the file is copied, then its library name removed; the copy keeps the times, the torrent's file is left alone
+    real_rename6 = os.rename
+    def other_disk6(a_, b_):
+        if os.path.realpath(str(b_)).startswith(os.path.realpath(TRASH16) + os.sep): raise OSError(18, "Invalid cross-device link")
+        return real_rename6(a_, b_)
+    os.rename = other_disk6
+    try: d6b, _ = audit.quarantine(conn, v6, "ui regrab by test", "regrab", sidecars=False)
+    finally: os.rename = real_rename6
+    check("H6: moved to a trash on another disk, the copy keeps the time and the seeding copy is untouched",   # modified time only: the copy reads the file, which may update its last-read time, as any reader does
+          times6(d6b)[1] == vt6[1] and times6(seed6)[1] == vt6[1] and open(seed6).read() == "SEEDING" and not os.path.exists(v6) and os.stat(d6b).st_ino != os.stat(seed6).st_ino, (times6(d6b), times6(seed6)))
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("H6: trash time case runs", False, repr(e))
 
 conn.close(); failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

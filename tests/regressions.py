@@ -253,7 +253,7 @@ try:
     src6 = open(os.path.join(ROOT, "audit.py")).read()
     check("back-off: every nightly fix uses it (time bar, subtitle labels, default tracks, AI subtitles, duplicates)",
           all(f'fix_wait(conn, "{k}"' in src6 and f'fix_failed(conn, "{k}"' in src6 for k in ("fixheader", "subtag", "fixdefaults", "whisper", "dedupe")))
-    check("back-off: the nightly time-bar repair skips waiting files instead of taking the 10 oldest every night", 'if not fix_wait(conn, "fixheader", r_[1] or "")][:10]' in src6)
+    check("back-off: the nightly time-bar repair skips waiting files instead of taking the 10 oldest every night", 'if not fix_wait(conn, "fixheader", r_[1] or "")]' in src6 and "return [r_ for r_ in rows if r_ not in same][:10]" in src6)
     for _ in range(3): audit.fix_failed(c6, "fixheader", P6, "mkvmerge: broken", now=T + 60 * 86400)
     nd = [n for n in audit.today_summary(c6).get("needs", []) if n.get("check") == "GAVEUP"]
     check("back-off: Today says how many files the night gave up on, names one, and says it retries once the file changes", nd and nd[0]["title"].startswith("1 file(s): the night gave up after 3") and "Show - S01E01.mkv" in nd[0]["why"] and "once the file changes" in nd[0]["why"], nd)

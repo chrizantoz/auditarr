@@ -18,6 +18,7 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
     if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
     if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media" }));
     if (u.includes("api/hooks") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "hooks.json"))) return body(fs.readFileSync(path.join(dataDir, "hooks.json"), "utf8"));   // edge worlds that bring their own hook status
+    if (u.includes("api/about") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "about.json"))) return body(fs.readFileSync(path.join(dataDir, "about.json"), "utf8"));   // edge worlds that bring their own About answer
     if (u.includes("api/run")) return body("{}"); return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
   };
   w.setInterval = () => 0; // no background polling in the test
@@ -186,6 +187,12 @@ async function edgeChecks(S) {
     check("arrgap: real strays elsewhere still get a bulk Move to trash", seen.trash > 0, seen.trash + " bulk trash buttons");
     check("arrgap: the listed folder gets a bulk Rescan the folder", seen.rescan > 0, seen.rescan + " bulk rescan buttons");
     check("arrgap: every such row offers Rescan the folder", [...gapIds].every(id => !!$(`#findings button[data-act=arrrescan][data-id="${id}"]`)));
+  }
+  if (EDGE === "logkinds") {   // #61: About lists last night's log errors by kind, a kind not seen before marked new
+    $("nav button[data-tab=about]").click(); await sleep(200); const li = $$("#log-kinds li").map(x => x.textContent);
+    check("logkinds: About lists each kind of log error once with its count", li.length === 2 && /track prefs failed/.test(li[0]) && /1 time$/.test(li[0]) && /database is locked/.test(li[1]) && /2 times$/.test(li[1]), li.join(" | "));
+    check("logkinds: only the kind not seen in the runs before is marked new", /^new · /.test(li[0]) && !/new/.test(li[1]), li.join(" | "));
+    $("nav button[data-tab=findings]").click(); await sleep(50);
   }
   if (EDGE === "orphanskip") {   // #97: skip a folder of your own instead of switching the check for unknown files off everywhere
     $$(".sev").forEach(c => { c.checked = true; }); const ANIME = "/data/media/tv/Anime", walked = f => f.app === "disk" && ["ORPHAN_FILE", "DUPLICATE_VIDEO"].includes(f.check);

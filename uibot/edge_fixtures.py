@@ -173,4 +173,9 @@ g["state"]["orphan_skip"] = {"scan": True, "folders": ["/data/media/tv/Downloads
 g["settings"]["items"] = g["settings"]["items"] + [{"name": "ORPHAN_SKIP", "kind": "paths", "default": "", "env": None, "saved": "/data/media/tv/Downloads,/srv/elsewhere", "value": "/data/media/tv/Downloads,/srv/elsewhere",
                                                     "source": "saved in UI", "help": "folders the check for unknown files leaves alone", "notes": ["/srv/elsewhere: This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."]}]
 write("orphanskip", g)
+# logkinds (#61): last night's log had two kinds of error, one of them never seen in the 7 runs before
+lk = copy.deepcopy(base); lk["about"] = json.load(open(os.path.join(SRC, "about.json")))
+lk["about"]["log_kinds"] = [{"kind": "track prefs failed: PermissionError(#, '…')", "label": "track prefs failed", "n": 1, "new": True, "sample": "track prefs failed: PermissionError(13, 'Permission denied')"},
+                            {"kind": "subsync auto-search: OperationalError('database is locked')", "label": "subsync auto-search", "n": 2, "new": False, "sample": "subsync auto-search: OperationalError('database is locked')"}]
+write("logkinds", lk)
 print("edge fixtures:", ", ".join(sorted(os.listdir(DST))))

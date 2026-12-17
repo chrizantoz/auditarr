@@ -626,7 +626,7 @@ def plain_sentence(code, sev, label, detail, app=None):
     if code == "DV_PROFILE7": return "Dolby Vision dual layer: plays, most players just fall back to HDR10."
     return d[:160]
 def canon_set(codes): return {canon(c) for c in codes if c and canon(c) not in ("", "zxx")}
-def log(*a): print(datetime.datetime.now().strftime("%H:%M:%S"), *a, flush=True)
+def log(*a): print(datetime.datetime.now().strftime("%H:%M:%S"), *a, flush=True); count_log_line(a)
 ERRORS = []   # Q25: last 50 unexpected errors in memory (time, where, text, traceback); the full record is REPORT_DIR/errors.log
 def note_error(*a, where=None):
     """Like log(), but when called inside an except block the full traceback is kept: appended to errors.log and to the About tab's Recent errors.
@@ -667,6 +667,64 @@ def errors_recent(hours=24, limit=20):
     cut = time.time() - hours * 3600
     out = [e for e in out if e["ts"] >= cut]; out.sort(key=lambda e: -e["ts"])
     return [dict(e, when=datetime.datetime.fromtimestamp(e["ts"]).isoformat(timespec="seconds")) for e in out[:limit]]
+
+# #61: every run counts its own error and warning lines by kind, so a kind never seen before stands out (About + the morning message)
+LOG_KINDS = {"run": None, "kinds": {}}   # run = start time of the run whose window is open (it stays open until the next run starts, so the jobs a run queued count for it)
+LOG_KINDS_LOCK = threading.Lock(); LOG_KINDS_MAX = 40; LOG_KINDS_FULL = "other kinds (the list for this run is full)"
+_ERRLINE = re.compile(r"(?i:\b(?:errors?|failed|failure|warnings?|traceback)\b)|[a-z](?:Error|Exception|Warning)\b")
+_NOT_ERR = re.compile(r"(?i)\b(?:0|no) (?:errors?|failed|failures?|warnings?)\b")
+def log_kind(text):
+    """The kind of a log line: the message with links, paths, quoted text, numbers, ids and names (runs of Capitalised words) taken out,
+    so the same error on 40 files is one kind."""
+    s = str(text)[:400]
+    s = re.sub(r"\b[A-Za-z][A-Za-z0-9+.-]{0,15}://\S+", "<link>", s)   # bounded scheme: linear on any line
+    s = re.sub(r"(?:[A-Za-z]:)?[\\/][^\n'\":;<>]*[\\/](?:[^\n'\":;<>\\/]*?\.[A-Za-z0-9]{2,4}\b|[^\s'\":;,()\[\]<>]*)", "<path>", s)   # up to the last slash and the file's extension, so names with spaces go too
+    s = re.sub(r"'[^']*'|\"[^\"]*\"", lambda m: m.group(0) if re.fullmatch(r".[a-z][^\d<]{0,38}.", m.group(0)) else "'…'", s)   # short plain words stay ('database is locked'), names and numbers go
+    s = re.sub(r"\b(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}\b", "#", s)   # hashes and ids
+    s = re.sub(r"\d+(?:\.\d+)?", "#", s)
+    s = re.sub(r"(?<![\w(])[A-Z][a-z']+(?:[ .,&-]+[A-Z][a-z']+)+", "…", s)
+    return re.sub(r"\s+", " ", s).strip()[:120]
+def count_log_line(parts):
+    """Called by log() for every line: an error or warning line adds one to its kind in the open run's window. Never raises, never logs."""
+    try:
+        if LOG_KINDS["run"] is None: return
+        text = " ".join(str(x) for x in parts)[:2000]
+        if not _ERRLINE.search(_NOT_ERR.sub("", text)): return
+        k = log_kind(text)
+        with LOG_KINDS_LOCK:
+            ks = LOG_KINDS["kinds"]
+            if k not in ks and len(ks) >= LOG_KINDS_MAX: k = LOG_KINDS_FULL
+            e = ks.setdefault(k, {"n": 0, "sample": text[:200]}); e["n"] += 1
+    except Exception: pass
+def log_kinds_begin(conn, started):
+    """At a run's start: the previous run's window closes (its row gets the final count) and a new one opens. Never breaks the run."""
+    try:
+        with LOG_KINDS_LOCK: prev, kinds = LOG_KINDS["run"], LOG_KINDS["kinds"]; LOG_KINDS.update(run=started, kinds={})
+        row = conn.execute("SELECT rowid, extra FROM run WHERE started=?", (prev,)).fetchone() if prev is not None else None
+        if row:
+            ex = json.loads(row[1] or "{}"); ex["log_kinds"] = kinds
+            conn.execute("UPDATE run SET extra=? WHERE rowid=?", (json.dumps(ex), row[0])); conn.commit()
+    except Exception: pass
+def log_kinds_snapshot():
+    try:
+        with LOG_KINDS_LOCK: return {k: dict(v) for k, v in LOG_KINDS["kinds"].items()}
+    except Exception: return {}
+def log_kinds_view(conn):
+    """The last run's error and warning lines by kind, new ones first. new = not seen in the 7 runs before. [] when there were none."""
+    try:
+        rows = [(r[0], json.loads(r[1] or "{}")) for r in conn.execute("SELECT started, extra FROM run ORDER BY started DESC LIMIT 8")]
+        if not rows: return []
+        last = log_kinds_snapshot() if LOG_KINDS["run"] == rows[0][0] else (rows[0][1].get("log_kinds") or {})
+        before = {k for _, ex in rows[1:] for k in (ex.get("log_kinds") or {})}
+        out = [dict(kind=k, label=(k.split(": ")[0] if ": " in k else k)[:60], n=int(v.get("n") or 0), new=k not in before and k != LOG_KINDS_FULL, sample=str(v.get("sample") or "")[:200]) for k, v in last.items()]
+        return sorted(out, key=lambda x: (not x["new"], -x["n"], x["kind"]))[:20]
+    except Exception: return []
+def log_kinds_line(kinds):
+    """One line for the morning message, only when last night had a kind of error the 7 runs before did not."""
+    try: new = [k for k in kinds if k.get("new")]
+    except Exception: return ""
+    if not new: return ""
+    return f"{len(new)} new kind{'s' if len(new) != 1 else ''} of error last night: " + "; ".join(f"{k['label']} ({k['n']} time{'s' if k['n'] != 1 else ''})" for k in new[:3]) + (f"; and {len(new) - 3} more (About)" if len(new) > 3 else "")
 
 PROGRESS = {"phase": "idle", "detail": "", "done": 0, "total": 0, "started": None, "updated": None, "recent": [], "actions": []}
 def progress(phase=None, detail=None, done=None, total=None, recent=None, action=None):
@@ -2460,6 +2518,7 @@ def ntfy(title, body, priority="default", tags="clapper", click=None):
 # ---------- one run ----------
 def run_once():
     started = time.time(); os.makedirs(CONFIG_DIR, exist_ok=True); conn = db(); load_settings(conn)
+    log_kinds_begin(conn, started)   # #61: this run's error/warning lines are counted by kind from here
     log(f"run start (ARR_RESCAN={cfg('ARR_RESCAN',ARR_RESCAN)} DEDUPE={cfg('DEDUPE',DEDUPE)} REMEDIATE={cfg('REMEDIATE',REMEDIATE)} PAPERCLIP={cfg('PAPERCLIP',PAPERCLIP)} PLEX={setting('PLEX_CHECK')}/{setting('PLEX_REFRESH')} overrides={OVR} saved={SETTINGS})")
     PROGRESS["actions"] = []; PROGRESS["recent"] = []; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
     apps = arr_apps(); items, roots = collect(apps); remember_roots(conn, apps, roots)   # #97: Setup and Settings say when a skipped folder lies outside them
@@ -2594,7 +2653,7 @@ def run_once():
     by_sev = {s: n for s, n in conn.execute("SELECT severity, count(*) FROM finding WHERE resolved_at IS NULL GROUP BY severity")}
     t_files, t_bytes = trash_stats()
     extra = dict(by_severity=by_sev, rescans=rescans, dedupes=dedupes, regrabs=regrabs, purged=purged, plex_refreshed=plex_refreshed, trash_gb=round(t_bytes / 1e9, 1), duration_s=round(finished - started),
-                 modes=dict(DEDUPE=cfg("DEDUPE", DEDUPE), REMEDIATE=cfg("REMEDIATE", REMEDIATE)))
+                 modes=dict(DEDUPE=cfg("DEDUPE", DEDUPE), REMEDIATE=cfg("REMEDIATE", REMEDIATE)), log_kinds=log_kinds_snapshot())
     conn.execute("INSERT INTO run(started,finished,files,probed,active,new,resolved,extra) VALUES(?,?,?,?,?,?,?,?)", (started, finished, len(items), probed, active, len(new), resolved, json.dumps(extra))); conn.commit()
     info = dict(started=datetime.datetime.fromtimestamp(started).isoformat(timespec="seconds"), finished=datetime.datetime.fromtimestamp(finished).isoformat(timespec="seconds"),
                 files=len(items), probed=probed, active=active, new=len(new), resolved=resolved, rescans=rescans, dedupes=dedupes, regrabs=regrabs, purged=purged, paperclip_issue=issue, duration_s=round(finished - started),
@@ -2622,7 +2681,7 @@ def run_once():
     if SCHEDULED_RUN.get("flag"):
         SCHEDULED_RUN["flag"] = False
         try:
-            t_ = today_summary(conn, started - 26 * 3600); dd_ = dedupearr_digest(); body_ = digest_join(digest_text(t_), dd_) + f"\n{REPORT_URL.rsplit('/', 1)[0]}/"
+            t_ = today_summary(conn, started - 26 * 3600); t_["log_line"] = log_kinds_line(log_kinds_view(conn)); dd_ = dedupearr_digest(); body_ = digest_join(digest_text(t_), dd_) + f"\n{REPORT_URL.rsplit('/', 1)[0]}/"
             ntfy(f"Auditarr daily: {len(t_['needs'])} need you · {sum(t_['did'].values())} fixes overnight" + (f" · {dd_['reclaim_h']} to get back" if dd_ and dd_["reclaim_h"] else ""), body_,
                  "high" if any(x["sev"] in ("high", "critical") for x in t_["needs"]) or (dd_ and dd_["high"]) else "default")
         except Exception as e: log("digest:", repr(e))
@@ -5061,6 +5120,7 @@ def digest_text(t):
     lines.append("Night did: " + (", ".join(f"{v} {k}" for k, v in sorted(t["did"].items(), key=lambda kv: -kv[1])) or "nothing to do"))
     if t["regrab_outcomes"]: lines.append("Re-grab results: " + ", ".join(f"{v} {k}" for k, v in t["regrab_outcomes"].items()))
     if t["errors"]: lines.append("Errors: " + "; ".join(t["errors"][:3]))
+    if t.get("log_line"): lines.append(t["log_line"])
     if t.get("scores"): lines.append("Library health: " + " · ".join(f"{k} {v['score']:g}" for k, v in sorted(t["scores"].items())))
     lines.append(f"Findings: {t['active']} active ({t['new']} new, {t['resolved']} resolved) · trash {t['trash'].get('files', 0)} files / {t['trash'].get('gb', 0)} GB")
     return "\n".join(lines)
@@ -5188,8 +5248,9 @@ def about_info(fetch=False, refresh=False, conn=None):
     """Settings → About: what is running, where, for how long, library totals, health messages, links, and whether a newer release exists."""
     import platform, shutil
     lr = latest_release(fetch, refresh); cur, new = _vtuple(APP_VERSION), _vtuple(lr["tag"])
-    c_ = conn or db(); stats = {}; skip_ = dict(scan=ORPHAN_SCAN, folders=list(ORPHAN_SKIP), notes={}, left_out=[])
+    c_ = conn or db(); stats = {}; lk_ = []; skip_ = dict(scan=ORPHAN_SCAN, folders=list(ORPHAN_SKIP), notes={}, left_out=[])
     try:
+        lk_ = log_kinds_view(c_)   # #61: last night's error and warning lines by kind
         skip_ = orphan_skip_info(c_)   # #97: About says how many folders the check for unknown files leaves alone
         ri = last_run_info(c_); stats = dict(files=ri.get("files", 0), open_findings=c_.execute("SELECT count(*) FROM finding WHERE resolved_at IS NULL").fetchone()[0], runs=c_.execute("SELECT count(*) FROM run").fetchone()[0],
                                              actions=c_.execute("SELECT count(*) FROM action").fetchone()[0], last_run=ri.get("finished", ""))
@@ -5215,7 +5276,7 @@ def about_info(fetch=False, refresh=False, conn=None):
         if not shutil.which(t): msgs.append(dict(level="error", text=f"{t} is missing from the container - checks that need it are skipped", link=""))
     links = dict(forum="https://forums.unraid.net/topic/201247-support-auditarr-nightly-quality-control-for-your-sonarr-radarr-bazarr-plex-library/", demo="https://auditarr-demo.chrizantoz.com", docs=f"https://github.com/{APP_REPO}/blob/main/docs/USER-GUIDE.md", discussions=f"https://github.com/{APP_REPO}/discussions", issues=f"https://github.com/{APP_REPO}/issues",
                  source=f"https://github.com/{APP_REPO}", sponsors="https://github.com/sponsors/chrizantoz", kofi="https://ko-fi.com/chrizantoz")
-    return dict(version=APP_VERSION, stats=stats, orphan_skip=skip_, health=msgs, errors=errs, links=links, releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
+    return dict(version=APP_VERSION, stats=stats, orphan_skip=skip_, health=msgs, errors=errs, log_kinds=lk_, links=links, releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                 db_mb=round((os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0) / 1e6, 1), config_dir=CONFIG_DIR, media_dir="/data" if os.path.isdir("/data") else "", timezone=E("TZ", "UTC"),
                 uptime_s=int(time.time() - START_TS), tools={t: bool(shutil.which(t)) for t in ("ffmpeg", "ffprobe", "mkvpropedit", "mkvmerge")},
                 latest=dict(tag=lr["tag"], url=lr["url"], name=lr["name"], checked=datetime.datetime.fromtimestamp(lr["ts"]).isoformat(timespec="minutes") if lr["ts"] else "", error=lr["error"]),

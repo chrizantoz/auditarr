@@ -38,7 +38,7 @@ CLOSERS = {   # function -> why it may close rows
     "do_dedupe": "the night moves a duplicate to the trash and closes that row",
     "do_subtag": "the night labels untagged subtitles and closes that file's no-subtitles rows",
     "_t": "fix the time bar (night) closes the row of the file it fixed",
-    "whisper_rows": "AI subtitles landed: closes that file's no-subtitles rows",
+    "arrived": "the AI-subtitles job (its last inner helper): AI subtitles landed, or real ones arrived while it ran (H8): closes that file's no-subtitles rows",
     "_subsearch": "Bazarr found subtitles: closes that row",
     "_subsync_job": "the timing check found the subtitles in sync: closes its own row",
     "_verify_job": "the content check proved the file right: closes its own row",

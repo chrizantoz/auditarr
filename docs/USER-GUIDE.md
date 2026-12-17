@@ -141,6 +141,8 @@ Every section has a **?** button that explains it in a few sentences and links h
 
 **How do I know AI subtitles are working?** The header chip shows the current episode and percent. The Actions tab shows the queue under Background jobs and the result ("subtitle landed after 1.8 min") when it finishes.
 
+**What if Bazarr finds real subtitles while AI ones are being made?** The real ones win. Right before AI subtitles are written, Auditarr looks at the folder and at Bazarr's history. If subtitles arrived since the job was queued, it keeps them and adds no AI ones. If Bazarr's AI file lands on top of them anyway, the AI file goes to the trash and the real one is put back. Actions then says "subtitles arrived while the AI ones were being made".
+
 **A re-grab came back the same.** The tracker says "same defect". Two releases agree, so the finding drops to low and the re-grab button disappears. Ignore it, or block that release group in the arr.
 
 **How long before AI subtitles are made?** By default a file must sit without subtitles for 3 days (Settings → "days a no-subtitles finding must stay open"). Set it to 1 for the night after. For the same day, turn on the import hook (Setup step 3) and set "after a new download … this many minutes" to, say, 120: Bazarr gets two hours, then Whisper runs.

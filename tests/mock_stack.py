@@ -83,7 +83,8 @@ class Handler(BaseHTTPRequestHandler):
         if kind == "page":
             raw = b"<!DOCTYPE html><html><head><title>Sign in</title></head><body><form method=post><input name=username><input type=password name=password></form></body></html>"
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw); return
-        self.send_response(302); self.send_header("Location", "/signin/page/?rd=" + "/".join(parts[1:])); self.send_header("Content-Length", "0"); self.end_headers()
+        back = "/".join(parts[1:]).replace("\r", "").replace("\n", "")   # no line break can reach a header (code scanning alert 10)
+        self.send_response(302); self.send_header("Location", "/signin/page/?rd=" + back); self.send_header("Content-Length", "0"); self.end_headers()
     def _route(self, method):
         u = urlparse(self.path); q = parse_qs(u.query); parts = u.path.strip("/").split("/")
         if u.path == "/__calls": return self._send(200, self.server.calls)

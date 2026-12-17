@@ -42,7 +42,7 @@ a{color:var(--acc)}
 <main>
   <p class="eyebrow">Auditarr · github.com/chrizantoz/auditarr</p>
   <h1>How Auditarr works</h1>
-  <p class="lead">Every night it looks at every file in your Plex library through Sonarr, Radarr and Bazarr, finds what will not play right, fixes what is safe to fix, and tells you about the rest in plain words. Nothing is ever deleted; anything it moves can be put back with one click.</p>
+  <p class="lead">Every night it looks at every file in your Plex library through Sonarr, Radarr and Bazarr, finds what will not play right, fixes what is safe to fix, and tells you about the rest in plain words. Nothing is deleted outright: anything it moves waits in a trash folder and can be put back with one click.</p>
 
   <h2>The nightly loop</h2>
   <figure>
@@ -74,8 +74,8 @@ a{color:var(--acc)}
         <g stroke="none" text-anchor="middle">
           <text x="720" y="206" font-size="20" font-weight="600">1 · List</text><text x="720" y="236" fill="var(--mut)">every file the arrs know, plus strays on disk</text>
           <text x="720" y="330" font-size="20" font-weight="600">2 · Probe</text><text x="720" y="360" fill="var(--mut)">only new or changed files, cached by size and date</text>
-          <text x="720" y="454" font-size="20" font-weight="600">3 · Check</text><text x="720" y="484" fill="var(--mut)">about 30 checks, each finding gets a plain sentence</text>
-          <text x="720" y="578" font-size="20" font-weight="600">4 · Fix what is safe</text><text x="720" y="608" fill="var(--mut)">only the switches you turned On, all reversible</text>
+          <text x="720" y="454" font-size="20" font-weight="600">3 · Check</text><text x="720" y="484" fill="var(--mut)">more than 30 checks, each finding gets a plain sentence</text>
+          <text x="720" y="578" font-size="20" font-weight="600">4 · Fix what is safe</text><text x="720" y="608" fill="var(--mut)">only what its switches allow, all reversible</text>
           <text x="720" y="702" font-size="20" font-weight="600">5 · Report</text><text x="720" y="732" fill="var(--mut)">page, morning push, self-test, state backup</text>
         </g>
         <text x="1020" y="70" font-size="20" font-weight="600" stroke="none">What you get</text>
@@ -90,36 +90,38 @@ a{color:var(--acc)}
         <text x="700" y="852" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="16">A new download does not wait for the night: Sonarr and Radarr call Auditarr the moment a file lands, and it is checked within a minute.</text>
       </g>
     </svg>
-    <figcaption>The arrs say what the library should be, the files say what it is, and a finding is the gap between the two. Auditarr never scans your whole disk from scratch: it probes only what is new or changed, so a 10,000-file library takes about 25 minutes the first night and minutes after that.</figcaption>
+    <figcaption>The arrs say what the library should be, the files say what it is, and a finding is the gap between the two. Auditarr does not re-read every file each night: it probes only what is new or changed, so a 10,000-file library takes about 25 minutes the first night and minutes after that.</figcaption>
   </figure>
 
   <h2>What a finding is</h2>
   <p>One file (or one missing episode), one problem, one sentence that says what is wrong and what fixes it. The coloured word says how bad:</p>
   <div class="chips"><span class="chip c">won't play</span><span class="chip h">wrong</span><span class="chip m">waiting</span><span class="chip l">FYI</span></div>
   <div class="grid">
-    <div class="card"><b>Won't play</b><span>No audio or no video, a zero-byte or corrupt file, a sample instead of the episode.</span></div>
-    <div class="card"><b>Wrong</b><span>French audio on an English show, a Blu-ray tag on a 720p file, an episode that is really a different episode.</span></div>
+    <div class="card"><b>Won't play</b><span>No audio or no video, or an empty (zero-byte) file.</span></div>
+    <div class="card"><b>Wrong</b><span>French audio on an English show, a short sample instead of the episode, a file that will not open, an episode that is really a different episode.</span></div>
     <div class="card"><b>Waiting</b><span>No subtitles yet while Bazarr searches, a missing episode the indexers have not found, a duplicate copy.</span></div>
-    <div class="card"><b>FYI</b><span>10-bit, AV1 or Dolby Vision that one of <em>your</em> players cannot play directly; an extended cut; a harmless title mismatch.</span></div>
+    <div class="card"><b>FYI</b><span>AV1 or interlaced video that one of <em>your</em> players cannot play directly; an extended cut; a harmless title mismatch.</span></div>
   </div>
 
   <h2>Every button is reversible</h2>
   <figure>
     <svg viewBox="0 0 1400 560" role="img" aria-label="A file moved by Auditarr goes to a trash folder with a countdown; from there it can be put back with one click or, for re-downloads, replaced by the arr; only after the countdown is it purged.">
       <g font-size="16" fill="currentColor" stroke="currentColor">
-        <rect x="40" y="150" width="340" height="140" rx="14" fill="var(--panel)" stroke-width="1.6"/>
-        <text x="210" y="205" text-anchor="middle" font-size="20" font-weight="600" stroke="none">A file in your library</text>
-        <text x="210" y="238" text-anchor="middle" fill="var(--mut)" stroke="none">duplicate · bad copy · lying header</text>
-        <line x1="380" y1="220" x2="518" y2="220" stroke-width="1.6" marker-end="url(#a1)"/>
-        <text x="449" y="196" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="15">Move to trash · Re-download</text>
-        <text x="449" y="250" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="15">Fix header · Fix sync</text>
+        <rect x="40" y="150" width="290" height="140" rx="14" fill="var(--panel)" stroke-width="1.6"/>
+        <text x="185" y="205" text-anchor="middle" font-size="20" font-weight="600" stroke="none">A file in your library</text>
+        <text x="185" y="238" text-anchor="middle" fill="var(--mut)" stroke="none">duplicate · bad copy · wrong length</text>
+        <line x1="330" y1="220" x2="518" y2="220" stroke-width="1.6" marker-end="url(#a1)"/>
+        <text x="424" y="180" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="14">Move to trash</text>
+        <text x="424" y="202" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="14">Download a better copy</text>
+        <text x="424" y="246" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="14">Fix the time bar</text>
+        <text x="424" y="268" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="14">Fix audio delay</text>
         <rect x="520" y="90" width="380" height="260" rx="16" fill="var(--acc-soft)" stroke="var(--acc)" stroke-width="2.2"/>
         <text x="710" y="136" text-anchor="middle" font-size="22" font-weight="600" fill="var(--acc)" stroke="none">.media-audit-trash</text>
         <text x="710" y="166" text-anchor="middle" fill="var(--mut)" stroke="none">on the same disk · no copy · instant</text>
         <g fill="var(--panel)" stroke="var(--acc)" stroke-width="1.4"><rect x="548" y="196" width="324" height="52" rx="10"/><rect x="548" y="264" width="324" height="52" rx="10"/></g>
         <text x="710" y="229" text-anchor="middle" stroke="none">duplicates 3 days · re-downloads 14 days</text>
         <text x="710" y="297" text-anchor="middle" stroke="none">archives 30 days · countdown on the Trash tab</text>
-        <path d="M520 320 C420 420, 300 420, 210 292" fill="none" stroke="var(--acc)" stroke-width="1.8" marker-end="url(#a2)"/>
+        <path d="M520 320 C420 420, 280 420, 185 292" fill="none" stroke="var(--acc)" stroke-width="1.8" marker-end="url(#a2)"/>
         <text x="330" y="438" text-anchor="middle" fill="var(--acc)" stroke="none" font-size="16" font-weight="600">Undo · one click, any time before the countdown ends</text>
         <line x1="900" y1="150" x2="1038" y2="150" stroke-width="1.6" marker-end="url(#a1)"/>
         <text x="969" y="128" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="15">countdown over</text>
@@ -133,7 +135,7 @@ a{color:var(--acc)}
         <text x="700" y="520" text-anchor="middle" fill="var(--mut)" stroke="none" font-size="16">A re-download that comes back with the same defect twice is treated as "that is how the show is", not as a broken file.</text>
       </g>
     </svg>
-    <figcaption>Nothing is deleted outright. Moves go to a trash folder on the same disk with a countdown, repairs are lossless remuxes that keep the original in the trash, and re-downloads are watched: if nothing better arrives, the original is put back automatically.</figcaption>
+    <figcaption>Nothing is deleted outright. Moves go to a trash folder on the same disk with a countdown, repairs are lossless remuxes that keep the original in the trash, and re-downloads are watched: if no new copy arrives within a few days (4 by default), the original is put back automatically.</figcaption>
   </figure>
 
   <h2>What it does on its own</h2>
@@ -156,18 +158,18 @@ a{color:var(--acc)}
         <text x="64" y="316" stroke="none" font-size="18">"download a better copy of 3 · make AI subtitles for 10 · fix the time bar of 2"</text>
       </g>
     </svg>
-    <figcaption>Out of the box every switch that removes a file is Off. You turn things On one at a time, watch Only report for a few nights if you like, and the plan is always visible before the night runs it.</figcaption>
+    <figcaption>Out of the box the two switches that take a file out of your library (duplicates and re-downloads) are Off. Most others, such as safe repairs, labels and AI subtitles, are On. Set any of them to Only report for a few nights if you like. The plan is always visible before the night runs it.</figcaption>
   </figure>
 
   <h2>Where it runs</h2>
   <div class="grid">
-    <div class="card"><b>One container</b><span>Docker on Unraid or compose. Needs the arr addresses and keys (Setup page), and the media folder mounted at the same path the arrs use.</span></div>
-    <div class="card"><b>Its own database</b><span>SQLite in the config folder: findings, actions, history, settings. Backed up nightly; a weekly drill boots the backup to prove it restores.</span></div>
-    <div class="card"><b>Tested like it matters</b><span>Synthetic media with known defects, a fake arr stack, a browser bot clicking the real buttons, chaos and slow-service drills, all in CI.</span></div>
+    <div class="card"><b>One container</b><span>Docker on Unraid (Apps tab, search <em>Auditarr</em>) or compose. Needs the arr addresses and keys (Setup page), and the media folder mounted at the same path the arrs use.</span></div>
+    <div class="card"><b>Its own database</b><span>SQLite in the config folder: findings, actions, history, settings. Backed up every night, and each backup is checked.</span></div>
+    <div class="card"><b>Tested like it matters</b><span>Synthetic media with known defects, a fake arr stack, a browser bot clicking the real buttons, chaos drills, all in CI.</span></div>
     <div class="card"><b>Safe by construction</b><span>A read-only mode for staging, a write ledger, an import hook with its own token, optional sign-in with a read-only account for the family.</span></div>
   </div>
 
-  <p class="foot">Source, user guide and demo: <a href="https://github.com/chrizantoz/auditarr" target="_blank" rel="noopener">github.com/chrizantoz/auditarr</a> · <a href="https://chrizantoz.github.io/auditarr/" target="_blank" rel="noopener">live demo</a>. GPL-3.0.</p>
+  <p class="foot">Source, user guide and demo: <a href="https://github.com/chrizantoz/auditarr" target="_blank" rel="noopener">github.com/chrizantoz/auditarr</a> · <a href="https://chrizantoz.github.io/auditarr/" target="_blank" rel="noopener">demo with sample data</a>. GPL-3.0.</p>
 </main>
 </body>
 </html>

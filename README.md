@@ -18,7 +18,7 @@ It is deliberately small: one Python file, one HTML page, a local SQLite file fo
 
 ## 🚧 Status
 
-Beta (updated 2026-11-16). It works together with its companion [Dedupearr](https://github.com/chrizantoz/dedupearr): the two never change one file at the same moment, and one daily phone message covers both. Auditarr was built for one homelab (about 14,000 files across Sonarr, Radarr, Whisparr, Bazarr and Plex on Unraid) and then generalized: the Setup tab, the install docs and the test suites exist so that a second person can run it. Expect rough edges around setups that differ from that one (other players, other path layouts, no Plex). Issues with a copy of the Live tab's log lines are welcome.
+Beta. It works together with its companion [Dedupearr](https://github.com/chrizantoz/dedupearr): the two never change one file at the same moment, and one daily phone message covers both. Auditarr was built for one homelab (about 14,000 files across Sonarr, Radarr, Whisparr, Bazarr and Plex on Unraid) and then generalized: the Setup tab, the install docs and the test suites exist so that a second person can run it. Expect rough edges around setups that differ from that one (other players, other path layouts, no Plex). Issues with a copy of the Live tab's log lines are welcome.
 
 ## 🖼️ Screenshots
 
@@ -60,15 +60,17 @@ The full picture, with the automation switches and where it runs: **[How Auditar
 
 ### What it runs on
 
-Inside the container: Python 3.12 and its standard library, one Python package (`pyyaml`, to read Bazarr's config), `ffmpeg`/`ffprobe` and `mkvtoolnix`. No database server, no framework. The test bots need Node 20 with `jsdom`, `playwright`, `axe-core`, `pixelmatch` and `pngjs` (see `uibot/package.json`); none of that ships in the app image.
+Inside the container: Python 3.12 and its standard library, one Python package (`pyyaml`, to read Bazarr's config), `ffmpeg`/`ffprobe` and `mkvtoolnix`. No database server, no framework. The test bots need Node (CI uses 24) with `jsdom`, `playwright`, `axe-core`, `pixelmatch` and `pngjs` (see `uibot/package.json`); none of that ships in the app image.
 
 ## 🚀 Quick start (Docker)
 
-The short way: run the container with your media mounted, open the page, and follow the **Setup** tab. It asks for the Sonarr, Radarr, Bazarr and Plex addresses and API keys, tests each one, shows which media folders it can see, and starts the first audit.
+🟧 **On Unraid:** open the **Apps** tab, search **Auditarr** and press **Install**. The template fills in the port, the config folder and the media path. Then open the Web UI and follow the **Setup** tab.
+
+Everywhere else, the short way: run the container with your media mounted, open the page, and follow the **Setup** tab. It asks for the Sonarr, Radarr, Bazarr and Plex addresses and API keys, tests each one, shows which media folders it can see, and starts the first audit.
 
 ```bash
 docker run -d --name auditarr --restart unless-stopped -p 3091:3091 \
-  -e TZ=America/Winnipeg -v /path/to/appdata/auditarr:/config -v /path/to/media:/data/media \
+  -e TZ=America/New_York -v /path/to/appdata/auditarr:/config -v /path/to/media:/data/media \
   ghcr.io/chrizantoz/auditarr:latest
 ```
 
@@ -78,7 +80,7 @@ The mounts below are the hands-off alternative: keys are read from the apps' own
 
 ```bash
 docker run -d --name auditarr --restart unless-stopped -p 3091:3091 \
-  -e TZ=America/Winnipeg -e HOST_IP=192.168.1.10 -e RUN_AT=05:00 \
+  -e TZ=America/New_York -e HOST_IP=192.168.1.10 -e RUN_AT=05:00 \
   -v /path/to/appdata/auditarr:/config \
   -v /path/to/media:/data \
   -v /path/to/sonarr/config.xml:/arr/sonarr.xml:ro \
@@ -105,7 +107,7 @@ Out of the box the page is open to your local network (handy at home). On the **
 
 ## 🛡️ Is it safe? (yes — nothing is deleted outright)
 
-- **It starts cautious.** Every action that writes or deletes is a switch set to `off`, `dryrun` (show me what it *would* do, change nothing) or `on`. Out of the box, anything that removes a file is in dry-run. The switches: `ARR_RESCAN`, `DEDUPE`, `REMEDIATE` (deleting re-downloads also needs `REMEDIATE_CONFIRM=I_UNDERSTAND_FILES_WILL_BE_DELETED`), `SUBTAG`, `AUTO_FIXHEADER`, `AUTO_VERIFY`, `TRACK_PREFS`, `PLEX_REFRESH`. (`JOBS=off` lets a container note the jobs it *would* run without running them — used for the staging copy.)
+- **It starts cautious.** Every action that writes or deletes is a switch set to `off`, `dryrun` (show me what it *would* do, change nothing) or `on`. Out of the box, the two switches that take a file out of the library (`DEDUPE` and `REMEDIATE`) are `off`. The switches: `ARR_RESCAN`, `DEDUPE`, `REMEDIATE` (deleting re-downloads also needs `REMEDIATE_CONFIRM=I_UNDERSTAND_FILES_WILL_BE_DELETED`), `SUBTAG`, `AUTO_FIXHEADER`, `AUTO_VERIFY`, `TRACK_PREFS`, `PLEX_REFRESH`. (`JOBS=off` lets a container note the jobs it *would* run without running them — used for the staging copy.)
 - **Never two hands on one file.** If you also run [Dedupearr](https://github.com/chrizantoz/dedupearr), the two apps share a lock: while one changes a file, the other leaves it alone and says why. It lives in a `.fix-locks` folder beside the trash folder (`LOCK_DIR`; both apps must see the same folder).
 - **Nothing is deleted directly.** Files are moved to a Trash folder and only purged after a grace period: duplicates after 3 days (`TRASH_DAYS_DEDUPE`), re-downloads after 14 (`TRASH_DAYS`), archives after 30 (`TRASH_DAYS_ARCHIVE`). The **Trash tab restores anything with one click.**
 - **Repairs are lossless.** When it fixes a broken file header or audio that's out of sync, it rebuilds the file without re-encoding (a "remux") and verifies the new copy before the original is swapped out.
@@ -134,7 +136,7 @@ audit.py        the whole backend (checks, actions, scheduler, HTTP API)
 ui.html         the whole UI
 tests/          self-test, API smoke suites, diagnostics
 uibot/          headless UI bot + Dockerfile + fixtures
-docs/           Unraid template, deploy/staging script, homelab notes
+docs/           install, user and testing guides, Unraid template, deploy/staging script
 ```
 
 Built for a single homelab; shared as-is. Issues and ideas welcome.

@@ -183,6 +183,35 @@ if shutil.which("mkvmerge") and shutil.which("mkvpropedit"):
     conn.close()
 else: print("SKIP default tracks / seeding (no mkvtoolnix)")
 
+# ---- #104 (2026-12-16): a forced flag on a whole dialogue track. Release groups set it wrongly; the name, then the line count decide.
+check("is_signs: a track named 'Signs & Songs' is signs, whatever its flags", audit.is_signs({"tags": {"title": "Signs & Songs"}, "disposition": {"forced": 0}}))
+check("is_signs: forced flag + 'English (SDH)' name is dialogue", not audit.is_signs({"codec_name": "subrip", "tags": {"title": "English (SDH)"}, "disposition": {"forced": 1}}))
+check("is_signs: forced flag, 1059 lines in 69 min is dialogue", not audit.is_signs({"codec_name": "subrip", "tags": {"NUMBER_OF_FRAMES": "1059", "DURATION": "01:09:00.177000000"}, "disposition": {"forced": 1}}))
+check("is_signs: forced flag, 41 lines in 49 min is signs", audit.is_signs({"codec_name": "subrip", "tags": {"NUMBER_OF_FRAMES": "41", "DURATION": "00:49:19.998000000"}, "disposition": {"forced": 1}}))
+check("is_signs: forced flag and no line count is still signs", audit.is_signs({"codec_name": "subrip", "tags": {}, "disposition": {"forced": 1}}))
+check("is_signs: an image track (PGS) keeps its forced flag however many frames", audit.is_signs({"codec_name": "hdmv_pgs_subtitle", "tags": {"NUMBER_OF_FRAMES": "2000", "DURATION": "01:00:00.000"}, "disposition": {"forced": 1}}))
+if shutil.which("mkvmerge"):
+    import subprocess as _sp
+    def _ts(t): return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{int(t % 60):02d},{int(t * 1000 % 1000):03d}"
+    def _srt(name, lines, span):
+        f = os.path.join(TMP, name); step = span / lines
+        open(f, "w").write("".join(f"{i + 1}\n{_ts(i * step)} --> {_ts(i * step + 1)}\nline {i} of what they say\n\n" for i in range(lines))); return f
+    kor = _make(os.path.join(TMP, "kor-base.mkv"), alang="kor", seconds=360)   # 6 minutes: line counts only count from 5 minutes on
+    dense, sparse = _srt("dense.srt", 120, 350), _srt("sparse.srt", 6, 350)   # about 20 lines a minute (dialogue) / 1 a minute (signs)
+    def with_sub(name, srt_, title=None, forced=True):
+        out = os.path.join(MEDIA, name)
+        _sp.run(["mkvmerge", "-q", "-o", out, kor, "--language", "0:eng"] + (["--track-name", f"0:{title}"] if title else []) + ["--forced-display-flag", f"0:{'yes' if forced else 'no'}", srt_], check=True, capture_output=True)
+        return out
+    sdh = with_sub("alpha.show.s01e01.sdh-forced.mkv", dense, "English (SDH)")
+    tags0 = next((s_.get("tags") or {} for s_ in audit.ffprobe(sdh)[1]["streams"] if s_["codec_type"] == "subtitle"), {})
+    check("the probe keeps each subtitle track's line count and length", tags0.get("NUMBER_OF_FRAMES") == "120" and bool(tags0.get("DURATION")), tags0)
+    for what, path_, signs_only in (("forced flag + 'English (SDH)' name", sdh, False),
+                                    ("forced flag, no name, dialogue-dense", with_sub("alpha.show.s01e01.dense-forced.mkv", dense), False),
+                                    ("forced flag, no name, sparse", with_sub("alpha.show.s01e01.sparse-forced.mkv", sparse), True),
+                                    ("named 'Signs & Songs', dense, flag set", with_sub("alpha.show.s01e01.signs.mkv", dense, "Signs & Songs"), True),
+                                    ("named 'English (Forced)', no flag", with_sub("alpha.show.s01e01.forced-name.mkv", sparse, "English (Forced)", forced=False), True)):
+        c_ = codes(item(path_, orig="kor"))
+        check(f"Korean audio, {what} -> {'NO_SUBS (signs only)' if signs_only else 'counts as English subtitles'}", ("NO_SUBS" in c_) == signs_only, c_)
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed  ({TMP})")
 json.dump([dict(name=n, ok=o, info=i) for n, o, i in results], open(os.path.join(TMP, "synthetic.json"), "w"), indent=1)

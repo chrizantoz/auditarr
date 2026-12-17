@@ -23,6 +23,9 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("Remote-User believed from any address", "if not TRUST_PROXY_AUTH or not ip_in(ip, PROXY_NETS): return None", "if not TRUST_PROXY_AUTH: return None", "authz.py"),
     ("a read-only account starts runs from the address bar", '            if role_ == "viewer": return self._json(403, {"error": "this account can look but not change anything"})\n            actor_ =', "            actor_ =", "authz.py"),
     ("a content check has no time budget (#98)", "_BUDGET.until = t0 + VERIFY_BUDGET_S", "_BUDGET.until = None", "verify_budget.py"),
+    ("a content check's verdict is not kept, so the night checks the same file again (H4)", 'if ident: conn.execute("INSERT OR REPLACE INTO verdict', 'if False: conn.execute("INSERT OR REPLACE INTO verdict', "verify_once.py"),
+    ("a kept verdict outlives a changed file (H4)", "return (r[3], r[4]) if now_ and now_[0] == r[1] and abs(now_[1] - (r[2] or 0)) < 1 else None", "return (r[3], r[4])", "verify_once.py"),
+    ("the audit wipes the verdict off the row (H4)", "    detail, sev = with_verdict(conn, fidh, code, sev, path, detail)", "    pass", "verify_once.py"),
     ("a forced flag alone makes a dialogue track signs-only (#104)", "    if FULL_SUB_TITLE.search(title): return False\n    pm = sub_lines_per_min(st)", "    return True\n    pm = sub_lines_per_min(st)"),
     ("a skipped folder is walked anyway (#97)", "dirs[:] = [x for x in kept if os.path.join(d, x) not in skip]", "dirs[:] = kept"),   # synthetic_media.py: skipped folders
     ("a trash move resets the file's time, and a seeding hard link's with it (#109)", "            moved.append(n)   # H6:", "            os.utime(dst, None); moved.append(n)   # H6:", "regressions.py"),

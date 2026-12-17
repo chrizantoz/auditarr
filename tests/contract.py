@@ -20,6 +20,10 @@ mbtn = re.search(r"const BTN=\{(.*?)\};", ui, re.S); btn_keys = set(re.findall(r
 check("every row action has a plain button label", row_acts <= btn_keys | {"acceptlang"}, f"missing label: {sorted(row_acts - btn_keys)}")
 routes = set(re.findall(r'p == "(/api/\w+)"', py)); used = set("/" + u for u in re.findall(r"(?:post|fetch)\('(api/\w+)", ui))
 check("every API path the page calls exists", used <= routes, f"missing routes: {sorted(used - routes)}")
+# D (2026-12-16 review): the server takes a change only as application/json, so every change the page makes must go through post(), which sends it so
+SENDS_JSON = "fetch(url,{method:'POST',headers:{'Content-Type':'application/json'}"
+mpost = re.search(r"async function post\(url,body\)\{[^\n]*", ui); other = [f for f in re.findall(r"fetch\([^;]*", ui) if re.search(r"method\s*:\s*['\"](?:POST|PUT|PATCH|DELETE)", f, re.I) and not f.startswith(SENDS_JSON)]
+check("the page sends every change through post(), as application/json", mpost and SENDS_JSON in mpost.group(0) and not other and not re.search(r"<form[^>]*method=['\"]?post", ui, re.I), other or "post() lost its content type")
 # fixtures: the API shape the bots test against still carries what the page needs
 st = json.load(open(os.path.join(ROOT, "uibot", "fixtures", "state.json")))
 need = {"findings", "actions", "run", "by_severity", "health", "regrabs", "jobs", "progress", "trash"}
@@ -27,7 +31,7 @@ check("fixture state.json has every top-level key the page reads", need <= set(s
 fkeys = {"id", "app", "check", "severity", "title", "path", "detail", "first_seen", "library"}
 check("fixture findings carry the per-row fields", all(fkeys <= set(f) for f in st["findings"][:50]))
 # settings: every SETTABLE knob has a help sentence, every plain label in ui.html points at a real knob
-settable = set(re.findall(r'"([A-Z_]+)": \("(?:mode|int|num|csv|onoff|sev|window)"', py))
+settable = set(re.findall(r'"([A-Z_]+)": \("(?:mode|int|num|csv|onoff|sev|window|paths)"', py))
 mlbl = re.search(r"const LBL=\{(.*?)\};", ui, re.S); lbl_keys = set(re.findall(r"(\b[A-Z_]{3,}\b):", mlbl.group(1))) if mlbl else set()
 check("every plain settings label names a real setting", lbl_keys <= settable, f"unknown: {sorted(lbl_keys - settable)}")
 check("the common settings all have plain labels", {"REMEDIATE", "DEDUPE", "AUTO_WHISPER", "AUTO_ACCEPTLANG", "AUTO_FIXHEADER", "SUBTAG", "TRACK_PREFS", "PLEX_REFRESH"} <= lbl_keys)

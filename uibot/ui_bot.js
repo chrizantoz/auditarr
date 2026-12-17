@@ -17,9 +17,11 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
     if (u.includes("api/state")) { if (DEEP) await new Promise(r => setTimeout(r, 80)); return body(data.state); } if (u.includes("api/history")) return body(data.history);
     if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
     if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media" }));
+    if (u.includes("api/hooks") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "hooks.json"))) return body(fs.readFileSync(path.join(dataDir, "hooks.json"), "utf8"));   // edge worlds that bring their own hook status
     if (u.includes("api/run")) return body("{}"); return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
   };
   w.setInterval = () => 0; // no background polling in the test
+  w.localStorage.setItem("auditarr.tour", "1");   // U11: this page has already seen the guided first visit, like every returning visitor; tourPersona() below opens fresh pages of its own to test the tour
   w.HTMLElement.prototype.scrollIntoView = function () {}; w.scrollTo = () => {};   // jsdom has no layout; the live page scrolls on some clicks
 } });
 const w = dom.window, d = w.document, $ = s => d.querySelector(s), $$ = s => [...d.querySelectorAll(s)];
@@ -122,6 +124,12 @@ async function edgeChecks(S) {
     }
   }
   if (EDGE === "busy") {
+    check("busy: the header counts a job on hold as waiting, not running", /content checks: 1 running \(2m5s\), 1 waiting/.test(txt("#s-health")), txt("#s-health").slice(0, 200));   // #98
+    $("nav button[data-tab=actions]").click(); await sleep(100);
+    const jr = $$("#jobs tr").find(r => /S00E31/.test(r.textContent)), rr = $$("#jobs tr").find(r => /S00E30/.test(r.textContent));
+    check("busy: a job on hold shows 'waiting' and why, with no running timer", jr && /waiting/.test(jr.textContent) && /watching on Plex/.test(jr.textContent) && !/running/.test(jr.textContent) && !/\d+m\d+s/.test(jr.textContent), jr && jr.textContent);
+    check("busy: the running job keeps its timer", rr && /running/.test(rr.textContent) && /2m5s/.test(rr.textContent), rr && rr.textContent);
+    $("nav button[data-tab=findings]").click(); await sleep(100);
     $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "show"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
     const ids = S.findings.filter(f => /^busy/.test(f.id)).map(f => f.id), [run, marked, free] = ids;
     check("busy: a row the server is working on is not in the list, it is under Being fixed now", ids.length === 3 && !$(`#r-${run}`) && !!$(`#busyf #b-${run}`) && /making AI subtitles/.test(txt(`#b-${run}`)), txt("#busyf").slice(0, 200));   // fixed: the busy fixture writes exactly three rows (running, marked working, free)
@@ -134,6 +142,18 @@ async function edgeChecks(S) {
       check("busy: pressing yes moves the row to Being fixed now at once, before the server answers", !$(`#r-${free}`) && !!$(`#busyf #b-${free}`) && !posts.some(p => p.url.includes("api/act")), txt("#busyf").slice(0, 300));
       await sleep(400);
       check("busy: after the answer it stays there while the server reports the job", !$(`#r-${free}`) && /checking the subtitle timing/.test(txt(`#b-${free}`)) && /waiting its turn/.test(txt(`#b-${free}`)), txt("#busyf").slice(0, 300));
+    }
+  }
+  if (EDGE === "hookblocked") {   // 2026-12-16: the hook address led to a sign-in page; Setup said "connected" for 17 days while no import message arrived
+    $("nav button[data-tab=setup]").click(); await sleep(250); const hk = txt("#hooks");
+    check("hookblocked: each app says its messages do not arrive, not just 'connected'", ($("#hooks").innerHTML.match(/connected, but nothing arrives/g) || []).length === 2 && !/chip low">connected</.test($("#hooks").innerHTML), hk.slice(0, 160));
+    check("hookblocked: the reason is shown in plain words, with the address the apps use", /sign-in page/.test(txt("#hook-why")) && /192\.0\.2\.7/.test(hk), hk.slice(0, 200));
+    const inp = $("#hook-url"); check("hookblocked: there is a field for the hook address, showing the automatic one as a hint", !!inp && inp.value === "" && /192\.0\.2\.7/.test(inp.placeholder));
+    if (inp) {
+      let n0 = posts.length; inp.value = "  http://192.168.1.10:3091/  "; $("#hook-save").click(); await sleep(120); const sv = posts.slice(n0).find(p => p.url.includes("api/settings"));
+      check("hookblocked: Save address posts the typed address", !!sv && JSON.parse(sv.body).set && JSON.parse(sv.body).set.HOOK_URL === "http://192.168.1.10:3091/", sv ? sv.body : posts.slice(n0).map(p => p.url).join(","));
+      n0 = posts.length; $("#hook-url").value = ""; $("#hook-save").click(); await sleep(120); const rs = posts.slice(n0).find(p => p.url.includes("api/settings"));
+      check("hookblocked: an empty field puts the automatic address back", !!rs && JSON.stringify(JSON.parse(rs.body).reset) === '["HOOK_URL"]', rs ? rs.body : "no post");
     }
   }
   if (EDGE === "signin") {
@@ -155,12 +175,113 @@ async function edgeChecks(S) {
     check("arrgap: the listed folder gets a bulk Rescan the folder", seen.rescan > 0, seen.rescan + " bulk rescan buttons");
     check("arrgap: every such row offers Rescan the folder", [...gapIds].every(id => !!$(`#findings button[data-act=arrrescan][data-id="${id}"]`)));
   }
+  if (EDGE === "orphanskip") {   // #97: skip a folder of your own instead of switching the check for unknown files off everywhere
+    $$(".sev").forEach(c => { c.checked = true; }); const ANIME = "/data/media/tv/Anime", walked = f => f.app === "disk" && ["ORPHAN_FILE", "DUPLICATE_VIDEO"].includes(f.check);
+    const inAnime = S.findings.filter(f => walked(f) && f.path.startsWith(ANIME + "/")), offer = inAnime.filter(f => f.check === "ORPHAN_FILE");
+    $("#f-group").value = "check"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
+    const hdr = $$(".grp-head button[data-skipdir]"), hA = hdr.find(b => b.dataset.skipdir === ANIME);
+    check("orphanskip: the Unknown file group header offers to skip the folder most of its rows share, with how many rows", hA && hA.textContent.includes("Anime") && hA.textContent.includes("×" + offer.length) && hA.title.startsWith(ANIME), hdr.map(b => b.textContent).join(" | "));
+    check("orphanskip: ...and a second folder that several rows share gets its own button", hdr.some(b => b.dataset.skipdir === "/data/media/tv/Home Videos" && b.textContent.includes("×2")), hdr.map(b => b.dataset.skipdir).join(" | "));   // fixed: the world puts two home videos in one folder
+    check("orphanskip: every unknown file below a folder of the root offers Skip this folder for that top folder", offer.every(f => { const b = $(`#r-${f.id} button[data-skipdir]`); return b && b.dataset.skipdir === ANIME && b.textContent === "Skip this folder"; }), offer.map(f => f.id).join(","));
+    check("orphanskip: a file straight in the root folder offers no skip (it would skip the whole root)", !!$("#r-osroot") && !$("#r-osroot button[data-skipdir]"));
+    check("orphanskip: a file inside a folder an arr lists offers Rescan, never a skip", !!$("#r-osgap button[data-act=arrrescan]") && !$("#r-osgap button[data-skipdir]"));
+    check("orphanskip: a duplicate file has no skip button of its own", !!$("#r-osdup") && !$("#r-osdup button[data-skipdir]"));
+    const n0 = posts.length, rb = $(`#r-${offer[0].id} button[data-skipdir]`); rb.click(); await sleep(30); const ask = ($(".confirm") || {}).textContent || "";
+    check("orphanskip: pressing it asks first, names the exact folder and how many current findings it takes away, and posts nothing yet", posts.length === n0 && ask.includes(ANIME) && ask.includes(`${inAnime.length} current findings`) && /every other folder is still checked/.test(ask), ask);
+    $(".confirm button.primary").click(); await sleep(150);
+    const sent = posts.slice(n0).find(p => p.url.includes("api/orphan_skip")), sb = sent ? JSON.parse(sent.body) : {};
+    check("orphanskip: saying yes posts that one folder to the skip list", sent && sb.folder === ANIME && !sb.remove, posts.slice(n0).map(p => p.url + " " + p.body).join(" | "));
+    const undo = [...$("#toast").querySelectorAll("button")].find(b => b.textContent === "Undo");
+    check("orphanskip: the message that follows offers Undo", !!undo && !$("#toast").classList.contains("hidden"), $("#toast").textContent);
+    if (undo) { const n1 = posts.length; undo.click(); await sleep(150); const back = posts.slice(n1).find(p => p.url.includes("api/orphan_skip")), bb = back ? JSON.parse(back.body) : {};
+      check("orphanskip: Undo takes the same folder off the list again", back && bb.folder === ANIME && bb.remove === true, posts.slice(n1).map(p => p.url + " " + p.body).join(" | ")); }
+    const hA2 = $$(".grp-head button[data-skipdir]").find(b => b.dataset.skipdir === ANIME), n2 = posts.length; hA2.click(); await sleep(30); const ask2 = ($(".confirm") || {}).textContent || "";
+    check("orphanskip: the group button asks the same question for the same folder", ask2.includes(ANIME) && ask2.includes(`${inAnime.length} current findings`) && posts.length === n2, ask2);
+    $(".confirm button:not(.primary)").click(); await sleep(30); check("orphanskip: saying no posts nothing", posts.length === n2);
+    $("nav button[data-tab=setup]").click(); await sleep(250); const sk = S.orphan_skip.folders;
+    check("orphanskip: Setup says how many folders are skipped and lists each one", new RegExp(`skips ${sk.length} folders`).test(txt("#skip-count")) && sk.every(f => txt("#skip-list").includes(f)), txt("#skip-count") + " / " + txt("#skip-list"));
+    check("orphanskip: ...with the plain note for a folder outside every root folder", /not inside any Sonarr or Radarr root folder/.test(txt("#skip-list")), txt("#skip-list"));
+    $("nav button[data-tab=settings]").click(); await sleep(200); const box = $("#settings [data-set=ORPHAN_SKIP]");
+    check("orphanskip: Settings shows the list in its own box, in the simple view too, with the same note under it", box && box.value === sk.join(",") && !box.closest("tr").classList.contains("adv-only") && /not inside any Sonarr or Radarr root folder/.test(txt("#settings [data-notes=ORPHAN_SKIP]")), box ? box.value : "no box");
+  }
   check(`${EDGE}: no JavaScript errors`, errors.length === 0, errors.slice(0, 3).join(" | "));
   let bad = 0; for (const [ok, name, info] of results) { console.log((ok ? "PASS " : "FAIL ") + name + (info ? `  [${info}]` : "")); if (!ok) bad++; }
   console.log(`\n${bad} failure(s) of ${results.length} (edge case: ${EDGE})`); process.exit(bad ? 1 : 0);
 }
+// U11 the guided first visit. Every other check in this file runs on a page that has seen the tour already (the storage line above); this persona opens fresh pages of its own:
+// a first open, the walk through the steps pointing at real elements, Skip on every step, never again on the next load, Show the tour again, Escape, and the cases where it must stay away.
+async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false } = {}) {
+  const errs = []; const vc2 = new VirtualConsole(); vc2.on("jsdomError", e => errs.push(String(e.message || e))); vc2.on("error", m => errs.push(String(m)));
+  const dm = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true, url: "http://auditarr.test/" + hash, virtualConsole: vc2, beforeParse(pw) {
+    pw.fetch = async (url, opts) => {
+      const u = String(url); const body = (t) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(t), text: async () => t });
+      if (opts && opts.method === "POST") return body("{}");
+      if (u.includes("api/state")) return body(state); if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
+      if (u.includes("api/setup")) return body(JSON.stringify({ services: [], first_run_done: true, runs: 1, complete: true, roots: [] }));
+      return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
+    };
+    pw.setInterval = () => 0; pw.HTMLElement.prototype.scrollIntoView = function () {}; pw.scrollTo = () => {};
+    if (demo) pw.DEMO = {};   // what uibot/make_demo.py defines on the static demo page
+    if (!storage) Object.defineProperty(pw, "localStorage", { get() { throw new Error("storage refused"); } });   // a private window
+    else if (seen) pw.localStorage.setItem("auditarr.tour", seen);
+  } });
+  const pw = dm.window, pd = pw.document; for (let i = 0; i < 100 && !pd.querySelector("#f-count").textContent; i++) await sleep(50);   // a 2,000-row world takes a moment to draw
+  await sleep(250);
+  return { w: pw, d: pd, q: sel => pd.querySelector(sel), errs, on: () => !!pd.querySelector("#tour"), step: () => (pd.querySelector("#tour") || { dataset: {} }).dataset.step || "", n: () => (pd.querySelector("#tour-n") || {}).textContent || "",
+    press: async sel => { pd.querySelector(sel).click(); await sleep(40); }, stored: () => { try { return pw.localStorage.getItem("auditarr.tour"); } catch (e) { return null; } }, close: () => pw.close() };
+}
+async function tourPersona() {
+  const S0 = JSON.parse(data.state), st = S0.setup || {}, viewer = !!(S0.auth && S0.auth.role === "viewer");
+  const waits = (Array.isArray(st.arrs) && st.arrs.length === 0) || st.first_run_done === false;   // setup or the first audit still ahead: the Setup page leads, the tour waits
+  let p = await openPage(); const rows = p.d.querySelectorAll("#findings tr[id^=r-]").length, onFindings = !p.q("#tab-findings").classList.contains("hidden");
+  const expect = rows > 0 && !waits && !S0.sandbox && onFindings;
+  check(`tour: a first open ${expect ? "starts the guided visit" : "shows no guided visit (" + (S0.sandbox ? "the playground" : waits ? "setup comes first" : rows ? "another tab is open" : "no row to point at") + ")"}`, p.on() === expect, `tour ${p.on()} · rows ${rows} · waits ${waits}`);
+  check("tour: a first open raises no JavaScript error", p.errs.length === 0, p.errs.slice(0, 2).join(" | "));
+  if (!expect || EDGE) { p.close(); return; }   // the edge worlds check only whether it appears; the full walk runs on the main fixtures and on the live page
+  const total = viewer ? 2 : 3, card = p.q("#tour-card"), label = p.d.getElementById(card.getAttribute("aria-labelledby") || "x"), desc = p.d.getElementById(card.getAttribute("aria-describedby") || "x");
+  check("tour: the card is a dialog with a label and a description, and focus moved into it", card.getAttribute("role") === "dialog" && card.getAttribute("aria-modal") === "true" && !!label && !!label.textContent.trim() && !!desc && !!desc.textContent.trim() && card.contains(p.d.activeElement), `focus on ${p.d.activeElement && (p.d.activeElement.id || p.d.activeElement.tagName)}`);
+  check("tour: step 1 points at Today and says what 'needs you' means", p.step() === "today" && /Needs you/.test(desc.textContent) && p.n() === `1 of ${total}` && p.q("#tour-back").classList.contains("hidden") && !!p.q("#tour-skip"), `${p.step()} · ${p.n()}`);
+  await p.press("#tour-next"); const rowId = p.w.eval("TOURROW"), row = p.d.getElementById(rowId);
+  check("tour: step 2 points at one real row of the list, with its group opened so the row can be seen", p.step() === "row" && !!row && !!row.closest("#findings") && row.closest("details").open && !!row.querySelector(".plain") && p.n() === `2 of ${total}`, `${p.step()} · row ${rowId}`);
+  await p.w.eval("load()"); await sleep(60);
+  check("tour: a redraw of the list under the tour keeps the step, the row and the focus", p.on() && p.step() === "row" && p.w.eval("TOURROW") === rowId && card.contains(p.d.activeElement));
+  await p.press("#tour-back"); check("tour: Back returns to the step before", p.step() === "today" && card.contains(p.d.activeElement), p.step());
+  await p.press("#tour-next");
+  if (!viewer) { await p.press("#tour-next"); check("tour: step 3 points at that row's buttons and ends with Done", p.step() === "buttons" && !!row.querySelector("td.act button") && p.q("#tour-next").textContent === "Done" && /Nothing is ever deleted/.test(desc.textContent) && /undone/.test(desc.textContent), `${p.step()} · ${p.q("#tour-next").textContent}`); }
+  else check("tour: a view-only account gets two steps, none about buttons it does not have", p.q("#tour-next").textContent === "Done" && p.step() === "row", p.step());
+  await p.press("#tour-next"); const mark = p.stored();
+  check("tour: Done closes it and remembers that it was seen", !p.on() && mark === "1", `stored ${mark}`); p.close();
+  p = await openPage({ seen: mark }); check("tour: it does not appear on the next load", !p.on());
+  p.q("nav button[data-tab=trash]").click(); await p.press("nav button.help");
+  check("tour: the ? help panel offers Show the tour again", !p.q("#helpbox").classList.contains("hidden") && !!p.q("#tour-again"));
+  await p.press("#tour-again");
+  check("tour: Show the tour again brings it back on the Findings tab and puts the help panel away", p.on() && p.step() === "today" && p.q("#helpbox").classList.contains("hidden") && !p.q("#tab-findings").classList.contains("hidden"));
+  p.d.dispatchEvent(new p.w.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })); const afterTab = p.d.activeElement;
+  check("tour: Tab stays inside the card", p.q("#tour-card").contains(afterTab), afterTab && (afterTab.id || afterTab.tagName));
+  p.d.dispatchEvent(new p.w.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await sleep(30);
+  check("tour: Escape closes it and focus returns to the ? that opened the help", !p.on() && p.d.activeElement === p.q("nav button.help"), p.d.activeElement && (p.d.activeElement.id || p.d.activeElement.className)); p.close();
+  for (let i = 0; i < total; i++) {
+    p = await openPage(); for (let k = 0; k < i; k++) await p.press("#tour-next"); const at = p.n(); await p.press("#tour-skip"); const kept = p.stored(); p.close();
+    const again = await openPage({ seen: kept }); check(`tour: Skip the tour works on step ${i + 1} and it stays away on the next load`, at === `${i + 1} of ${total}` && kept === "1" && !again.on(), `${at} · stored ${kept}`); again.close();
+  }
+  p = await openPage({ storage: false }); const shown = p.on(); if (shown) await p.press("#tour-skip"); await p.w.eval("load()"); await sleep(80);
+  check("tour: where the browser refuses storage (a private window) it still shows once, and does not come back while the page stays open", shown && !p.on() && p.errs.length === 0, p.errs.slice(0, 2).join(" | ")); p.close();
+  const world = f => { const o = JSON.parse(data.state); f(o); return JSON.stringify(o); };
+  p = await openPage({ state: world(o => { o.sandbox = true; }) }); check("tour: the playground does not start it by itself", !p.on());
+  await p.press("nav button.help"); await p.press("#tour-again"); check("tour: but Show the tour again works in the playground too", p.on()); p.close();
+  p = await openPage({ demo: true }); const demoQuiet = !p.on(); await p.press("nav button.help"); await p.press("#tour-again"); check("tour: the static demo does not start it by itself either, and offers it in the help", demoQuiet && p.on()); p.close();
+  p = await openPage({ state: world(o => { o.setup = { arrs: ["sonarr"], bazarr: false, plex: false, first_run_done: false, degraded: [] }; }) }); check("tour: it waits while the first audit has not finished, even with rows already listed", !p.on()); p.close();
+  p = await openPage({ state: world(o => { o.setup = { arrs: [], bazarr: false, plex: false, first_run_done: false, degraded: [] }; }) }); check("tour: it never sits on top of the Setup page of a blank install", !p.on() && !p.q("#tab-setup").classList.contains("hidden")); p.close();
+  p = await openPage({ hash: "#setup" }); const away = !p.on(); await p.press("nav button[data-tab=findings]"); check("tour: opened on another tab it waits, and starts when Findings is shown", away && p.on() && p.step() === "today"); p.close();
+  p = await openPage({ state: world(o => { o.findings = []; }) }); const quiet = !p.on(); await p.press("nav button.help"); await p.press("#tour-again");
+  check("tour: with nothing listed it does not start by itself; asked for, it is one step that says where findings will appear", quiet && p.on() && p.n() === "1 of 1" && /Nothing is listed right now/.test(p.q("#tour-p").textContent) && p.q("#tour-next").textContent === "Done", p.n());
+  await p.press("#tour-next"); check("tour: and its Done closes it", !p.on()); p.close();
+  if (!viewer) { p = await openPage({ state: world(o => { o.auth = { enabled: true, user: "owner", viewer: "guest", via: "login", role: "viewer" }; }) }); await p.press("#tour-next");
+    check("tour: a view-only account is shown two steps and no step about buttons", p.n() === "2 of 2" && p.step() === "row" && p.q("#tour-next").textContent === "Done", p.n()); p.close(); }
+}
 (async () => {
   await sleep(400);
+  await tourPersona();
   const S = JSON.parse(data.state), F = S.findings;
   const FL = F.filter(f => !(f.busy || /^\[working: .+? \d\d:\d\d\]/.test(f.detail || "")));   // rows in the list: being-fixed rows sit in their own box (2026-11-13: 8 AI-subtitle redos running made the live check fail)
   if (EDGE && !["tidy", "livebusy", "agreed"].includes(EDGE)) return edgeChecks(S);   // tidy = a clean library, livebusy = every row of some kinds being fixed (seen live 2026-11-13), agreed = a re-grab hidden because two releases agree (seen live 2026-11-24): all must pass the full suite
@@ -245,7 +366,7 @@ async function edgeChecks(S) {
   const rg = $("#findings button[data-act=regrab]"); if (rg) { rg.click(); await sleep(30); $(".confirm button.primary").click(); await sleep(150); check("file moves offer Undo in the toast", /Undo/.test($("#toast").textContent) && !!$("#toast button"), $("#toast").textContent.slice(0, 80)); }
   // Q32: press every button once. The Save-connections bug lived in a button no test ever pressed. Confirm boxes are accepted; nothing may throw.
   const HOOKS = ["data-act", "data-bulk", "data-archive", "data-restore", "data-jump", "data-hook", "data-test", "data-use", "data-retry", "data-searchshow", "data-igncheck", "data-ignshow", "data-ign", "data-purge"];
-  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "save-setup", "save-settings", "adv-toggle"];
+  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "save-setup", "save-settings", "adv-toggle", "hook-save"];
   const NAVIGATES = new Set(["logout", "update-now"]);   // these leave or reload the page, which jsdom cannot do; covered by tests/authz.py and the deploy drill
   const errorsBefore = errors.length; const pressedHooks = new Set(), pressedIdSet = new Set(); let pressedTotal = 0;
   for (const tab of ["findings", "trash", "actions", "space", "history", "settings", "setup", "about"]) {

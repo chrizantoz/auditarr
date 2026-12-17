@@ -31,7 +31,7 @@ Checks (code -> meaning):
   TRUEHD_ONLY       only TrueHD/DTS-HD audio, no lossy fallback track (low)
   DUB_ONLY          anime whose file has no Japanese / original-language audio track (dub-only release)
   MISSING_EPISODE / MISSING_MOVIE   monitored, released >= MISSING_MIN_DAYS ago, no file (medium within a year, low if older)
-  ORPHAN_FILE       video file on disk that no arr knows about
+  ORPHAN_FILE       video file on disk that no arr knows about (folders listed in ORPHAN_SKIP are not walked)
   DUPLICATE_VIDEO   orphan whose SxxEyy matches a managed file in the same folder
   PLEX_MISSING      the arr has the file but Plex never indexed it (folder refresh is triggered automatically)
   DOWNLOAD_STUCK / IMPORT_STUCK   F16: a queue entry not finished after STUCK_DOWNLOAD_DAYS, failed/stalled, or finished but not imported after STUCK_IMPORT_HOURS
@@ -51,7 +51,7 @@ DB_PATH      = os.path.join(CONFIG_DIR, "state.db"); IGNORE_FILE = os.path.join(
 ARR_DIR      = E("ARR_CONFIG_DIR", "/arr")
 HOST_IP      = E("HOST_IP", "")   # the docker host where the arrs answer; blank = every address must be given explicitly (Setup tab or *_URL env)
 PREF_AUDIO   = set(E("PREFERRED_AUDIO", "eng").split(",")); PREF_SUBS = set(E("PREFERRED_SUBS", "eng").split(","))
-PROBE_WORKERS= int(E("PROBE_WORKERS", "4")); PROBE_MAX = int(E("PROBE_MAX", "20000")); PROBE_VERSION = 2
+PROBE_WORKERS= int(E("PROBE_WORKERS", "4")); PROBE_MAX = int(E("PROBE_MAX", "20000")); PROBE_VERSION = 4   # 3: the track flags (default, forced, cover picture) are really read; 4: subtitle line counts (a forced flag on a dialogue track)
 RUN_AT       = E("RUN_AT", "05:00"); HTTP_PORT = int(E("HTTP_PORT", "3091"))
 NTFY_URL     = E("NTFY_URL", ""); NTFY_TOKEN_FILE = E("NTFY_TOKEN_FILE", ""); NTFY_MIN_SEV = E("NTFY_MIN_SEVERITY", "medium")
 REPORT_URL   = E("REPORT_URL", f"http://{HOST_IP}:{HTTP_PORT}/latest.html")
@@ -104,6 +104,55 @@ def direct_local(ip, headers):
     except ValueError: return False
     if getattr(a, "ipv4_mapped", None): a = a.ipv4_mapped
     return a.is_private or a.is_loopback or (a.version == 4 and a in ipaddress.ip_network("100.64.0.0/10"))
+SAY_OTHER_SITE = "Auditarr takes changes only from its own page, not from another website."   # plain sentences of the request checks, linted in tests/plain_language.py
+SAY_SEND_AS_PAGE = "Auditarr takes changes only in the form its own page sends them."
+SAY_READ_ONLY = "This copy of Auditarr is set to read-only, so it changes nothing."
+def _site(netloc):
+    """'Box.lan:3091' -> 'box.lan:3091', 'example.com:443' -> 'example.com' (the usual web ports are left out on both sides); None if unreadable."""
+    from urllib.parse import urlsplit
+    try: u = urlsplit("//" + (netloc or "").strip()); host, port = (u.hostname or ""), u.port
+    except ValueError: return None
+    return (host + (f":{port}" if port not in (None, 80, 443) else "")) if host else None
+def cross_site(headers):
+    """#D: True when the browser says another website's page sent this request (a hidden form or script on a page you visit). Browsers say
+    so in Sec-Fetch-Site; older ones only in Origin/Referer, which must then name this page's own address (the Host the browser used, the
+    host a reverse proxy passes on, or PUBLIC_URL). A request without any of these browser headers (a script, curl, the stack test) is not
+    refused here: the sign-in and the content-type rule still apply to it."""
+    fs = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if fs in ("same-origin", "none"): return False   # the page itself, or an address typed or bookmarked in the browser
+    if fs == "cross-site": return True
+    src = (headers.get("Origin") or "").strip() or (headers.get("Referer") or "").strip()
+    if not src: return bool(fs)   # 'same-site' (another page of the same domain) must show where it came from
+    from urllib.parse import urlsplit
+    try: u = urlsplit(src)
+    except ValueError: return True
+    if u.scheme not in ("http", "https") or not u.netloc: return True   # includes Origin: null (a sandboxed frame, a file, a redirect)
+    ours = {_site(headers.get("Host"))} | {_site(h) for h in (headers.get("X-Forwarded-Host") or "").split(",")} | {_site(urlsplit(E("PUBLIC_URL") or "").netloc)}
+    ours.discard(None); return _site(u.netloc) not in ours
+def sent_as_json(headers):
+    """#D: the page sends every change as application/json. A plain form or text body is what another site can send without asking the
+    browser first, so a change in any other form is refused."""
+    return (headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json"
+HOME_NETS = ("10.0.0.0/8", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128")   # #E: may change things with no password set (plus the docker host, GATEWAY_IP).
+# 172.16.0.0/12 is left out on purpose: in Docker that is where other containers come from, a reverse proxy that forwards outside visitors included.
+PROXY_NETS = HOME_NETS + ("172.16.0.0/12", "fc00::/7")   # #E: private and loopback addresses, where a reverse proxy can sit: the only places a Remote-User header is believed from
+def _ip(ip):
+    """'192.168.1.5', '::ffff:192.168.1.5', 'fe80::1%eth0' -> an ipaddress object (IPv4 for a mapped address); None for anything else."""
+    import ipaddress
+    try: a = ipaddress.ip_address(str(ip or "").split("%")[0])
+    except ValueError: return None
+    return getattr(a, "ipv4_mapped", None) or a
+def ip_in(ip, nets):
+    import ipaddress
+    a = _ip(ip); return bool(a) and any(a.version == n.version and a in n for n in map(ipaddress.ip_network, nets))
+def home_writer(ip):
+    """#E: an address that may make changes on an open page (no password): home network, tailnet (100.64.0.0/10, not all of 100/8), this machine, the docker host."""
+    a = _ip(ip); return bool(a) and (ip_in(a, HOME_NETS) or bool(GATEWAY_IP and str(a) == GATEWAY_IP))
+def proxy_user(ip, headers):
+    """#E: the user a reverse proxy says it signed in (Remote-User, as Authelia or Authentik set it). Believed only with TRUST_PROXY_AUTH=1 and only from
+    a private or loopback address, where such a proxy sits: from anywhere else anyone can type that header."""
+    if not TRUST_PROXY_AUTH or not ip_in(ip, PROXY_NETS): return None
+    return (headers.get("Remote-User") or headers.get("X-Remote-User") or "").strip()[:80] or None
 def auth_conf(conn=None):
     """{"user","salt","hash","secret"} once a password is set (Setup page or AUTH_USER/AUTH_PASSWORD env); None = open page (LAN model)."""
     if AUTH["loaded"]: return AUTH["conf"]
@@ -239,7 +288,9 @@ def lock_drop(marker):
         try: os.remove(marker)
         except OSError: pass
 def lock_sweep():
-    """At start-up: markers this app left behind when it was stopped mean nothing any more."""
+    """At start-up: markers this app left behind when it was stopped mean nothing any more. A read-only copy (a staged update) never takes a
+    marker, and the folder it sees may be the running copy's (same name beside its own trash folder): it clears nothing."""
+    if READ_ONLY: return 0
     try: names = os.listdir(LOCK_DIR)
     except OSError: return 0
     n = 0
@@ -257,7 +308,7 @@ PLEX_URL = E("PLEX_URL", f"http://{HOST_IP}:32400" if HOST_IP else ""); PLEX_TOK
 PLEX_PATH_MAP = E("PLEX_PATH_MAP", "/data/media=/data")   # audit-side prefix = plex-side prefix, comma-separated pairs
 PLEX_REFRESH = E("PLEX_REFRESH", "on"); PLEX_CHECK = E("PLEX_CHECK", "on"); PLEX_MIN_AGE_H = float(E("PLEX_MIN_AGE_HOURS", "12")); PLEX_REFRESH_MAX = int(E("PLEX_REFRESH_MAX", "25"))
 REGRAB_WAIT_DAYS = float(E("REGRAB_WAIT_DAYS", "4")); STALE_HOURS = float(E("STALE_HOURS", "30"))
-SUBGEN_URLS = [u for u in E("SUBGEN_URLS", "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000").split(",") if u]   # router = desktop GPU first, shinra CPU as backup
+SUBGEN_URLS = [u for u in E("SUBGEN_URLS", "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000").split(",") if u]   # router = a GPU box first, the server's CPU as backup
 WHISPER_GPU_URL = E("WHISPER_GPU_URL", ""); WHISPER_GPU_NAME = E("WHISPER_GPU_NAME", "GPU transcriber"); WHISPER_CPU_NAME = E("WHISPER_CPU_NAME", "CPU transcriber")   # optional: a faster-whisper/subgen endpoint on a GPU box
 ENGINE_NAMES = {"subgen": WHISPER_CPU_NAME, "subgen-verify": "CPU · content-check clips", "subgen-gpu (desktop)": WHISPER_GPU_NAME}
 DOCKER_API = E("DOCKER_API", "http://dockersocket:2375")                      # wollomatic socket-proxy: GET /containers/(subgen|subgen-verify)/logs only
@@ -277,6 +328,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "BAZARR_URL": ("url", "", "Bazarr address, e.g. http://192.168.1.10:6767"), "BAZARR_APIKEY": ("secret", "", "Bazarr API key (Settings > General); blank = env or the mounted config.yaml"),
  "DEDUPEARR_URL": ("url", "", "Dedupearr address, e.g. http://192.168.1.10:3092 (optional): its summary of the disk joins the daily phone message"), "DEDUPEARR_KEY": ("secret", "", "Dedupearr key (optional): only when Dedupearr asks for a sign-in. The same text as DIGEST_KEY on its container"),
  "PLEX_URL": ("url", "", "Plex address, e.g. http://192.168.1.10:32400"), "PLEX_TOKEN": ("secret", "", "Plex token (X-Plex-Token); blank = env or the mounted Preferences.xml"),
+ "HOOK_URL": ("url", "", "the address Sonarr and Radarr use to reach Auditarr for the import hook, e.g. http://192.168.1.10:3091 - one they can open directly, with no sign-in page in front (blank = http://HOST_IP:HTTP_PORT, else PUBLIC_URL)"),
  "DEVICES": ("csv", "", "players you own, comma list of keys (ps5, shield, lg-tv, ...): compatibility notes then name the affected player or disappear; blank = generic notes"),
  "DEDUPE": ("mode", "off", "quarantine unmanaged duplicate files next to the arr-managed copy"),
  "DEDUPE_MAX": ("int", "50", "max duplicates quarantined per run"), "DEDUPE_MIN_RUNS": ("int", "2", "a duplicate must be seen this many runs first"),
@@ -290,6 +342,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "PLEX_REFRESH": ("onoff", "on", "tell Plex to rescan the folder after every file action"), "PLEX_CHECK": ("onoff", "on", "flag arr files that Plex has not indexed (PLEX_MISSING)"),
  "PLEX_MIN_AGE_HOURS": ("num", "12", "ignore files newer than this for PLEX_MISSING"),
  "MISSING_MIN_DAYS": ("int", "3", "flag monitored episodes/movies released at least this many days ago that still have no file (0 = off)"),
+ "ORPHAN_SKIP": ("paths", "", "folders the check for unknown files leaves alone, as full paths the way Auditarr sees them (comma list, e.g. /data/media/tv/Anime): files below them never become an Unknown file or Duplicate file row and the walk does not go into them; every other folder is still checked. A comma inside a folder name is fine (a new folder starts only where ',/' follows)"),
  "STUCK_DOWNLOAD_DAYS": ("num", "3", "F16: a download still not finished this many days after it was grabbed becomes a finding with a 'Take off the queue' button (0 = off)"),
  "STUCK_IMPORT_HOURS": ("num", "24", "F16: a finished download the app could not bring into the library, or one the download client reports as failed, becomes a finding this many hours after it was grabbed (0 = off)"),
  "INDEXER_CHECK": ("onoff", "on", "F16: the apps' own warnings about indexers that keep failing, or none left to search with, become findings"),
@@ -347,6 +400,9 @@ def validate_setting(name, value):
         try: float(value)
         except ValueError: raise ValueError(f"{name}: must be a number")
     if kind == "csv": value = ",".join(p.strip() for p in value.split(",") if p.strip()) or SETTABLE[name][1]
+    if name == "HOOK_URL":
+        value = value.rstrip("/")
+        if value and not re.fullmatch(r"https?://[^/\s?#]+(/[^\s?#]*)?", value): raise ValueError("HOOK_URL: an address like http://192.168.1.10:3091 (starting with http:// or https://)")
     if name == "DEVICES":
         unknown = [d for d in value.split(",") if d and d not in DEVICE_PROFILES]
         if unknown: raise ValueError(f"DEVICES: unknown player key(s) {unknown}; choose from {', '.join(DEVICE_PROFILES)}")
@@ -354,7 +410,47 @@ def validate_setting(name, value):
     if kind == "window": value = re.sub(r"\s+", "", value)
     if kind == "url" and value and not re.match(r"^https?://[^\s/]+", value): raise ValueError(f"{name}: must start with http:// or https:// and name a host")
     if kind == "url": value = value.rstrip("/")
+    if kind == "paths":
+        folders, bad = parse_skip(value)
+        if bad: raise ValueError(f"{name}: {bad[0]}")
+        value = ",".join(folders)
     return value
+# ORPHAN_SKIP (#97): folders the walk for unknown files leaves alone. Plain sentences, linted and pinned in tests/plain_language.py.
+SAY_SKIP_FULL_PATH = "Write each folder as a full path that starts with /, for example /data/media/tv/Anime."
+SAY_SKIP_NO_UP = "A folder may not contain .. (one level up); write the full path to it instead."
+SAY_SKIP_NOT_ALL = "Skipping / would leave nothing to check; to stop looking for unknown files everywhere, switch the check off on the container."
+SAY_SKIP_OUTSIDE = "This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."
+SAY_SKIP_WHOLE_ROOT = "This folder holds the whole root folder {root}, so nothing in it is checked for unknown files."
+SAY_SKIP_ADDED = "{folder} is skipped from now on: {rows} left the list, and every other folder is still checked."
+SAY_SKIP_REMOVED = "{folder} is checked for unknown files again: {rows} came back, and the next audit finds any new ones."
+SAY_SKIP_ALREADY = "{folder} was already skipped, so nothing changed."
+SAY_SKIP_NOT_LISTED = "{folder} was not skipped, so nothing changed."
+SAY_SKIP_SAVED = "The check for unknown files now skips {folders}: {closed} left the list and {back} came back."
+def count_of(n, one, many=None): return f"{n} {one if n == 1 else (many or one + 's')}"
+def split_paths(value):
+    """'/a/Anime,/b/Love, Death & Robots' -> ['/a/Anime', '/b/Love, Death & Robots']. Comma-separated like every other list setting; a comma
+    starts a new folder only when a / follows it (every folder is a full path), so a comma inside a folder name stays where it is."""
+    return [p.strip() for p in re.split(r",\s*(?=/)", str(value or "")) if p.strip()]
+def norm_skip(p):
+    """One folder of ORPHAN_SKIP, checked and tidied: a full path, no '..', no doubled, '.' or trailing slash. Raises ValueError in plain words."""
+    p = str(p or "").strip()
+    if not p.startswith("/"): raise ValueError(SAY_SKIP_FULL_PATH)
+    if ".." in p.split("/"): raise ValueError(SAY_SKIP_NO_UP)
+    p = "/" + os.path.normpath(p).lstrip("/")   # '/a//b/./c/' -> '/a/b/c' (normpath keeps a leading '//', POSIX allows it)
+    if p == "/": raise ValueError(SAY_SKIP_NOT_ALL)
+    return p
+def parse_skip(value):
+    """-> (folders, problems): every valid folder once, in the order given, and '<entry>: <why>' for each entry that had to be left out."""
+    out, bad = [], []
+    for p in split_paths(value):
+        try: n = norm_skip(p)
+        except ValueError as e: bad.append(f"{p}: {e}"); continue
+        if n not in out: out.append(n)
+    return out, bad
+def under(path, folder):
+    """Is `path` the folder itself or anything below it? Plain text, case-sensitive, like the paths the walk produces (no symlinks resolved)."""
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+ORPHAN_SKIP = parse_skip(E("ORPHAN_SKIP", ""))[0]   # refresh_globals() keeps it in step with Settings
 def refresh_globals():
     """Re-derive the module globals the checks/actions read from the effective settings."""
     g = globals()
@@ -362,6 +458,7 @@ def refresh_globals():
         v = setting(name); tgt = _NAME_MAP.get(name, name)
         if name in ("PREFERRED_AUDIO", "PREFERRED_SUBS"): g["PREF_AUDIO" if name == "PREFERRED_AUDIO" else "PREF_SUBS"] = set(v.split(","))
         elif kind == "csv": g[tgt] = set(v.split(","))
+        elif kind == "paths": g[tgt] = parse_skip(v)[0]   # an env entry that is not a full path is left out (and named on Setup), never guessed at
         elif kind == "int": g[tgt] = int(v)
         elif kind == "num": g[tgt] = float(v)
         elif kind in ("url", "secret"):
@@ -452,6 +549,8 @@ def plain_sentence(code, sev, label, detail, app=None):
     if d.startswith("[working:"):
         what = d[9:d.find("]")].strip() if "]" in d else "work"
         return f"{what[0].upper()}{what[1:]}. This row clears by itself when it is done; nothing to do."
+    if d.startswith(VERIFY_SLOW_MARK):   # #98: the content check ran out of time - not a verdict
+        return say_verify_slow() + (" The night tries again later, or press 'Check the episode'." if setting("AUTO_VERIFY") == "on" else " 'Check the episode' tries again.")
     if d.startswith("[verified"):
         v = d.split("]")[0][1:]; verdicts = (("CONTENT MATCHES", "Checked: the dialogue matches this episode. Safe to ignore."), ("CONSISTENT", "Checked: the dialogue fits this episode."),
             ("NOT A COPY", "Checked: this is not a copy of another episode."), ("PROBABLY CORRECT", "Checked: probably the right episode."), ("DUPLICATE CONTENT", "Checked: this file has the same dialogue as another episode. One of them is the wrong file."),
@@ -592,6 +691,7 @@ def arr_apps():
         elif key: log(f"{name}: no address - set {name.upper()}_URL or HOST_IP, or use the Setup page")
     return apps
 def api(base, key, path, method="GET", body=None, timeout=180):
+    timeout = budget_left(timeout)   # #98: inside a content check, never past its budget
     data = json.dumps(body).encode() if body is not None else None
     if (method or "GET").upper() not in ("GET", "HEAD") or data is not None: guard_write(f"{method or 'POST'} {base}/api/v3/{path}")
     req = urllib.request.Request(f"{base}/api/v3/{path}", data=data, method=method, headers={"X-Api-Key": key, "Content-Type": "application/json"})
@@ -1014,17 +1114,43 @@ def sample_hash(path, chunk=4 << 20):
         for off in (0, max(0, size // 2 - chunk // 2), max(0, size - chunk)):
             fh.seek(off); h.update(fh.read(chunk))
     return h.hexdigest()
+def moved_with(dest, orig, logmap=None):
+    """#B: the sidecars that went to the trash in the same move as `dest`, as [(place in the trash, place in the library)].
+    Moves since #A are written in LOG.txt; for an older move: subtitle/info files beside it whose name continues its own (sidecar_names),
+    that nothing logged as moved on its own, stamped into the trash within two minutes of it (moves back then set every file's time to the
+    time of the move; since H6 a move keeps the file's own times, so only the log ties a move's files together). A sidecar itself comes back alone."""
+    logmap = trash_log() if logmap is None else logmap; e = logmap.get(dest)
+    if e and e["move"]:
+        if e["main"]: return []
+        return sorted((p, x["orig"]) for p, x in logmap.items() if x["move"] == e["move"] and x["main"] == dest)
+    d = os.path.dirname(dest)
+    try: names = os.listdir(d); t0 = os.stat(dest).st_mtime
+    except OSError: return []
+    out = []
+    for n in sidecar_names(names, os.path.basename(dest)):
+        p = os.path.join(d, n)
+        if p in logmap: continue
+        try:
+            if abs(os.stat(p).st_mtime - t0) <= 120: out.append((p, os.path.join(os.path.dirname(orig), n)))
+        except OSError: pass
+    return out
 def restore_file(dest, orig):
-    """Move a quarantined file (and sidecars) back to its original path."""
+    """Move a quarantined file back to its original path, with the sidecars that went to the trash in the same move (#B) and nothing else.
+    Never replaces a file in the library: the file itself refuses (FileExistsError); a sidecar whose place is taken again (a newer subtitle
+    arrived) stays in the trash, where Put back still reaches it. -> a sentence naming what stayed in the trash, '' when everything came back."""
     guard_write(f"restore {dest}")
-    if os.path.exists(orig): raise FileExistsError(orig)
-    os.makedirs(os.path.dirname(orig), exist_ok=True); os.rename(dest, orig)
-    stem = os.path.splitext(os.path.basename(dest))[0]
-    for n in os.listdir(os.path.dirname(dest)):
-        if n.startswith(stem + ".") and n != os.path.basename(dest):
-            try: os.rename(os.path.join(os.path.dirname(dest), n), os.path.join(os.path.dirname(orig), n))
-            except OSError: pass
-    with open(os.path.join(TRASH_DIR, "LOG.txt"), "a") as f: f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}\trestore\t{dest}\t->\t{orig}\n")
+    with _TRASH_GUARD:
+        if os.path.lexists(orig): raise FileExistsError(orig)
+        side = moved_with(dest, orig)
+        os.makedirs(os.path.dirname(orig), exist_ok=True); os.rename(dest, orig); back = [(dest, orig)]; kept = []
+        for sd, so in side:
+            if not os.path.isfile(sd): continue
+            if os.path.lexists(so): kept.append(os.path.basename(so)); continue
+            try: os.rename(sd, so); back.append((sd, so))
+            except OSError as e: log(f"restore: {sd} stays in the trash ({e!r})"); kept.append(os.path.basename(so))
+        ts = datetime.datetime.now().isoformat(timespec='seconds')
+        with open(os.path.join(TRASH_DIR, "LOG.txt"), "a", encoding="utf-8", errors="surrogateescape") as f: f.write("".join(f"{ts}\trestore\t{a}\t->\t{b}\n" for a, b in back))
+    return SAY_RESTORE_KEPT.format(names=", ".join(kept)) if kept else ""
 CHANGED_WORDS = {"fixdefaults": "set the default audio and subtitle tracks", "subtag": "labelled the subtitles", "fixtag": "labelled the audio", "remuxmkv": "rewrapped the file",
                  "fixheader": "repaired the time bar", "fixsync": "fixed the audio delay"}   # the kinds of change that rewrite bytes of a media file
 def note_changed(conn, path, kind, ts=None):
@@ -1070,7 +1196,7 @@ def reopen_restored(conn, apps, app, kind, pid, old_fid, orig, ts, started):
 def check_regrabs(conn, apps, items, found, started):
     """Close the loop on every pending re-grab: did the arr import a replacement, and is it actually better?
     found = {(app, fid): set(check codes)} from this run. Returns human lines for the notification."""
-    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code FROM regrab WHERE status='pending'").fetchall()
+    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
     if not rows: return []
     by_parent = {}
     for it in items: by_parent.setdefault((it["app"], it["parent_id"]), []).append(it)
@@ -1080,7 +1206,10 @@ def check_regrabs(conn, apps, items, found, started):
         for it in by_parent.get((app, pid), []):
             if kind == "movie" or (eps & set(it["ep_ids"])): cur = it; break
         status = note = None; norm = os.path.normpath(orig or "")
-        if cur and not cur.get("missing") and cur.get("path"):
+        if conn.execute("SELECT 1 FROM regrab WHERE orig_path=? AND id<? AND status='restored' AND checked_at>=?", (orig, rid, ts)).fetchone():
+            # #A: the same file was re-grabbed twice before anything was decided, and the older original is back already: that one wins
+            status, note = "restored", SAY_LATER_COPY
+        elif cur and not cur.get("missing") and cur.get("path"):
             same_path = os.path.normpath(cur["path"]) == norm
             trash_exists = bool(dest and os.path.isfile(dest))      # a restore moves the trash copy back, so if it is still there the arr imported something
             try: identical = trash_exists and os.path.getsize(dest) == (cur.get("disk_size") or -1)
@@ -1094,9 +1223,9 @@ def check_regrabs(conn, apps, items, found, started):
         if status is None and (started - ts) > wait * 86400:
             if dest and os.path.isfile(dest) and not os.path.exists(orig):
                 try:
-                    restore_file(dest, orig); conn.execute("DELETE FROM probe WHERE path=?", (orig,)); resc = rescan_for_path(apps, orig)
+                    left = restore_file(dest, orig); conn.execute("DELETE FROM probe WHERE path=?", (orig,)); resc = rescan_for_path(apps, orig)
                     back = reopen_restored(conn, apps, app, kind, pid, fid, orig, ts, started)
-                    status, note = "restored", f"nothing imported in {wait:g} days - original restored from the trash; {resc}" + (f"; {back} finding(s) back on the list" if back else "")
+                    status, note = "restored", f"nothing imported in {wait:g} days - original restored from the trash; {resc}" + (f"; {back} finding(s) back on the list" if back else "") + (f"; {left}" if left else "")
                 except Exception as e: status, note = "restore_failed", err_result(e)
             elif os.path.exists(orig): status, note = "restored", "original is back in place"
             else: status, note = "lost", "nothing imported and the quarantined copy is gone (purged or moved by hand)"
@@ -1112,10 +1241,11 @@ def record_action(conn, mode, kind, app, target, label, detail, result):
 
 # ---------- ffprobe ----------
 PROBE_ENTRIES = ("format=duration,size,format_name:format_tags=title:"
-    "stream=index,codec_type,codec_name,profile,pix_fmt,color_transfer,field_order,start_time,width,height,channels,disposition:"
-    "stream_tags=language,title:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id")
+    "stream=index,codec_type,codec_name,profile,pix_fmt,color_transfer,field_order,start_time,width,height,channels:"
+    "stream_disposition=default,forced,hearing_impaired,attached_pic,comment,visual_impaired:"   # a section of its own: 'disposition' inside stream= returns no flags at all (ffmpeg 7 and later)
+    "stream_tags=language,title,NUMBER_OF_FRAMES,NUMBER_OF_FRAMES-eng,DURATION,DURATION-eng:stream_side_data=side_data_type,dv_profile,dv_bl_signal_compatibility_id")
 def ffprobe(path):
-    try: p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", path], capture_output=True, text=True, timeout=120)
+    try: p = run_capped(["ffprobe", "-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", path], 120, text=True)   # #98: killed and reaped on a timeout; inside a content check, never past its budget
     except subprocess.TimeoutExpired: return False, {"error": "ffprobe timeout"}
     if p.returncode != 0: return False, {"error": (p.stderr or "ffprobe failed").strip()[:300]}
     try: return True, json.loads(p.stdout)
@@ -1173,12 +1303,44 @@ def sniff_sub(path, stream_index, seconds=300):
     elif ascii_ratio > 0.9 and en > 0.06: lang = "eng"
     else: lang = None
     return lang, len(cues) / (seconds / 60)
+SIGNS_TITLE = re.compile(r"sign|song|forced", re.I)
+FULL_SUB_TITLE = re.compile(r"\b(?:sdh|cc|full|dialog(?:ue)?)\b", re.I)
+def sub_lines_per_min(st):
+    """Lines a minute of one subtitle track, from the statistics mkvmerge writes into the file (NUMBER_OF_FRAMES over DURATION); None when the
+    file does not say or the track is under 5 minutes long."""
+    t = st.get("tags") or {}
+    try:
+        n = int(str(t.get("NUMBER_OF_FRAMES") or t.get("NUMBER_OF_FRAMES-eng")).strip())
+        h, m, sec = str(t.get("DURATION") or t.get("DURATION-eng")).split(":"); mins = (int(h) * 3600 + int(m) * 60 + float(sec)) / 60
+    except (TypeError, ValueError, AttributeError): return None
+    return n / mins if mins >= 5 else None
 def is_signs(st):
-    """Forced / signs & songs tracks are not dialogue subtitles."""
-    return bool((st.get("disposition") or {}).get("forced")) or bool(re.search(r"sign|song|forced", (st.get("tags") or {}).get("title") or "", re.I))
+    """Forced / signs & songs tracks are not dialogue subtitles. The track's name decides first: 'Signs & Songs' or 'Forced' is signs, whatever
+    the flags say. A forced flag on its own is not enough: release groups set it on whole dialogue tracks (2026-12-16: an 'English (SDH)' track
+    with 1,059 lines, flagged forced, made nine episodes look subtitle-less). So a flagged track named as a full one (SDH, CC, Full) or with as many
+    lines as dialogue (4 or more a minute, the same line tag_subs draws between sparse and dialogue) counts as dialogue."""
+    title = (st.get("tags") or {}).get("title") or ""
+    if SIGNS_TITLE.search(title): return True
+    if not (st.get("disposition") or {}).get("forced"): return False
+    if FULL_SUB_TITLE.search(title): return False
+    pm = sub_lines_per_min(st)
+    return not (pm is not None and pm >= 4 and st.get("codec_name") in TEXT_SUB_CODECS)
+# ---------- files shared with a download (hard links) ----------
+SHARED_NOTE = "skipped: shared with a download that is still seeding (hard link) - Plex picks the track instead"
+SHARED_REFUSAL = ("This file is also the copy your download client is still sharing, so changing it here would change that download too. "
+                  "Nothing was changed. Once the download is removed from your download client, this works again.")
+def shared_with_download(path):
+    """True when the file has a second name on disk (a hard link). Sonarr and Radarr import torrents that way, so the library file IS the file the
+    download client is seeding. An in-place edit (mkvpropedit) changes the torrent's data: the client finds a bad piece, downloads it again, the file's
+    time changes and the night edits it once more (one file was edited 35 nights in a row). Fixes that build a new file and swap it in are safe.
+    A file that cannot be looked at counts as shared: an in-place edit is never worth that risk. Checked again every time, so a file whose
+    download has been removed (one name left) is handled again."""
+    try: return os.stat(path).st_nlink > 1
+    except OSError: return True
 def tag_subs(path, streams=None):
     """Tag every untagged text subtitle track in an mkv with the language sniffed from its text. Returns (changes, note)."""
     if not path.lower().endswith(".mkv"): return [], "not an mkv"
+    if shared_with_download(path): return [], SHARED_NOTE
     ok, pr = ffprobe(path)
     if not ok: return [], f"ffprobe failed: {pr}"
     subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle"]; cmd = ["mkvpropedit", path]; changes = []
@@ -1190,6 +1352,7 @@ def tag_subs(path, streams=None):
         if per_min < 4 and not is_signs(st): cmd += ["--set", "flag-forced=1"]; what += " (sparse -> forced/signs)"
         changes.append(what)
     if len(cmd) == 2: return [], "; ".join(changes) or "no untagged text subtitle tracks"
+    if shared_with_download(path): return [], SHARED_NOTE   # again right before the edit: the sniffing above takes a while
     guard_write(f"{cmd[0]} on a media file"); tok = lock_take(path, "labelling the subtitles")
     try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     finally: lock_drop(tok)
@@ -1254,7 +1417,7 @@ def real_duration(path, mtime=None, conn=None):
     best = 0.0
     for sel in ("a:0", "v:0"):
         try:
-            o = subprocess.run(["ffprobe", "-v", "error", "-select_streams", sel, "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-read_intervals", "99999", path], capture_output=True, text=True, timeout=120).stdout.strip().splitlines()
+            o = run_capped(["ffprobe", "-v", "error", "-select_streams", sel, "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-read_intervals", "99999", path], 120, text=True).stdout.strip().splitlines()
             if o: best = max(best, float(o[-1]))
         except Exception: pass
     REALDUR_CACHE[path] = (mt, best or None)
@@ -1440,24 +1603,43 @@ def check(it, bz_eps, bz_movs, profile=None, rt_profile=None):
             F("TRUEHD_ONLY", "low", f"only lossless audio ({', '.join(sorted({(s.get('profile') or s.get('codec_name') or '?') for s in a}))}) - no AC3/EAC3 fallback track, PS5/Shield transcode")
     return apply_device_profiles(out)
 
-def orphan_scan(items, roots):
-    """Walk the arr root folders for video files no arr manages."""
+TMP_KINDS_RE = re.compile(r"\.(?:remux|fixtag|fixheader|fixsync|subsync)\.tmp(\.[A-Za-z0-9]+)$")   # the new copy a repair writes beside the file before the swap
+def tmp_original(path):
+    """'Show.fixsync.tmp.mkv' -> 'Show.mkv': the file one of Auditarr's own repairs was making a new copy of; None for any other name.
+    A rewrap writes an .mkv from another container, so 'Show.remux.tmp.mkv' belongs to the 'Show.mp4' (or .avi ...) that is there."""
+    m = TMP_KINDS_RE.search(path or "")
+    if not m: return None
+    stem = path[:m.start()]; same = stem + m.group(1)
+    if m.group(0).startswith(".remux.") and not os.path.exists(same):
+        return next((stem + x for x in sorted(VIDEO_EXT) if os.path.exists(stem + x)), same)
+    return same
+def orphan_scan(items, roots, leftovers=None, skip=None):
+    """Walk the arr root folders for video files no arr manages. A half-made copy of one of Auditarr's own repairs that sits beside its
+    original is not a video of the library (#J): it is left out and, when `leftovers` is a list, added to it for clean_leftovers().
+    #97: a folder in `skip` (default ORPHAN_SKIP) is never entered, so nothing below it becomes a row and its files are not even listed."""
     known = {os.path.normpath(it["path"]) for it in items if it.get("path")}; known_dirs = {}
     for it in items:   # only files that are really there can be a 'twin' - an arr entry whose file is gone is a stale record, not a duplicate
         if it.get("path") and not it.get("missing"): known_dirs.setdefault(os.path.dirname(os.path.normpath(it["path"])), []).append(os.path.basename(it["path"]).lower())
-    out = []; seen_roots = set(); n = 0
+    skip = set(ORPHAN_SKIP if skip is None else skip)
+    out = []; seen_roots = set(); n = 0; n_skip = 0
     for app, rs in roots.items():
         for root in rs:
             root = os.path.normpath(root)
             if root in seen_roots or not os.path.isdir(root): continue
-            seen_roots.add(root); progress("orphans", f"walking {root}")
+            seen_roots.add(root)
+            if any(under(root, s) for s in skip): log(f"orphan scan: {root} is a skipped folder (ORPHAN_SKIP) - not walked"); n_skip += 1; continue
+            progress("orphans", f"walking {root}")
             for d, dirs, files in os.walk(root):
-                dirs[:] = [x for x in dirs if x.lower() not in EXTRAS_DIRS and not x.startswith(".")]
+                kept = [x for x in dirs if x.lower() not in EXTRAS_DIRS and not x.startswith(".")]
+                dirs[:] = [x for x in kept if os.path.join(d, x) not in skip]; n_skip += len(kept) - len(dirs)   # os.walk joins without a trailing slash, the same form ORPHAN_SKIP is kept in
                 for f in files:
                     ext = os.path.splitext(f)[1].lower()
                     if ext not in VIDEO_EXT or f.startswith("."): continue
                     full = os.path.normpath(os.path.join(d, f)); n += 1
                     if full in known: continue
+                    if tmp_original(full) and os.path.exists(tmp_original(full)):
+                        if leftovers is not None: leftovers.append(full)
+                        continue
                     lf = f.lower()
                     if "-trailer" in lf or re.search(r"\b(trailer|featurette|deleted scene|behind the scenes)\b", lf): continue
                     try: size = os.path.getsize(full)
@@ -1468,7 +1650,86 @@ def orphan_scan(items, roots):
                     if code == "ORPHAN_FILE" and m and any(re.search(rf"s0*{int(m.group(1))}e0*{int(m.group(2))}\b", k) for k in {os.path.basename(it["path"]).lower() for it in items if it.get("path") and it.get("missing") and os.path.dirname(os.path.normpath(it["path"])) == d}):
                         out.append((code, "low", full, f"{size/1e6:.0f} MB - the arr's record for this episode points at a file that is gone (re-grab in progress / import not finished); this is probably the replacement - leave it, the arr will adopt it on rescan")); continue
                     out.append((code, sev, full, f"{size/1e6:.0f} MB in {app} root {root} - not managed by any arr" + (" (same episode as a managed file)" if code == "DUPLICATE_VIDEO" else "")))
-    log(f"orphan scan: {n} video files on disk, {len(out)} unmanaged"); return out
+    log(f"orphan scan: {n} video files on disk, {len(out)} unmanaged" + (f", {n_skip} skipped folder(s) not walked" if n_skip else "")); return out
+WALK_CODES = ("ORPHAN_FILE", "DUPLICATE_VIDEO")   # the rows only the walk of the root folders makes: the ones ORPHAN_SKIP takes away
+def known_roots(conn):
+    """The arr root folders the last audit was told about (kv arr_roots, app -> [folders]); {} before the first audit."""
+    try: raw = json.loads((conn.execute("SELECT v FROM kv WHERE k='arr_roots'").fetchone() or ["{}"])[0])
+    except Exception: return {}
+    return {a: [os.path.normpath(r) for r in rs if isinstance(r, str) and r] for a, rs in (raw.items() if isinstance(raw, dict) else []) if isinstance(rs, list)}
+def remember_roots(conn, apps, roots):
+    """Keep the root folders each app answered with this run; an app that did not answer keeps last run's list, one no longer set up is dropped."""
+    keep = {a: v for a, v in known_roots(conn).items() if a in apps}; keep.update({a: list(v) for a, v in roots.items()})
+    conn.execute("INSERT OR REPLACE INTO kv VALUES('arr_roots',?)", (json.dumps(keep),)); conn.commit()
+def skip_notes(folders, roots):
+    """{folder: plain sentence} for each skipped folder that does not do what its name suggests: it holds a whole root folder (nothing there is
+    checked), or it is outside every root folder (the walk never goes there anyway). Nothing is said before the first audit: no roots known yet."""
+    flat = sorted({r for rs in roots.values() for r in rs})
+    if not flat: return {}
+    out = {}
+    for f in folders:
+        whole = [r for r in flat if under(r, f)]
+        if whole: out[f] = SAY_SKIP_WHOLE_ROOT.format(root=whole[0])
+        elif not any(under(f, r) for r in flat): out[f] = SAY_SKIP_OUTSIDE
+    return out
+def skip_target(path, roots, detail=""):
+    """The folder 'Skip this folder' suggests for an unknown file: the top folder just below the root folder that holds it (root /data/media/tv,
+    file /data/media/tv/Anime/Show/ep.mkv -> /data/media/tv/Anime). The root named in the row's own detail counts too. None for a file that
+    sits straight in a root folder: skipping that would skip the whole root."""
+    p = os.path.normpath(path or ""); flat = [r for rs in roots.values() for r in rs]
+    m = re.search(r" in \w+ root (/.*?) - not managed", detail or "")
+    if m: flat.append(os.path.normpath(m.group(1)))
+    hits = sorted({r for r in flat if r != "/" and p.startswith(r + "/")}, key=len, reverse=True)
+    if not hits: return None
+    rest = p[len(hits[0]) + 1:].split("/")
+    return os.path.join(hits[0], rest[0]) if len(rest) > 1 else None
+def skip_changed(conn, old, new):
+    """ORPHAN_SKIP was changed on the page. Rows below a folder just added close at once (the next audit would close them anyway); rows that
+    were closed that way come back at once when the folder is taken off the list again, if their file is still there. -> (closed, back)"""
+    try: memo = json.loads((conn.execute("SELECT v FROM kv WHERE k='orphan_skip_closed'").fetchone() or ["{}"])[0])
+    except Exception: memo = {}
+    memo = memo if isinstance(memo, dict) else {}; now = time.time(); closed = back = 0; q = ",".join("?" * len(WALK_CODES))
+    for f in [x for x in new if x not in old]:
+        ids = [i for i, p in conn.execute(f"SELECT id, path FROM finding WHERE resolved_at IS NULL AND app='disk' AND check_code IN ({q})", WALK_CODES) if p and under(os.path.normpath(p), f)]
+        conn.executemany("UPDATE finding SET resolved_at=? WHERE id=?", [(now, i) for i in ids]); closed += len(ids); memo[f] = now   # the time marks exactly the rows this skip closed
+    for f in [x for x in old if x not in new]:
+        t = memo.pop(f, None)
+        if t is None: continue
+        ids = [i for i, p in conn.execute(f"SELECT id, path FROM finding WHERE resolved_at=? AND app='disk' AND check_code IN ({q})", (t, *WALK_CODES))
+               if p and under(os.path.normpath(p), f) and not any(under(os.path.normpath(p), s) for s in new) and os.path.exists(p)]
+        conn.executemany("UPDATE finding SET resolved_at=NULL WHERE id=?", [(i,) for i in ids]); back += len(ids)
+    conn.execute("INSERT OR REPLACE INTO kv VALUES('orphan_skip_closed',?)", (json.dumps(memo),)); conn.commit()
+    if closed or back: log(f"skipped folders: {closed} unknown-file row(s) closed, {back} back")
+    return closed, back
+def orphan_skip_info(conn):
+    """What Setup, About, Settings and the page say about ORPHAN_SKIP, so a skip is never invisible: the folders, where the list comes from,
+    a plain note for a folder that needs one, and env entries that had to be left out."""
+    return dict(scan=ORPHAN_SCAN, folders=list(ORPHAN_SKIP), notes=skip_notes(ORPHAN_SKIP, known_roots(conn)), left_out=parse_skip(setting("ORPHAN_SKIP"))[1],
+                source="saved on the page" if "ORPHAN_SKIP" in SETTINGS else "container env" if E("ORPHAN_SKIP") is not None else "default")
+
+def clean_leftovers(conn, paths, now=None):
+    """#J: half-made copies a repair left behind when it was stopped half-way (a restart during a remux). Only one that is older than
+    LOCK_STALE_H hours, whose original is still in place and that nobody is working on goes to the trash (kept like a duplicate, never
+    deleted here). A read-only copy leaves them alone. -> how many moved"""
+    if READ_ONLY:
+        if paths: log(f"read-only: {len(paths)} half-made cop{'y' if len(paths) == 1 else 'ies'} left where they are")
+        return 0
+    now = now or time.time(); n = 0
+    for p in paths:
+        orig = tmp_original(p)
+        try: age = now - os.stat(p).st_mtime
+        except OSError: continue
+        if not orig or not os.path.exists(orig) or age < LOCK_STALE_H * 3600: continue   # still being written, or the original is not there
+        mk = _lock_marker(orig)
+        with _LOCKS_GUARD: mine = bool(mk and _LOCKS.get(mk))
+        if mine or lock_holder(orig) or lock_holder(p): continue   # a repair (here or in Dedupearr) is working on that file right now
+        why = f"a half-made copy left behind by a repair that was stopped; {os.path.basename(orig)} itself is still in place"
+        try:
+            dest, moved = quarantine(conn, p, why, "dedupe"); n += 1
+            record_action(conn, "on", "leftover", "disk", p, os.path.basename(p), f"half-made copy, untouched for {age / 3600:.0f} hours", f"moved {len(moved)} file(s) to {dest}")
+        except Exception as e: record_action(conn, "on", "leftover", "disk", p, os.path.basename(p), "half-made copy", err_result(e))
+    if n: log(f"leftovers: {n} half-made cop{'y' if n == 1 else 'ies'} moved to the trash")
+    return n
 
 ARR_GAP = "the arr did not list this file"   # marker in the detail: no bulk Move to trash, Rescan in the arr comes first (#30)
 def arr_folder_of(path, folders=None):
@@ -1494,21 +1755,70 @@ def quarantine(conn, path, why, kind="regrab", sidecars=True):
     guard_write(f"move to trash {path}"); tok = lock_take(path, "moving it to the trash")
     try: return _quarantine(conn, path, why, kind, sidecars)
     finally: lock_drop(tok)
+SAY_RESTORE_KEPT = "{names} stayed in the trash because a newer file of that name is in the library now"   # plain sentences of the trash, linted in tests/plain_language.py
+SAY_LATER_COPY = "the file from before the first re-download was put back; this later copy stays in the trash until it is purged"
+SAY_PURGE_KEPT = "{n} file(s) stay in the trash while a re-download is still waiting: they come back if nothing arrives."
+MEDIA_ROOT = "/data"   # a trashed file keeps its path below this root, so its place in the library can be read from its place in the trash
+SIDECAR_EXT = SUB_EXT | {".nfo", ".jpg", ".png"}
+_TRASH_GUARD = threading.RLock()   # one move into or out of the trash at a time, so two moves can never pick the same free place
+def trash_rel(path):
+    """The path a file keeps inside the trash: below MEDIA_ROOT, or the whole path for a file outside it (never '..', which would leave the date folder)."""
+    rel = os.path.relpath(path, MEDIA_ROOT)
+    return path.lstrip(os.sep) if rel == os.pardir or rel.startswith(os.pardir + os.sep) else rel
+def is_trash_slot(name): return bool(re.fullmatch(r"\+\d+", name or ""))
+def _trash_place(kind, rel_dir, names):
+    """#A: the folder one move goes into. TRASH/<kind>/<today>/ for the first move of these names today, then TRASH/<kind>/<today>/+2/, +3/ ...
+    A move never lands on a file that is already in the trash: two fixes of one file on one day keep both earlier versions."""
+    day = os.path.join(TRASH_DIR, kind, datetime.date.today().isoformat())
+    for n in range(1, 10000):
+        d = os.path.join(day if n == 1 else os.path.join(day, f"+{n}"), rel_dir)
+        if not any(os.path.lexists(os.path.join(d, x)) for x in names): return d
+    raise RuntimeError("the trash has no free place left for this file today")
+def sidecar_names(names, base):
+    """The subtitle, info and picture files among `names` (one folder) that belong to the video `base`: their name continues the video's name,
+    unless it continues a longer video name in the same folder (Movie.2020.Extended.en.srt belongs to Movie.2020.Extended.mkv, not Movie.2020.mkv)."""
+    stem = os.path.splitext(base)[0]
+    longer = [os.path.splitext(n)[0] for n in names if n != base and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in VIDEO_EXT]
+    return sorted(n for n in names if n != base and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in SIDECAR_EXT and not any(n.startswith(v + ".") for v in longer))
+def _trash_log_line(ts, why, src, dst, move, main=None):
+    why = re.sub(r"[\t\r\n]+", " ", str(why))
+    return f"{ts}\t{why}\t{src}\t->\t{dst}\tmove={move}" + (f"\twith={main}" if main else "") + "\n"
+def trash_log():
+    """What LOG.txt says about each place in the trash: {dest: {ts, why, orig, move, main}}. The last line about a place wins; a restore
+    empties the place. 'move' ties the files of one move together; 'main' is set on a sidecar and names the file it went with.
+    Lines written before #A have no move id."""
+    out = {}
+    try: fh = open(os.path.join(TRASH_DIR, "LOG.txt"), encoding="utf-8", errors="surrogateescape")
+    except OSError: return out
+    with fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 5 or parts[3] != "->": continue
+            if parts[1] == "restore": out.pop(parts[2], None); continue   # '<ts> restore <trash place> -> <library path>'
+            extra = dict(x.split("=", 1) for x in parts[5:] if "=" in x)
+            out[parts[4]] = dict(ts=parts[0], why=parts[1], orig=parts[2], move=extra.get("move", ""), main=extra.get("with", ""))
+    return out
 def _quarantine(conn, path, why, kind, sidecars):
-    rel = os.path.relpath(path, "/data"); dest = os.path.join(TRASH_DIR, kind, datetime.date.today().isoformat(), rel)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    moved = []
-    d, base = os.path.split(path); stem = os.path.splitext(base)[0]
-    for n in os.listdir(d):
-        if n == base or (sidecars and n.startswith(stem + ".") and os.path.splitext(n)[1].lower() in SUB_EXT | {".nfo", ".jpg", ".png"}):
-            src = os.path.join(d, n); dst = os.path.join(os.path.dirname(dest), n)
-            try: os.rename(src, dst)
-            except OSError:
-                import shutil; shutil.move(src, dst)
-            try: os.utime(dst, None)                       # stamp the quarantine time; purge must never see the original mtime
-            except OSError: pass
-            moved.append(n)
-    with open(os.path.join(TRASH_DIR, "LOG.txt"), "a") as f: f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}\t{why}\t{path}\t->\t{dest}\n")
+    d, base = os.path.split(path)
+    names = [base] + (sidecar_names(os.listdir(d), base) if sidecars else [])
+    with _TRASH_GUARD:
+        place = _trash_place(kind, os.path.dirname(trash_rel(path)), names); os.makedirs(place, exist_ok=True)
+        dest = os.path.join(place, base); move = os.urandom(6).hex(); moved = []
+        for n in names:   # the file itself first: if it cannot move, nothing has
+            src = os.path.join(d, n); dst = os.path.join(place, n)
+            try:
+                if os.path.lexists(dst): raise FileExistsError(dst)   # never replace anything already in the trash
+                try: os.rename(src, dst)
+                except OSError as e:
+                    if isinstance(e, FileNotFoundError) or os.path.lexists(dst): raise
+                    import shutil; shutil.move(src, dst)   # another disk: copy, then remove the original
+            except OSError as e:
+                if n == base: raise
+                log(f"trash: {n} stays where it is ({e!r})"); continue
+            moved.append(n)   # H6: the file keeps its own times (a hard link shares them with a seeding torrent); when it was moved is in LOG.txt and the date folder
+        ts = datetime.datetime.now().isoformat(timespec='seconds')
+        with open(os.path.join(TRASH_DIR, "LOG.txt"), "a", encoding="utf-8", errors="surrogateescape") as f:
+            f.write("".join(_trash_log_line(ts, why, os.path.join(d, n), os.path.join(place, n), move, None if n == base else dest) for n in moved))
     return dest, moved
 def backup_state(conn, keep=14):
     """Consistent nightly snapshot of state.db (+ ignore.txt) into /config/backups so the appdata backup grabs a clean copy."""
@@ -1521,9 +1831,21 @@ def backup_state(conn, keep=14):
             if os.path.exists(ig): os.remove(ig)
         return os.path.join(d, f"state-{stamp}.db")
     except Exception as e: log("backup:", repr(e)); return None
+def regrab_keeps(conn):
+    """#F: what a re-download that is still waiting needs from the trash: its original and the sidecars moved with it (normalised paths).
+    Neither the nightly purge nor 'Delete all now' removes these while it waits, whatever the retention says (the wait may be longer
+    than the retention); once the re-download is decided (replacement imported, original put back, given up) the retention applies again."""
+    keep = set(); logmap = trash_log()
+    for dest, orig in conn.execute("SELECT trash_dest, orig_path FROM regrab WHERE status='pending'").fetchall():
+        if not dest: continue
+        keep.add(os.path.normpath(dest)); keep.update(os.path.normpath(p) for p, _ in moved_with(dest, orig or "", logmap))
+        if not (logmap.get(dest) or {}).get("move"):   # a move from before #A: every sidecar beside it that continues its name (keeping too much is the safe side)
+            try: keep.update(os.path.normpath(os.path.join(os.path.dirname(dest), n)) for n in sidecar_names(os.listdir(os.path.dirname(dest)), os.path.basename(dest)))
+            except OSError: pass
+    return keep
 def purge_trash(conn):
     if not os.path.isdir(TRASH_DIR): return 0
-    today = datetime.date.today(); n = 0; freed = 0
+    today = datetime.date.today(); n = 0; freed = 0; keep = regrab_keeps(conn); kept = 0
     for d, dirs, files in os.walk(TRASH_DIR, topdown=False):
         parts = os.path.relpath(d, TRASH_DIR).split(os.sep)
         kind, day = (parts[0], parts[1]) if len(parts) > 1 and parts[0] in TRASH_KEEP else ("regrab", parts[0])   # legacy <date>/ dirs = 14 days
@@ -1532,6 +1854,9 @@ def purge_trash(conn):
         for f in files:
             p = os.path.join(d, f)
             if f == "LOG.txt": continue
+            if os.path.normpath(p) in keep: kept += 1; continue   # #F: a re-download still waits for it
+            try: guard_write(f"purge {p}")   # #D: a read-only copy deletes nothing (and counts the attempt)
+            except ReadOnly: return 0
             try:
                 st = os.stat(p)
                 if os.path.realpath(p).startswith(os.path.realpath(TRASH_DIR) + os.sep): os.remove(p); n += 1; freed += st.st_size
@@ -1539,7 +1864,8 @@ def purge_trash(conn):
         if d != TRASH_DIR and not os.listdir(d):
             try: os.rmdir(d)
             except OSError: pass
-    if n: record_action(conn, "on", "purge", "trash", TRASH_DIR, f"{n} files", f"past retention (dedupe {TRASH_DAYS_DEDUPE} d, regrab {TRASH_DAYS} d)", f"freed {freed/1e9:.1f} GB")
+    if kept: log(f"purge: kept {kept} file(s) a re-download still waits for")
+    if n: record_action(conn, "on", "purge", "trash", TRASH_DIR, f"{n} files", f"past retention (dedupe {TRASH_DAYS_DEDUPE} d, regrab {TRASH_DAYS} d)", f"freed {freed/1e9:.1f} GB" + (f"; kept {kept} file(s) a re-download still waits for" if kept else ""))
     return n
 def trash_stats():
     tot = 0; n = 0
@@ -1571,6 +1897,16 @@ def do_rescans(conn, apps, items):
         except Exception as e: record_action(conn, "on", "rescan", app, pid, it["title"], json.dumps(cmd), err_result(e))
     if len(targets) > ARR_RESCAN_MAX: log(f"rescan: {len(targets) - ARR_RESCAN_MAX} more deferred to next run")
     return done
+def twin_still_good(path):
+    """#H: the managed copy of a duplicate, checked again right before the duplicate goes to the trash (the list was read at the start of
+    the run, which can be hours earlier): still there, not empty, and readable with a picture. -> '' when it is, else why not."""
+    try: size = os.path.getsize(path)
+    except OSError: return "the managed copy is gone now"
+    if size <= 0: return "the managed copy is empty now"
+    try: ok, pr = ffprobe(path)
+    except Exception: ok, pr = False, {}
+    if not ok or not any(s.get("codec_type") == "video" for s in (pr or {}).get("streams", [])): return "the managed copy cannot be read now"
+    return ""
 def do_dedupe(conn, items, run_started):
     """Quarantine unmanaged duplicate video files that sit next to the arr-managed copy of the same episode."""
     mode = gate(cfg("DEDUPE", DEDUPE), "DEDUPE"); mx = int(cfg("DEDUPE_MAX", DEDUPE_MAX)); min_runs = int(cfg("DEDUPE_MIN_RUNS", DEDUPE_MIN_RUNS))
@@ -1595,6 +1931,8 @@ def do_dedupe(conn, items, run_started):
         plan = f"quarantine {os.path.basename(path)} ({dsize/1e6:.0f} MB); keeping managed {os.path.basename(twin['path'])} ({(twin.get('disk_size') or 0)/1e6:.0f} MB, {twin['app']} {twin['label']})"
         if mode == "dryrun": record_action(conn, "dryrun", "dedupe", "disk", fid, label, plan, "would move to trash"); done += 1; continue
         if lock_holder(path): skipped += 1; continue   # Dedupearr has the file right now: tomorrow night
+        bad = twin_still_good(twin["path"])
+        if bad: record_action(conn, mode, "dedupe", "disk", fid, label, plan, f"skipped: {bad} - the duplicate stays where it is"); skipped += 1; continue
         try:
             dest, moved = quarantine(conn, path, f"dedupe twin={twin['path']}", "dedupe"); queue_plex(path)
             record_action(conn, "on", "dedupe", "disk", fid, label, plan, f"moved {len(moved)} file(s) to {dest}"); done += 1
@@ -1605,7 +1943,7 @@ def do_dedupe(conn, items, run_started):
 # #40 (lesson of #35: one season failed the same nightly fix every pass, 88 errors a day). One back-off for every nightly fix:
 # after a failure the file waits 1 day, then 3, then 7; after the 3rd failure the night gives up on it until the file changes, and Today says so.
 BACKOFF_DAYS = (1, 3, 7); GIVE_UP_AFTER = 3
-FIX_WORDS = {"fixheader": "fix the time bar", "subtag": "label the subtitles", "fixdefaults": "set the default tracks", "whisper": "make AI subtitles", "dedupe": "move the duplicate to the trash"}
+FIX_WORDS = {"fixheader": "fix the time bar", "subtag": "label the subtitles", "fixdefaults": "set the default tracks", "whisper": "make AI subtitles", "dedupe": "move the duplicate to the trash", "verify": "check what the file really is"}
 def _mt(path, mtime=None):
     if mtime is not None: return float(mtime)
     try: return os.stat(path).st_mtime
@@ -1636,12 +1974,15 @@ def do_subtag(conn, items, found):
     mode = gate(setting("SUBTAG"), "SUBTAG"); mx = int(setting("SUBTAG_MAX"))
     if mode == "off": return 0
     seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM subtag_seen")}; done = 0; looked = 0
+    was_shared = {r[0] for r in conn.execute("SELECT path FROM subtag_seen WHERE result LIKE 'skipped: shared%'")}
     for it in items:
         if done >= mx or looked >= mx * 3: break
         if not it.get("und_subs") or not (it.get("path") or "").lower().endswith(".mkv") or it["intent"]["ignore"]: continue
         if not (found.get((it["app"], it["fid"]), set()) & {"NO_SUBS", "UND_AUDIO_NO_SUBS"}): continue
-        if abs((seen.get(it["path"]) or 0) - (it.get("mtime") or 0)) < 1: continue      # already judged this exact file
+        if abs((seen.get(it["path"]) or 0) - (it.get("mtime") or 0)) < 1 and not (it["path"] in was_shared and not shared_with_download(it["path"])): continue   # already judged this exact file (one skipped as shared: again once the download lets go of it)
         if fix_wait(conn, "subtag", it["path"], it.get("mtime")) or lock_holder(it["path"]): continue   # Dedupearr has the file right now: tomorrow night
+        if shared_with_download(it["path"]):   # the download client is still seeding this very file: labelling it in place would change the torrent's data
+            conn.execute("INSERT OR REPLACE INTO subtag_seen VALUES(?,?,?,?)", (it["path"], it.get("mtime"), SHARED_NOTE, time.time())); continue
         looked += 1
         if mode == "dryrun": record_action(conn, "dryrun", "subtag", it["app"], it["fid"], it["label"], f"{it['und_subs']} untagged subtitle track(s)", "would sniff + tag"); done += 1; continue
         try:
@@ -1784,11 +2125,18 @@ def wanted_langs(it):
 def _sub_rank(st):
     t = ((st.get("tags") or {}).get("title") or "").lower(); d = st.get("disposition") or {}
     return (1 if (d.get("forced") or "forced" in t or "sign" in t or "song" in t) else 0) + (1 if ("sdh" in t or "cc" in t or d.get("hearing_impaired")) else 0) + (1 if "weeb" in t or "honorific" in t else 0)
+def flags_known(streams):
+    """True when the probe says, for every one of these tracks, which flags it carries (default, forced...). Until 2026-12-16 the probe asked for them
+    the wrong way and every track looked flagless, so the night rewrote thousands of files whose default tracks were already right.
+    A track whose flags are unknown must never lead to a write."""
+    return all(isinstance(st.get("disposition"), dict) and "default" in st["disposition"] for st in streams)
 def plan_defaults(it):
-    """Which audio/subtitle track should be default. Returns (audio_pos, sub_pos, reason) with 1-based positions among audio / subtitle tracks, or None."""
+    """Which audio/subtitle track should be default. Returns (audio_pos, sub_pos, reason) with 1-based positions among audio / subtitle tracks, or None.
+    None as well when the probe does not say which tracks are default now (an old cached probe): nothing is planned on a guess."""
     pr = it.get("probe") or {}
     if not it.get("probe_ok") or not pr: return None
     a = [st for st in pr.get("streams", []) if st.get("codec_type") == "audio"]; subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle"]
+    if not flags_known(a + subs): return None
     want_a, want_s = wanted_langs(it)
     ap = None
     for w in want_a:
@@ -1817,6 +2165,7 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
         for i in range(1, n_audio + 1): cmd += ["--edit", f"track:a{i}", "--set", f"flag-default={1 if i == ap else 0}"]
     if sp is not None:
         for i in range(1, n_subs + 1): cmd += ["--edit", f"track:s{i}", "--set", f"flag-default={1 if i == sp else 0}"]
+    if shared_with_download(path): return False, SHARED_NOTE   # last line of defence; the night skips such files before it gets here
     guard_write(f"{cmd[0]} on a media file"); tok = lock_take(path, "setting the default tracks")
     try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     finally: lock_drop(tok)
@@ -1824,25 +2173,31 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
 def do_track_prefs(conn, items):
     mode = gate(setting("TRACK_PREFS"), "TRACK_PREFS")
     if mode == "off": return 0, 0
-    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0
+    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0
     failed = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'failed:%'")}   # a failure follows the shared back-off (#40) instead of the 'seen' rule
+    was_shared = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'skipped: shared%'")}
     for it in items:
         if done >= mx: break
         pth = it.get("path") or ""
         if not pth.lower().endswith(".mkv") or it.get("missing") or it["intent"]["ignore"] or it["app"] == "whisparr": continue
         if pth in failed:
             if fix_wait(conn, "fixdefaults", pth, it.get("mtime")): continue
-        elif abs((seen.get(pth) or 0) - (it.get("mtime") or 0)) < 1: continue
+        elif abs((seen.get(pth) or 0) - (it.get("mtime") or 0)) < 1 and not (pth in was_shared and not shared_with_download(pth)): continue   # judged already; one skipped as shared gets another look once the download lets go of it
         if lock_holder(pth): continue   # Dedupearr has the file right now: tomorrow night
         if not is_matroska(it):   # an MP4 saved with a .mkv name: mkvpropedit cannot edit it, so remember and skip instead of failing every night
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "skipped: MP4 inside a .mkv name")); continue
+        if not flags_known([st for st in (it.get("probe") or {}).get("streams", []) if st.get("codec_type") in ("audio", "subtitle")]): continue   # probed before the flags were read: decide on a later night, never on a guess
         plan = plan_defaults(it)
         if not plan:
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "ok")); continue
+        if shared_with_download(pth):   # the download client is still seeding this very file: an edit would change the torrent's data. Plex's own choice (do_plex_select) still applies
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
         ap, sp, why = plan; planned += 1
         if mode == "dryrun": record_action(conn, "dryrun", "fixdefaults", it["app"], it["fid"], it["label"], why, "would set flags"); done += 1; continue
         pr = it.get("probe") or {}; na = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "audio"); ns = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "subtitle")
         ok, msg = apply_defaults(pth, ap, sp, na, ns)
+        if not ok and msg == SHARED_NOTE:   # it became shared after the check above: same as a skip, not a failure
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
         if ok:
             try: mt = os.stat(pth).st_mtime
             except OSError: mt = it.get("mtime")
@@ -1853,6 +2208,7 @@ def do_track_prefs(conn, items):
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), f"failed: {msg[-120:]}")); fix_failed(conn, "fixdefaults", pth, msg, it.get("mtime"))
     conn.commit()
     if done or planned: log(f"track prefs: {done} files' default flags set ({planned} needed it)")
+    if shared: log(f"track prefs: {shared} file(s) left alone: shared with a download that is still seeding (Plex picks the tracks for them instead)")
     return done, planned
 def do_plex_select(conn, items):
     """Make Plex (owner account) pick the wanted audio/subtitle stream per episode/movie. Budgeted; remembered per item."""
@@ -2017,9 +2373,10 @@ def write_reports(conn, run_info):
                         "CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, check_code, label").fetchall()
     acts = conn.execute("SELECT ts,mode,kind,app,label,detail,result FROM action ORDER BY ts DESC LIMIT 100").fetchall()
     now = time.time(); by_code = {}; data = []
-    links = {(a, f): (p, ar) for a, f, p, ar in conn.execute("SELECT app,fid,plex,arr FROM links")}; up = upcoming_map(conn)
+    links = {(a, f): (p, ar) for a, f, p, ar in conn.execute("SELECT app,fid,plex,arr FROM links")}; up = upcoming_map(conn); roots_ = known_roots(conn)
     for r in rows:
         d = dict(id=r[0], app=r[1], check=r[2], name=check_name(r[2]), severity=r[3], sev_name=SEV_NAMES.get(r[3], r[3]), plain=plain_sentence(r[2], r[3], r[4], r[6], r[1]), title=r[4], path=r[5], detail=r[6], first_seen=datetime.datetime.fromtimestamp(r[7]).isoformat(timespec="minutes"), age_days=round((now - r[7]) / 86400, 1), library=lib_of(r[5], r[1]), upcoming=(r[1], r[9]) in up, watching=up.get((r[1], r[9])) == "watching", plex=links.get((r[1], r[9]), (None, None))[0], arr=links.get((r[1], r[9]), (None, None))[1])
+        if r[1] == "disk" and r[2] in WALK_CODES: d["skip_dir"] = skip_target(r[5], roots_, r[6])   # #97: the folder the page's 'Skip this folder' suggests
         data.append(d); by_code.setdefault(r[2], []).append(d)
     act_list = [dict(ts=datetime.datetime.fromtimestamp(a[0]).isoformat(timespec="minutes"), mode=a[1], kind=a[2], app=a[3], title=a[4], detail=a[5], result=a[6]) for a in acts]
     json.dump(dict(generated=datetime.datetime.now().isoformat(timespec="seconds"), run=run_info, counts={k: len(v) for k, v in by_code.items()},
@@ -2062,8 +2419,9 @@ def run_once():
     started = time.time(); os.makedirs(CONFIG_DIR, exist_ok=True); conn = db(); load_settings(conn)
     log(f"run start (ARR_RESCAN={cfg('ARR_RESCAN',ARR_RESCAN)} DEDUPE={cfg('DEDUPE',DEDUPE)} REMEDIATE={cfg('REMEDIATE',REMEDIATE)} PAPERCLIP={cfg('PAPERCLIP',PAPERCLIP)} PLEX={setting('PLEX_CHECK')}/{setting('PLEX_REFRESH')} overrides={OVR} saved={SETTINGS})")
     PROGRESS["actions"] = []; PROGRESS["recent"] = []; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
-    apps = arr_apps(); items, roots = collect(apps)
+    apps = arr_apps(); items, roots = collect(apps); remember_roots(conn, apps, roots)   # #97: Setup and Settings say when a skipped folder lies outside them
     if not items: log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
+    if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
     seen = set(); new = []
@@ -2123,10 +2481,13 @@ def run_once():
                     fresh[(app_, pid_)] = {os.path.normpath(r_.get("path") or "") for r_ in rows_}
                 except Exception: fresh[(app_, pid_)] = set()
             return os.path.normpath(full) in fresh[(app_, pid_)]
-        for code, sev, full, detail in orphan_scan(items, roots):
+        leftovers = []
+        for code, sev, full, detail in orphan_scan(items, roots, leftovers):
             if arr_has_now(full): log(f"orphan scan: {os.path.basename(full)[:70]} - the arr imported it while this run was going; not an orphan"); continue
             sev, detail = gap_detail(code, sev, full, detail)
             upsert("disk", int(hashlib.sha1(full.encode()).hexdigest()[:8], 16), code, sev, os.path.basename(full), full, detail)
+        try: clean_leftovers(conn, leftovers)
+        except Exception as e: note_error("leftover clean-up:", repr(e))
     # Plex reconciliation: files the arr has but Plex never indexed
     skip_codes = set(); plex_missing_dirs = []
     if setting("PLEX_CHECK") == "on" and plex_token():
@@ -2177,6 +2538,7 @@ def run_once():
             if fid_ in {json.loads(r[0]).get("finding") for r in conn.execute("SELECT job FROM jobs WHERE status IN ('queued','running')")}: continue
             it_ = next((x for x in items if x["app"] == app_ and x["fid"] == afid_), None)
             if not it_ or not it_["ep_ids"] or not it_.get("path") or it_.get("missing"): continue
+            if fix_wait(conn, "verify", it_["path"], it_.get("mtime")): continue   # #98: a check that ran out of time waits 1, then 3, then 7 days; never every night
             enqueue(dict(type="verify", finding=fid_, app=app_, fid=afid_, path=it_["path"], parent_id=it_["parent_id"], ep_ids=it_["ep_ids"], label=label_, actor="nightly")); auto_verified += 1
     if auto_fixed or auto_verified: log(f"night automation: {auto_fixed} headers repaired, {auto_verified} content checks queued")
     try: auto_sync = do_auto_subsync(conn, apps, items); auto_sync and log(f"night automation: {auto_sync} subtitle timing check(s) queued")
@@ -2455,7 +2817,8 @@ def plan_tonight(conn):
     al = []; do_auto_audiolang(conn, plan=al); out["audio_lang"] = al
     a = []; do_auto_acceptlang(conn, apps, plan=a); out["accept_language"] = a
     out["fix_headers"] = [dict(label=l, why="repair the wrong time bar") for (l,) in conn.execute("SELECT label FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen LIMIT 10")] if gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off" else []
-    out["verify"] = [dict(label=l, why=f"check it is the right {'movie' if a_ == 'radarr' else 'episode'} ({check_name(c)})") for l, c, a_ in conn.execute("SELECT label, check_code, app FROM finding WHERE resolved_at IS NULL AND check_code IN ('RUNTIME_LONG','RUNTIME_SHORT','TITLE_MISMATCH') AND detail NOT LIKE '[verified%' AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC LIMIT ?", (int(setting("AUTO_VERIFY_MAX")),))] if gate(setting("AUTO_VERIFY"), "AUTO_VERIFY") == "on" else []
+    out["verify"] = [dict(label=l, why=f"check it is the right {'movie' if a_ == 'radarr' else 'episode'} ({check_name(c)})") for l, c, a_, p_ in conn.execute("SELECT label, check_code, app, path FROM finding WHERE resolved_at IS NULL AND check_code IN ('RUNTIME_LONG','RUNTIME_SHORT','TITLE_MISMATCH') AND detail NOT LIKE '[verified%' AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC LIMIT 300").fetchall()
+                     if not fix_wait(conn, "verify", p_ or "")][:int(setting("AUTO_VERIFY_MAX"))] if gate(setting("AUTO_VERIFY"), "AUTO_VERIFY") == "on" else []   # #98: a check waiting after running out of time is not planned
     rg = []
     if gate(setting("REMEDIATE"), "REMEDIATE") != "off":
         allowed = set(setting("REMEDIATE_CHECKS").split(",")); min_age = float(setting("REMEDIATE_MIN_AGE_HOURS")); min_runs = int(setting("REMEDIATE_MIN_RUNS"))
@@ -2583,21 +2946,68 @@ def ui_setup(conn):
     runs = conn.execute("SELECT count(*) FROM run WHERE finished IS NOT NULL").fetchone()[0]
     required_ok = all(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr")) and any(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr"))
     roots = [r for x in services for r in x.get("roots", [])]
-    return dict(services=services, first_run_done=runs > 0, runs=runs, complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok,
+    return dict(services=services, first_run_done=runs > 0, runs=runs, complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok, orphan_skip=orphan_skip_info(conn),
                 media_visible=all(r["visible"] for r in roots) if roots else None, roots=roots, data_dir="/data", hint="Mount the folder that holds your media at the same path the arrs use (e.g. -v /mnt/user/media:/data/media), or the audit cannot open the files.")
 def hook_token(conn):
     r = conn.execute("SELECT v FROM kv WHERE k='webhook_token'").fetchone()
     if r: return r[0]
     import secrets; t = secrets.token_hex(16); conn.execute("INSERT OR REPLACE INTO kv VALUES('webhook_token',?)", (t,)); conn.commit(); return t
-def hook_url(app, conn): return f"{(E('PUBLIC_URL') or f'http://{HOST_IP}:{HTTP_PORT}').rstrip('/')}/webhook/{app}?token={hook_token(conn)}"
-def hook_status(conn):
-    """Does each arr have the Auditarr webhook connection, pointing at the right URL?"""
-    apps = arr_apps(); out = []
+def hook_base():
+    """The address Sonarr and Radarr use to reach Auditarr, and where it comes from: HOOK_URL (Setup or the container) > http://HOST_IP:HTTP_PORT
+    > PUBLIC_URL > as before. PUBLIC_URL comes last: it is the address people open, often behind a sign-in page the apps cannot pass."""
+    v = str(conn_value("HOOK_URL") or "").strip().rstrip("/")
+    if v: return v, "HOOK_URL"
+    if HOST_IP: return f"http://{HOST_IP}:{HTTP_PORT}", "HOST_IP"
+    if E("PUBLIC_URL"): return E("PUBLIC_URL").rstrip("/"), "PUBLIC_URL"
+    return f"http://{HOST_IP}:{HTTP_PORT}", "default"
+def hook_url(app, conn): return f"{hook_base()[0]}/webhook/{app}?token={hook_token(conn)}"
+HOOK_MARK = "auditarr"   # Auditarr's answer to a Test event names it, so the address check can tell it from a sign-in page or another app
+HOOK_REACH_TTL = 120; _HOOK_REACH = {}   # hook address -> (checked at, ok, reason): the Setup page stays fast
+HOOK_WHY = {
+    "redirect": "That address leads to a sign-in page (or somewhere else), so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "page": "That address answers with a web page (probably a sign-in page) instead of Auditarr, so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "signin": "That address asks for a sign-in, so the apps' messages never arrive. Set the hook address to one they can reach directly.",
+    "other": "Something other than Auditarr answers at that address, so the apps' messages never arrive. Set the hook address to Auditarr's own address and port.",
+    "unreachable": "Auditarr could not reach that address itself, so the apps probably cannot either. Set the hook address to one they can reach directly.",
+}
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k): return None   # a redirect is the answer to look at, not one to follow
+def hook_reach(url, timeout=3):
+    """Does the address the apps use really reach Auditarr? Sends it a harmless Test event (what Sonarr's own Test button sends) and accepts only
+    Auditarr's own answer. A sign-in proxy in front answers with a redirect or a login page instead; Sonarr's Test passes on that (the login page
+    says 200), the Setup page said 'connected', and no import message ever arrived. Cached for two minutes per address. -> (ok, reason)"""
+    hit = _HOOK_REACH.get(url)
+    if hit and time.time() - hit[0] < HOOK_REACH_TTL: return hit[1], hit[2]
+    ok, why = _hook_reach(url, timeout); _HOOK_REACH[url] = (time.time(), ok, why); return ok, why
+def _hook_reach(url, timeout):
+    req = urllib.request.Request(url, data=json.dumps({"eventType": "Test"}).encode(), method="POST", headers={"Content-Type": "application/json", "User-Agent": "Auditarr hook check"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r: code, ctype, raw = r.status, r.headers.get("Content-Type") or "", r.read(65536)
+    except urllib.error.HTTPError as e:
+        code, ctype = e.code, (e.headers.get("Content-Type") if e.headers else "") or ""
+        try: raw = e.read(65536)
+        except Exception: raw = b""
+    except Exception: return False, HOOK_WHY["unreachable"]
+    try: j = json.loads(raw)
+    except Exception: j = None
+    if code == 200 and isinstance(j, dict) and j.get("hook") == HOOK_MARK: return True, ""
+    if 300 <= code < 400: return False, HOOK_WHY["redirect"]
+    if "html" in ctype.lower() or raw.lstrip()[:1] == b"<": return False, HOOK_WHY["page"]
+    if code in (401, 403, 407) and not isinstance(j, dict): return False, HOOK_WHY["signin"]
+    return False, HOOK_WHY["other"]
+def hook_address(conn):
+    """The hook address, where it comes from, the saved HOOK_URL (for the Setup field) and whether it really reaches Auditarr (ok None = not checked:
+    the playground's hooks are locked)."""
+    base, src = hook_base(); ok, why = (None, "") if SANDBOX else hook_reach(hook_url("sonarr", conn))
+    return dict(url=base, source=src, setting=str(conn_value("HOOK_URL") or ""), ok=ok, reason=why)
+def hook_status(conn, addr=None):
+    """Does each arr have the Auditarr webhook connection, pointing at the right address - and does that address really reach Auditarr?"""
+    apps = arr_apps(); out = []; reach = (addr or hook_address(conn))["ok"] if apps else None
     for app, (base, key, kind) in apps.items():
         try:
             mine = [n for n in api(base, key, "notification") or [] if (n.get("name") or "").lower() == "auditarr"]
-            url = next((f.get("value") for n in mine for f in n.get("fields", []) if f.get("name") == "url"), None)
-            out.append(dict(app=app, connected=bool(mine), url_ok=url == hook_url(app, conn), url=url, wants=hook_url(app, conn).split("?")[0]))
+            url = next((f.get("value") for n in mine for f in n.get("fields", []) if f.get("name") == "url"), None); same = url == hook_url(app, conn)
+            out.append(dict(app=app, connected=bool(mine), url_ok=same and reach is not False, same_address=same, reach=reach, url=(url or "").split("?")[0] or None, wants=hook_url(app, conn).split("?")[0]))   # the token stays out of the page
         except Exception as e: out.append(dict(app=app, connected=False, error=repr(e)[:120]))
     return out
 def ensure_hook(conn, app):
@@ -2613,7 +3023,9 @@ def ensure_hook(conn, app):
     if mine: body["id"] = mine[0]["id"]; r = api(base, key, f"notification/{mine[0]['id']}", "PUT", body); what = "updated"
     else: r = api(base, key, "notification", "POST", body); what = "created"
     record_action(conn, "on", "hook", app, (r or {}).get("id"), app, f"import hook {what}", url.split("?")[0])
-    return 200, {"ok": True, "what": what, "url": url.split("?")[0], "note": f"{app.capitalize()} now tells Auditarr about every import and upgrade; the new file is checked within a minute"}
+    _HOOK_REACH.pop(url, None); ok_, why_ = hook_reach(url)   # connected is not the same as arriving: say so now (freshly checked), not after weeks of silence
+    if not ok_: return 200, {"ok": True, "what": what, "url": url.split("?")[0], "reach": False, "note": f"{app.capitalize()} is connected, but its messages will not arrive yet. {why_}"}
+    return 200, {"ok": True, "what": what, "url": url.split("?")[0], "reach": True, "note": f"{app.capitalize()} now tells Auditarr about every import and upgrade; the new file is checked within a minute"}
 def whisper_followup(app, afid, path, label, minutes, since=0):
     """F14: a new download had no subtitles; Bazarr has had `minutes` to find some. If it still lists the item as wanted, make AI subtitles now instead of waiting for the nightly rule."""
     conn = db()
@@ -2766,6 +3178,24 @@ def ui_search_show(conn, body, actor):
         r = api(base, key, "command", "POST", cmd, timeout=60); out[app_] = {"items": len(ids), "command": (r or {}).get("id")}
         record_action(conn, "on", "search", app_, len(ids), show, f"{cmd['name']} for every missing item via UI by {actor}", f"{len(ids)} item(s); command {(r or {}).get('id')} {(r or {}).get('status')}")
     return 200, {"ok": True, "searched": out, "note": f"{sum(v['items'] for v in out.values())} missing item(s) searched - results land in the arr's queue; titles that stay unfound show up in the Today digest"}
+# ---------- rewrites that build a new file and swap it in ----------
+SWAP_CHANGED = ("The file changed while Auditarr was making the repaired copy (probably a new download arrived under the same name), "
+                "so the copy was thrown away and nothing was changed. The next check looks at the new file.")
+def file_sig(path):
+    """Which file is at this path right now: device, inode, size and modification time. A rewrite notes it when it starts."""
+    st = os.stat(path); return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+def changed_since(path, sig):
+    """True when the file at path is no longer the one a rewrite started from. A rewrite takes up to an hour; Sonarr or Radarr may import an
+    upgrade under the same name meanwhile, and swapping the stale copy in would send that new download to the trash."""
+    try: return file_sig(path) != sig
+    except OSError: return True
+def swap_refused(conn, kind, f, actor, tmps):
+    """Throw the new copy away, leave the file at the path alone, say so in Actions and on the page."""
+    for t in tmps:
+        try: os.remove(t)
+        except OSError: pass
+    record_action(conn, "on", kind, f["app"], f["fid"], f["label"], f"{kind} via UI by {actor}", "REFUSED: the file changed while the new copy was made (a new download under the same name?) - copy thrown away, nothing swapped")
+    return 409, {"error": SWAP_CHANGED}
 def remux_to_mkv(conn, f, apps, actor):
     """MP4_IN_MKV: rewrap an MP4 that carries a .mkv name into a real Matroska file with mkvmerge (no re-encode; MP4 text subtitles become
     SRT tracks). The new file is built beside the old one and checked (Matroska, same video and audio tracks, same length) before the
@@ -2774,7 +3204,7 @@ def remux_to_mkv(conn, f, apps, actor):
     path = f["path"]
     if not path or not path.lower().endswith(".mkv"): return 400, {"error": "Rewrap the file is for files with a .mkv name"}
     if not os.path.exists(path): return 404, {"error": "file not on disk"}
-    ok, pr = ffprobe(path)
+    sig0 = file_sig(path); ok, pr = ffprobe(path)
     if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
     if is_matroska({"path": path, "probe": pr}):
         resolve_finding(conn, f["id"]); refresh_reports(conn); return 200, {"ok": True, "already_gone": True, "note": "already a real MKV; finding cleared"}
@@ -2797,6 +3227,7 @@ def remux_to_mkv(conn, f, apps, actor):
         record_action(conn, "on", "remuxmkv", f["app"], f["fid"], f["label"], f"mkvmerge remux via UI by {actor}", f"ERROR {str(e)[-160:]}")
         return 500, {"error": f"remux failed, original untouched: {e}"}
     lost = k0["subtitle"] - k1["subtitle"]
+    if changed_since(path, sig0): return swap_refused(conn, "remuxmkv", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
     dest, moved = quarantine(conn, path, f"ui remuxmkv by {actor}: MP4 inside .mkv rewrapped as Matroska", "regrab", sidecars=False); os.rename(tmp, path)
     try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
     except OSError: pass
@@ -2946,7 +3377,7 @@ def _ui_act(conn, body, actor):
         ext = os.path.splitext(path or "")[1].lower()
         if ext not in (".mkv", ".mp4", ".m4v", ".mov"): return 400, {"error": "tag fixing works on .mkv and .mp4 (AVI has no language field - use ignore)"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         audio = [st for st in pr.get("streams", []) if st.get("codec_type") == "audio"]
         if not audio: return 400, {"error": "no audio streams"}
@@ -2954,6 +3385,7 @@ def _ui_act(conn, body, actor):
         targets = [i + 1 for i, st in enumerate(audio) if canon((st.get("tags") or {}).get("language", "und") or "und") in ("und", "") or canon((st.get("tags") or {}).get("language")) not in DUB_LANGS]
         if not targets: return 400, {"error": "every audio track already has a plausible language tag; refusing to overwrite"}
         if ext == ".mkv":
+            if shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # an in-place edit would change the download the client is still seeding
             cmd = ["mkvpropedit", path]
             for t in targets: cmd += ["--edit", f"track:a{t}", "--set", f"language={lang}"]
             guard_write(f"{cmd[0]} on a media file"); p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -2967,6 +3399,7 @@ def _ui_act(conn, body, actor):
                 try: os.remove(tmp)
                 except OSError: pass
                 return 500, {"error": "mp4 remux failed, original untouched", "detail": (p.stderr or p.stdout)[-300:]}
+            if changed_since(path, sig0): return swap_refused(conn, "fixtag", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
             sig_tmp = sample_hash(tmp); dest, _ = quarantine(conn, path, f"ui fixtag mp4 remux by {actor}", "regrab", sidecars=False); os.rename(tmp, path)
             try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
             except OSError: pass
@@ -3006,8 +3439,9 @@ def _ui_act(conn, body, actor):
         return 200, {"ok": True, "queued": True, "note": "verifying: 3 dialogue samples vs the episode descriptions (movies: the synopsis) - seconds with subtitles, ~1-2 min via Whisper; result appears on the row and in Actions"}
     if action == "subtag":
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
+        if path.lower().endswith(".mkv") and shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # labelling edits the file in place
         changes, note = tag_subs(path)
-        if not changes: return 400, {"error": note}
+        if not changes: return (409, {"error": SHARED_REFUSAL}) if note == SHARED_NOTE else (400, {"error": note})
         conn.execute("DELETE FROM probe WHERE path=?", (path,)); resolve_finding(conn, fid)
         resc = rescan_for_path(apps, path) if f["app"] in apps else ""; plx = plex_refresh(path)
         record_action(conn, "on", "subtag", f["app"], f["fid"], f["label"], f"tag subs via UI by {actor}", f"{note}; {resc}; {plx}")
@@ -3015,11 +3449,12 @@ def _ui_act(conn, body, actor):
     if action == "fixheader":
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "header fixing works on .mkv only"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         hdr = float((pr.get("format") or {}).get("duration") or 0); rd = real_duration(path)
         if not rd or abs(rd - hdr) <= 60: return 400, {"error": f"header ({hdr/60:.1f} min) already matches the streams ({(rd or 0)/60:.1f} min) - nothing to fix"}
         tmp = path[:-4] + ".fixheader.tmp.mkv"; dropped = []
+        import shutil, tempfile; work = tempfile.mkdtemp(prefix="auditarr-fixheader-")   # H7: subtitle tracks taken out for repair live here, never beside the video
         try:
             # which streams still have packets past the real audio/video end? (one end-window probe covers every stream)
             ends = {}; sub_idx = {st["index"] for st in pr.get("streams", []) if st.get("codec_type") == "subtitle"}
@@ -3036,10 +3471,10 @@ def _ui_act(conn, body, actor):
                 codec_of = {st["index"]: st.get("codec_name") for st in pr.get("streams", [])}
                 extra = []; repaired = []; really_drop = []
                 for i_ in bad_subs:
-                    srt = f"{tmp}.{i_}.srt"; limit = rd + 5; clamp_to = rd + 2
+                    srt = os.path.join(work, f"{i_}.srt"); limit = rd + 5; clamp_to = rd + 2
                     if codec_of.get(i_) in ("ass", "ssa"):
                         try:   # keep the styling: extract the native ASS, fix the Dialogue timing lines, mux back
-                            assf = f"{tmp}.{i_}.ass"
+                            assf = os.path.join(work, f"{i_}.ass")
                             x_ = subprocess.run(["mkvextract", "tracks", path, f"{i_}:{assf}"], capture_output=True, text=True, timeout=600)
                             if x_.returncode not in (0, 1): raise RuntimeError((x_.stderr or x_.stdout)[-200:])
                             def _at(h): hh, mm, ss = h.strip().split(":"); return int(hh) * 3600 + int(mm) * 60 + float(ss)
@@ -3092,9 +3527,8 @@ def _ui_act(conn, body, actor):
             try: os.remove(tmp)
             except OSError: pass
             return 500, {"error": f"remux failed, original untouched: {e}"}
-        for g_ in __import__("glob").glob(tmp + ".*.srt") + __import__("glob").glob(tmp + ".*.ass"):
-            try: os.remove(g_)
-            except OSError: pass
+        finally: shutil.rmtree(work, ignore_errors=True)   # on success and on every failure; only this job's own folder, never a file beside the video
+        if changed_since(path, sig0): return swap_refused(conn, "fixheader", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, moved = quarantine(conn, path, f"ui fixheader by {actor}: header {hdr/60:.1f} min -> {rd/60:.1f} min", "regrab", sidecars=False); os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
         except OSError: pass
@@ -3107,6 +3541,7 @@ def _ui_act(conn, body, actor):
         return remux_to_mkv(conn, f, apps, actor)
     if action == "langdetect":
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
+        if path.lower().endswith(".mkv") and shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # the label it ends with is an in-place edit: say so before Whisper listens
         if not SUBGEN_URLS: return 400, {"error": "no Whisper endpoint configured (SUBGEN_URLS)"}
         enqueue(dict(type="langdetect", finding=fid, app=f["app"], fid=f["fid"], path=path, label=f["label"], actor=actor, prio=3))
         return 200, {"ok": True, "queued": True, "note": "listening to a short sample (about 20 seconds on the GPU); the audio is labelled with the language heard, and the row clears if it is English"}
@@ -3120,7 +3555,7 @@ def _ui_act(conn, body, actor):
         """Lossless mkvmerge remux that removes a container-level audio delay (the AUDIO_OFFSET case). Original goes to the trash."""
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "sync fixing works on .mkv only"}
         if not os.path.exists(path): return 404, {"error": "file not on disk"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         v = [s for s in pr.get("streams", []) if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
         a = [s for s in pr.get("streams", []) if s.get("codec_type") == "audio"]
@@ -3152,6 +3587,7 @@ def _ui_act(conn, body, actor):
             try: os.remove(tmp)
             except OSError: pass
             return 500, {"error": f"remux failed, original untouched: {e}"}
+        if changed_since(path, sig0): return swap_refused(conn, "fixsync", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, moved = quarantine(conn, path, f"ui fixsync {f['check']} by {actor}: audio shifted {shifts} ms", "regrab", sidecars=False)
         os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)   # look exactly like the original to Plex/arr
@@ -3459,13 +3895,86 @@ def enqueue(job):
 def requeue_jobs():
     if E("JOBS", "on") == "off": log("JOBS=off: queued subtitle/verify jobs are left for production (staging never talks to Bazarr/Whisper)"); return
     conn = db()
-    try: rows = conn.execute("SELECT id, job FROM jobs WHERE status IN ('queued','running') ORDER BY id").fetchall()
+    try:
+        # #98: a job that was running when the process stopped did not finish: it waits its turn again. Left 'running' with its old start time,
+        # the page counted every minute it then waited (behind other jobs, or while Plex played) as running time.
+        conn.execute("UPDATE jobs SET status='queued', started_at=NULL WHERE status='running'"); conn.commit()
+        rows = conn.execute("SELECT id, job FROM jobs WHERE status='queued' ORDER BY id").fetchall()
     finally: conn.close()
     n = 0
     for jid, raw in rows:
         try: j = json.loads(raw); j["_id"] = jid; n += 1 if _put(j) else 0
         except Exception: pass
     if n: log(f"re-queued {n} subtitle job(s) from before the restart")
+# ---------- #98: a total time budget for the content check ----------
+# urllib's timeout counts per read, not per request: a busy speech-to-text engine that keeps the connection open, or answers a little at a
+# time, held one content check for hours. Every step of the check now takes its time from one budget, and the check stops when it is spent.
+VERIFY_BUDGET_S = 1800   # three 90-second clips = 4.5 minutes of speech; a CPU engine with a large model needs about 10-20 minutes for that. Half an
+                         # hour also covers seeks on a slow disk and a short wait behind another job. Slower than that, the engine needs a GPU or a smaller model
+VERIFY_SLOW_MARK = "[check took too long"   # the row's detail starts with this after a check ran out of time (never a verdict)
+def say_verify_slow():
+    """The plain sentence for a content check that ran out of time."""
+    return f"The content check took over {VERIFY_BUDGET_S // 60} minutes, so nothing was decided. A GPU or a smaller speech-to-text model makes it quick."
+class TooSlow(BaseException):
+    """The content check spent its time budget. A BaseException on purpose, like a cancellation: the `except Exception` blocks inside the check
+    (a failed clip, an unreadable neighbour file) must not swallow it and go on to a verdict built from half the evidence."""
+_BUDGET = threading.local()   # .until = when the running content check must stop (per worker thread; unset outside a content check)
+def budget_spent(): u = getattr(_BUDGET, "until", None); return u is not None and time.time() >= u
+def budget_left(cap):
+    """How long the next step may take: `cap` seconds, or less when the content check's budget ends sooner. Outside a content check: `cap`.
+    Raises TooSlow once the budget is spent, so no new step starts."""
+    u = getattr(_BUDGET, "until", None)
+    if u is None: return cap
+    left = u - time.time()
+    if left <= 0: raise TooSlow()
+    return min(cap, left)
+def run_capped(cmd, cap, text=False):
+    """subprocess.run(capture_output=True) that keeps to the budget. On a timeout the child is killed and reaped, waiting at most 10 s more:
+    a process stuck on a dead network share cannot be reaped, and is left to the system rather than holding the job for good."""
+    t = budget_left(cap); p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text)
+    try: out, err = p.communicate(timeout=t)
+    except BaseException as e:
+        p.kill()
+        try: p.communicate(timeout=10)
+        except Exception: log(f"{os.path.basename(cmd[0])} (pid {p.pid}) did not stop after a kill; left to the system")
+        if isinstance(e, subprocess.TimeoutExpired) and budget_spent(): raise TooSlow() from e
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+import http.client, socket
+class _WatchedConn:
+    """An HTTP(S) connection that hands its socket to a watchdog, so a request can be cut off at a total deadline."""
+    def __init__(self, host, box=None, **kw): super().__init__(host, **kw); self._box = box
+    def connect(self):
+        super().connect()
+        if self._box is not None: self._box.append(self.sock)
+class _WatchedHTTP(_WatchedConn, http.client.HTTPConnection): pass
+class _WatchedHTTPS(_WatchedConn, http.client.HTTPSConnection): pass
+class _WatchedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, box): super().__init__(); self.box = box
+    def http_open(self, req): return self.do_open(_WatchedHTTP, req, box=self.box)
+class _WatchedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, box): super().__init__(); self.box = box
+    def https_open(self, req): return self.do_open(_WatchedHTTPS, req, box=self.box, context=self._context)
+def post_within(url, body, headers, cap):
+    """POST and read the whole answer within `cap` seconds in all (and within the content check's budget) -> the answer text. A timer shuts the
+    connection when the time is up, so neither a silent engine nor one that answers a byte at a time can hold the request any longer."""
+    t = budget_left(cap); box = []; t0 = time.time()
+    def cut():
+        for s_ in box:
+            try: s_.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+    timer = threading.Timer(t, cut); timer.daemon = True; timer.start()
+    try:
+        opener = urllib.request.build_opener(_WatchedHTTPHandler(box), _WatchedHTTPSHandler(box))
+        with opener.open(urllib.request.Request(url, data=body, method="POST", headers=headers), timeout=t) as r: raw = r.read()
+        if time.time() - t0 < t - 0.2: return raw.decode("utf-8", "replace")
+        err = None   # the answer ended because the time was up: it may be cut short
+    except Exception as e: err = e
+    finally:
+        timer.cancel(); cut()
+    if time.time() - t0 < t - 0.2: raise err
+    if budget_spent(): raise TooSlow() from err
+    raise TimeoutError(f"no full answer within {t:.0f} s") from err
 # ---------- verify content: does the dialogue match the episode? ----------
 STOP = {"the", "and", "that", "this", "with", "have", "from", "they", "their", "them", "will", "what", "when", "where", "which", "while", "about", "after", "before", "into", "than", "then",
         "there", "here", "been", "being", "were", "was", "are", "his", "her", "she", "him", "you", "your", "but", "not", "for", "who", "how", "all", "one", "two", "out", "has", "had", "can",
@@ -3475,7 +3984,7 @@ def _names(text): return {w.lower() for w in re.findall(r"\b[A-Z][a-z]{2,}\b", t
 def _dialogue_sample(path, start, dur, sub_stream=None, sidecar=None, lang2="en", translate=False, audio_stream=None):
     """Text spoken between start and start+dur: embedded English subs, else sidecar srt, else Whisper via subgen."""
     if sub_stream is not None:
-        o = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(dur), "-i", path, "-map", f"0:{sub_stream}", "-f", "srt", "-"], capture_output=True, text=True, timeout=180).stdout
+        o = run_capped(["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(dur), "-i", path, "-map", f"0:{sub_stream}", "-f", "srt", "-"], 180, text=True).stdout
         txt = " ".join(re.sub(r"<[^>]*>|\{[^}]*\}|\\N", " ", "\n".join(b.split("\n")[2:])) for b in o.split("\n\n") if "-->" in b)
         if len(txt) > 80: return txt, "subs"
     if sidecar and os.path.exists(sidecar):
@@ -3487,15 +3996,12 @@ def _dialogue_sample(path, start, dur, sub_stream=None, sidecar=None, lang2="en"
         if len(txt) > 80: return txt, "sidecar"
     wav = os.path.join(CONFIG_DIR, f"verify-{os.getpid()}-{int(start)}.wav")
     try:
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], capture_output=True, timeout=300)
+        run_capped(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], 300)
         import uuid; bnd = uuid.uuid4().hex; body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(wav, "rb").read() + f"\r\n--{bnd}--\r\n".encode()
         q = f"task={'translate' if translate else 'transcribe'}&output=txt&encode=false" + (f"&language={lang2}" if lang2 else "")
         last = None
-        for base_url in SUBGEN_URLS:
-            try:
-                req = urllib.request.Request(f"{base_url.rstrip('/')}/asr?{q}", data=body, method="POST", headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
-                with urllib.request.urlopen(req, timeout=900) as r: txt = r.read().decode("utf-8", "replace")
-                return txt, "whisper"
+        for base_url in SUBGEN_URLS:   # #98: 900 s for the whole answer, never past the check's budget; TooSlow (budget spent) skips the other engines
+            try: return post_within(f"{base_url.rstrip('/')}/asr?{q}", body, {"Content-Type": f"multipart/form-data; boundary={bnd}"}, 900), "whisper"
             except Exception as e: last = e; log("verify whisper:", base_url, repr(e))
         raise last or RuntimeError("no whisper endpoint")
     finally:
@@ -3510,7 +4016,7 @@ def _file_sub_text(path):
     subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle" and st.get("codec_name") in TEXT_SUB_CODECS and canon((st.get("tags") or {}).get("language", "und") or "und") in ("eng", "und") and not is_signs(st)]
     best = ""
     for st in subs:
-        o = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", f"0:{st['index']}", "-f", "srt", "-"], capture_output=True, text=True, timeout=300).stdout
+        o = run_capped(["ffmpeg", "-v", "error", "-i", path, "-map", f"0:{st['index']}", "-f", "srt", "-"], 300, text=True).stdout
         if o.count("-->") > best.count("-->"): best = o
     if best:
         o = best
@@ -3585,7 +4091,7 @@ def verify_content(app, fid, path, parent_id, ep_ids, apps):
     if rd and abs(rd - dur) > 60: dur = rd
     subs = [st for st in pr.get("streams", []) if st.get("codec_type") == "subtitle" and st.get("codec_name") in TEXT_SUB_CODECS and canon((st.get("tags") or {}).get("language", "und") or "und") in ("eng", "und") and not is_signs(st)]
     def _density(st):   # cues in the first 6 minutes: a signs/karaoke track has a handful, dialogue has hundreds
-        try: o_ = subprocess.run(["ffmpeg", "-v", "error", "-t", "360", "-i", path, "-map", f"0:{st['index']}", "-f", "srt", "-"], capture_output=True, text=True, timeout=120).stdout; return o_.count("-->")
+        try: o_ = run_capped(["ffmpeg", "-v", "error", "-t", "360", "-i", path, "-map", f"0:{st['index']}", "-f", "srt", "-"], 120, text=True).stdout; return o_.count("-->")
         except Exception: return 0
     if len(subs) > 1: subs.sort(key=lambda st: -_density(st))
     sub_stream = subs[0]["index"] if subs else None
@@ -3699,7 +4205,9 @@ def decide_sync(windows):
     good = [w for w in windows if w[1] is not None and w[2] >= 0.5 and w[3] >= 3]
     if len(good) < 2: return "unknown", None, f"too little speech or subtitle text to judge ({len(good)}/{len(windows)} usable samples)"
     offs = [w[1] for w in good]; spread = max(offs) - min(offs); med = sorted(offs)[len(offs) // 2]
-    if spread > 0.7: return "drift", med, f"drift: {good[0][1]:+.1f}s at {good[0][0]:.0%} -> {good[-1][1]:+.1f}s at {good[-1][0]:.0%} ({len(good)}/{len(windows)} samples)"
+    if spread > 0.7:   # name the two samples that set the spread (in file order); first and last alone read like a false alarm ("-0.1s -> +0.1s")
+        a_, b_ = sorted((min(good, key=lambda w: w[1]), max(good, key=lambda w: w[1])), key=lambda w: w[0])
+        return "drift", med, f"drift: {a_[1]:+.1f}s at {a_[0]:.0%} -> {b_[1]:+.1f}s at {b_[0]:.0%} ({len(good)}/{len(windows)} samples)"
     if abs(med) < SUBSYNC_MIN_S: return "in sync", med, f"within {abs(med):.1f}s ({len(good)}/{len(windows)} samples agree)"
     return ("late" if med > 0 else "early"), med, f"{abs(med):.1f}s {'late' if med > 0 else 'early'} ({len(good)}/{len(windows)} samples agree)"
 def _usable(w): return w[1] is not None and w[2] >= 0.5 and w[3] >= 3
@@ -3916,14 +4424,15 @@ def subsync_fix(conn, f, apps, actor, body):
     seconds = float(off_m.group(1)) * (1 if off_m.group(2) == "late" else -1)
     if kind == "sidecar":
         if not os.path.exists(ref): return 404, {"error": "the subtitle file is gone"}
-        tmp = ref + ".retimed.tmp"; shift_subtitle_file(ref, seconds, tmp)
+        sig0 = file_sig(ref); tmp = ref + ".retimed.tmp"; shift_subtitle_file(ref, seconds, tmp)
+        if changed_since(ref, sig0): return swap_refused(conn, "subsync-fix", f, actor, [tmp])   # Bazarr wrote a new subtitle file meanwhile: keep it
         dest, _ = quarantine(conn, ref, f"ui subsync_fix by {actor}: moved {-seconds:+.2f}s", "regrab", sidecars=False); os.rename(tmp, ref)
         try: st0 = os.stat(dest); os.chmod(ref, st0.st_mode & 0o777); os.chown(ref, st0.st_uid, st0.st_gid)
         except OSError: pass
         how = f"external file rewritten, every line moved {-seconds:+.2f}s; original -> {dest}"
     else:
         if not path or not path.lower().endswith(".mkv"): return 400, {"error": "embedded subtitles can only be re-timed inside .mkv files"}
-        ok, pr = ffprobe(path)
+        sig0 = file_sig(path); ok, pr = ffprobe(path)
         if not ok: return 500, {"error": "ffprobe failed", "detail": pr}
         try: mk = json.loads(subprocess.run(["mkvmerge", "-J", path], capture_output=True, text=True, timeout=120).stdout)
         except Exception as e: return 500, {"error": f"mkvmerge -J failed: {e!r}"}
@@ -3940,6 +4449,7 @@ def subsync_fix(conn, f, apps, actor, body):
             try: os.remove(tmp)
             except OSError: pass
             return 500, {"error": f"remux failed, original untouched: {e}"}
+        if changed_since(path, sig0): return swap_refused(conn, "subsync-fix", f, actor, [tmp])   # a new download arrived under this name meanwhile: never trash it for a stale copy
         dest, _ = quarantine(conn, path, f"ui subsync_fix by {actor}: subtitle track {tid} moved {-seconds:+.2f}s", "regrab", sidecars=False); os.rename(tmp, path)
         try: st0 = os.stat(dest); os.chmod(path, st0.st_mode & 0o777); os.chown(path, st0.st_uid, st0.st_gid)
         except OSError: pass
@@ -3954,8 +4464,11 @@ def recent_subtitle_paths(paths, days):
     for path in paths:
         d = os.path.dirname(path)
         if d not in dirs:
-            try: dirs[d] = {n.lower(): os.stat(os.path.join(d, n)).st_mtime for n in os.listdir(d) if os.path.splitext(n)[1].lower() in (".srt", ".ass", ".ssa", ".vtt")}
-            except OSError: dirs[d] = {}
+            dirs[d] = {}
+            try:
+                for n in os.listdir(d):   # two names that differ only in upper and lower case: the newer one counts, whichever the disk lists last (tests/scan_order.py)
+                    if os.path.splitext(n)[1].lower() in (".srt", ".ass", ".ssa", ".vtt"): dirs[d][n.lower()] = max(dirs[d].get(n.lower(), 0), os.stat(os.path.join(d, n)).st_mtime)
+            except OSError: pass
         stem = os.path.splitext(os.path.basename(path))[0].lower()
         if any(n.startswith(stem) and mt >= cut for n, mt in dirs[d].items()): out.add(path)
     return out
@@ -4063,18 +4576,29 @@ def do_auto_audiolang(conn, plan=None):
     for fid_, app_, afid_, label_, path_ in rows:
         if n >= mx: break
         if label_ in tried or not path_ or not os.path.exists(path_): continue
+        if path_.lower().endswith(".mkv") and shared_with_download(path_): continue   # the label is an in-place edit of a file the download client still seeds: not tonight (looked at again each night)
         if plan is not None: plan.append(dict(label=label_, why="the audio has no language label - listen and label it")); n += 1; continue
         if mode == "dryrun": record_action(conn, "dryrun", "langdetect", app_, afid_, label_, "would detect the spoken language", "dryrun"); n += 1; continue
         enqueue(dict(type="langdetect", finding=fid_, app=app_, fid=afid_, path=path_, label=label_, actor="nightly")); n += 1
     return n
 def _verify_job(job):
-    t0 = time.time()
-    try: concl, det = verify_content(job["app"], job["fid"], job["path"], job["parent_id"], job["ep_ids"], arr_apps())
-    except Exception as e: concl, det = err_result(e), ""
+    t0 = time.time(); slow = False; _BUDGET.until = t0 + VERIFY_BUDGET_S   # #98: the whole check, every clip and every engine, shares one budget
+    try:
+        try: concl, det = verify_content(job["app"], job["fid"], job["path"], job["parent_id"], job["ep_ids"], arr_apps())
+        except TooSlow: slow = True
+        except Exception as e: concl, det = err_result(e), ""
+        slow = slow or budget_spent()   # a step that swallowed its own timeout returned an answer built from part of the evidence: it does not count
+    finally: _BUDGET.until = None
     conn = db()
     try:
         row = conn.execute("SELECT detail FROM finding WHERE id=?", (job["finding"],)).fetchone()
-        base_detail = re.sub(r"^(\[verified [^\]]*\]\s*(\|\|\s*)?)+", "", row[0]) if row else ""
+        base_detail = re.sub(r"^(\[(?:verified|check took too long) [^\]]*\]\s*(\|\|\s*)?)+", "", row[0]) if row else ""
+        if slow:   # no verdict, no change of severity; the night tries again after a pause that grows each time (1, 3, then 7 days)
+            conn.execute("UPDATE finding SET detail = ? WHERE id=? AND resolved_at IS NULL", (f"{VERIFY_SLOW_MARK} {datetime.datetime.now():%H:%M}] || {base_detail}", job["finding"]))
+            record_action(conn, "on", "verify", job["app"], job["fid"], job["label"], f"content check by {job['actor']} ({(time.time()-t0):.0f}s)", f"FAILED {say_verify_slow()}")
+            fix_failed(conn, "verify", job.get("path") or "", f"took over {VERIFY_BUDGET_S // 60} min"); conn.commit(); refresh_reports(conn)
+            return "failed"
+        if not concl.startswith("ERROR"): fix_ok(conn, "verify", job.get("path") or "")
         conn.execute("UPDATE finding SET detail = ? WHERE id=? AND resolved_at IS NULL", (f"[verified {datetime.datetime.now():%H:%M}: {concl}] || {base_detail}", job["finding"]))
         record_action(conn, "on", "verify", job["app"], job["fid"], job["label"], f"content check by {job['actor']} ({(time.time()-t0):.0f}s)", f"{concl} | {det}"[:400])
         chk = (conn.execute("SELECT check_code FROM finding WHERE id=?", (job["finding"],)).fetchone() or [""])[0]
@@ -4113,49 +4637,56 @@ def _followup_job(job, sleep=time.sleep):
     try: record_action(conn, "on", "followup", job.get("app", ""), job.get("fid", 0), job.get("label", ""), f"checked after {job.get('after', 'the fix')}", f"not yet: {no} after {sum(job.get('waits') or FOLLOW_WAITS) // 60} min - the row stays; the next audit looks again"); refresh_reports(conn)
     finally: conn.close()
     return "not yet"
+RUNNING = {}   # job id -> when a worker of this process started it. #98: the page's timer counts only these, so a job nobody runs never looks busy
+def _job_status(jid, **cols):
+    """Save a job's status. A busy database is tried again and never ends the worker (#98: a failed write ended the thread; its job stayed
+    'running' for good and nothing else in that lane ran until a restart). -> saved?"""
+    sets = ", ".join(f"{k}=?" for k in cols)
+    for i in range(3):
+        try:
+            conn = db()
+            try: conn.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*cols.values(), jid)); conn.commit(); return True
+            finally: conn.close()
+        except Exception as e: log(f"job {jid}: could not save its status, try {i + 1} of 3: {e!r}"); time.sleep(2 * (i + 1))
+    return False
 def sub_worker(q=None):
     q = q or SUB_Q; held_run = 0
     while True:
         item = q.get(); job = item[2] if isinstance(item, tuple) else item; jid = job.get("_id")
-        why_ = job_waits(job) if E("JOBS", "on") != "off" else ""
+        try: why_ = job_waits(job) if E("JOBS", "on") != "off" else ""
+        except Exception as e: log("quiet hours:", repr(e)); why_ = ""
         if why_:   # F21: back in line behind everything else waiting; pause only once every waiting job is on hold, then look again
             HELD[jid] = why_; held_run += 1; q.task_done()
             q.put((item[0], next(_SEQ), job) if isinstance(item, tuple) else item)
             if held_run > q.qsize() - 1: time.sleep(QUIET_RECHECK_S); held_run = 0
             continue
-        held_run = 0; HELD.pop(jid, None)
-        conn = db()
-        try: conn.execute("UPDATE jobs SET status='running', started_at=? WHERE id=?", (time.time(), jid)); conn.commit()
-        finally: conn.close()
+        held_run = 0; HELD.pop(jid, None); RUNNING[jid] = time.time(); st = "failed"
+        _job_status(jid, status="running", started_at=RUNNING[jid])
         try:
             if E("JOBS", "on") == "off": st = "skipped"   # staging copy: record, never run (would hit the real Bazarr/Whisper)
-            else: ({"whisper": _whisper_job, "verify": _verify_job, "subsync": _subsync_job, "bazarrsync": _bazarrsync_job, "langdetect": _langdetect_job, "followup": _followup_job}.get(job.get("type"), _subsearch))(job); st = "done"
+            else:
+                res = ({"whisper": _whisper_job, "verify": _verify_job, "subsync": _subsync_job, "bazarrsync": _bazarrsync_job, "langdetect": _langdetect_job, "followup": _followup_job}.get(job.get("type"), _subsearch))(job)
+                st = "failed" if res == "failed" else "done"   # 'failed': the job ended on purpose without a result (a content check out of time)
         except Exception as e: note_error("sub worker:", repr(e)); st = "failed"
         finally:
-            conn = db()
-            try: conn.execute("UPDATE jobs SET status=?, done_at=? WHERE id=?", (st, time.time(), jid)); conn.commit()
-            finally: conn.close()
-            q.task_done()
+            RUNNING.pop(jid, None); _job_status(jid, status=st, done_at=time.time()); q.task_done()
 def trash_list():
-    out = []; logmap = {}
-    lp = os.path.join(TRASH_DIR, "LOG.txt")
-    if os.path.exists(lp):
-        for line in open(lp):
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) >= 5: logmap[parts[4]] = (parts[0], parts[1], parts[2])
+    out = []; logmap = trash_log()
     for d, _, files in os.walk(TRASH_DIR) if os.path.isdir(TRASH_DIR) else []:
         for fn in files:
             if fn == "LOG.txt": continue
             p = os.path.join(d, fn); parts = os.path.relpath(p, TRASH_DIR).split(os.sep)
             kind, day = (parts[0], parts[1]) if parts[0] in TRASH_KEEP else ("regrab", parts[0])
-            ts, why, orig = logmap.get(p, ("", "", os.path.join("/data", *parts[2:]) if parts[0] in TRASH_KEEP else os.path.join("/data", *parts[1:])))
+            rest = parts[2:] if parts[0] in TRASH_KEEP else parts[1:]
+            if len(rest) > 1 and is_trash_slot(rest[0]): rest = rest[1:]   # TRASH/<kind>/<day>/+2/...: a second move of the same name that day (#A)
+            e = logmap.get(p); ts, why, orig = (e["ts"], e["why"], e["orig"]) if e else ("", "", os.path.join(MEDIA_ROOT, *rest))
             try: size = os.path.getsize(p)
             except OSError: size = 0
             keep = TRASH_KEEP.get(kind, TRASH_DAYS)
             try: purge_on = (datetime.date.fromisoformat(day) + datetime.timedelta(days=keep)).isoformat()
             except ValueError: purge_on = "?"
             out.append(dict(dest=p, kind=kind, day=day, name=fn, size=size, original=orig, why=why, quarantined=ts, purge_on=purge_on, original_exists=os.path.exists(orig)))
-    out.sort(key=lambda x: (x["kind"], x["day"], x["name"])); return out
+    out.sort(key=lambda x: (x["kind"], x["day"], x["name"], x["dest"])); return out   # dest last: the same file name from two folders keeps one order, however the disk lists them (tests/scan_order.py)
 def ui_restore(conn, body, actor):
     dest = body.get("dest") or ""
     dest = os.path.realpath(dest); root_ = os.path.realpath(TRASH_DIR)   # normalise first, then check, then use only the normalised path
@@ -4164,25 +4695,29 @@ def ui_restore(conn, body, actor):
     if not entry: return 404, {"error": "not in trash listing"}
     orig = entry["original"]
     if os.path.exists(orig): return 409, {"error": "a file already exists at the original path", "original": orig}
-    restore_file(dest, orig)
+    left = restore_file(dest, orig)
     conn.execute("DELETE FROM probe WHERE path=?", (orig,))
     conn.execute("UPDATE regrab SET status='restored', note=?, checked_at=? WHERE trash_dest=? AND status='pending'", (f"restored via UI by {actor}", time.time(), dest))
     resc = rescan_for_path(arr_apps(), orig) if entry["kind"] == "regrab" else "duplicate restored (arr not involved)"; plx = plex_refresh(orig)
-    record_action(conn, "on", "restore", entry["kind"], dest, os.path.basename(orig), f"restored by {actor}", f"{resc}; {plx}"); refresh_reports(conn)
-    return 200, {"ok": True, "original": orig, "rescan": f"{resc}; {plx}"}
+    record_action(conn, "on", "restore", entry["kind"], dest, os.path.basename(orig), f"restored by {actor}", f"{resc}; {plx}" + (f"; {left}" if left else "")); refresh_reports(conn)
+    return 200, {"ok": True, "original": orig, "rescan": f"{resc}; {plx}", "note": left}
 def ui_purge(conn, body, actor):
     kind = body.get("kind"); n = 0; freed = 0
     if kind not in TRASH_KEEP and kind != "all": return 400, {"error": "kind must be dedupe, regrab or all"}
+    guard_write(f"purge trash ({kind})")   # #D: a read-only copy never deletes from the trash
+    keep = regrab_keeps(conn); kept = 0
     for t in trash_list():
         if kind != "all" and t["kind"] != kind: continue
-        try: freed += t["size"]; os.remove(t["dest"]); n += 1
+        if os.path.normpath(t["dest"]) in keep: kept += 1; continue   # #F: a re-download still waits for it
+        try: os.remove(t["dest"]); n += 1; freed += t["size"]
         except OSError as e: log("purge:", e)
     for d, dirs, files in os.walk(TRASH_DIR, topdown=False):
         if d != TRASH_DIR and not os.listdir(d):
             try: os.rmdir(d)
             except OSError: pass
-    record_action(conn, "on", "purge", "trash", kind, f"{n} files", f"purge-now ({kind}) by {actor}", f"freed {freed/1e9:.1f} GB"); refresh_reports(conn)
-    return 200, {"ok": True, "deleted": n, "freed_gb": round(freed / 1e9, 1)}
+    note = SAY_PURGE_KEPT.format(n=kept) if kept else ""
+    record_action(conn, "on", "purge", "trash", kind, f"{n} files", f"purge-now ({kind}) by {actor}", f"freed {freed/1e9:.1f} GB" + (f"; kept {kept} file(s) a re-download still waits for" if kept else "")); refresh_reports(conn)
+    return 200, {"ok": True, "deleted": n, "freed_gb": round(freed / 1e9, 1), "kept": kept, "note": note}
 def reconcile_disk_findings(conn):
     n = 0
     for fid, path, code in conn.execute("SELECT id, path, check_code FROM finding WHERE resolved_at IS NULL AND app='disk'").fetchall():
@@ -4199,25 +4734,29 @@ def ui_state(conn):
                               checked=datetime.datetime.fromtimestamp(r[7]).isoformat(timespec="minutes") if r[7] else "", orig=r[8], wait_days=float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)))
                          for r in conn.execute("SELECT ts,app,label,code,status,note,actor,checked_at,orig_path FROM regrab ORDER BY ts DESC LIMIT 100")]
     latest["health"] = health_info(); latest["sub_queue"] = SUB_Q.qsize()
-    act = {}; recent = []
-    rows_ = conn.execute("SELECT status, job, ts, done_at, started_at FROM jobs WHERE status IN ('queued','running') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id").fetchall() \
-          + conn.execute("SELECT status, job, ts, done_at, started_at FROM jobs WHERE status NOT IN ('queued','running') AND done_at > ? ORDER BY done_at DESC LIMIT 12", (time.time() - 6 * 3600,)).fetchall()
-    for st_, raw, ts_, done_, started_ in rows_:   # active jobs first (all of them), then the last 12 finished
-        try: jb = json.loads(raw)
-        except Exception: continue
-        kind = jb.get("type", "subsearch")
-        if st_ in ("queued", "running"):
-            e_ = act.setdefault(kind, {"queued": 0, "running": 0, "running_for": 0}); e_[st_] += 1
-            if st_ == "running" and started_: e_["running_for"] = max(e_.get("running_for", 0), int(time.time() - started_))
-        res_ = conn.execute("SELECT result FROM action WHERE kind=? AND label=? AND ts>=? ORDER BY ts DESC LIMIT 1", (kind, jb.get("label", ""), (started_ or ts_) - 1)).fetchone() if st_ not in ("queued", "running") else None   # the outcome, so the jobs table does not say only DONE
-        recent.append(dict(type=kind, status=st_, label=jb.get("label", ""), result=(res_[0] if res_ else ""), queued=datetime.datetime.fromtimestamp(ts_).isoformat(timespec="minutes"), done=datetime.datetime.fromtimestamp(done_).isoformat(timespec="minutes") if done_ else "", running_for=int(time.time() - started_) if (st_ == "running" and started_) else None))
-    busy_marks(latest.get("findings") or [], [(st_, _jload(raw), started_ or ts_) for st_, raw, ts_, _d, started_ in rows_ if st_ in ("queued", "running")], PRESSING)
+    act = {}; recent = []; active_ = []; now_ = time.time()
+    rows_ = conn.execute("SELECT id, status, job, ts, done_at, started_at FROM jobs WHERE status IN ('queued','running') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id").fetchall() \
+          + conn.execute("SELECT id, status, job, ts, done_at, started_at FROM jobs WHERE status NOT IN ('queued','running') AND done_at > ? ORDER BY done_at DESC LIMIT 12", (now_ - 6 * 3600,)).fetchall()
+    for jid_, st_, raw, ts_, done_, started_ in rows_:   # active jobs first (all of them), then the last 12 finished
+        jb = _jload(raw)
+        if not jb: continue
+        kind = jb.get("type", "subsearch"); live = st_ in ("queued", "running"); waiting = run_for = None
+        if live:   # #98: 'running' is what a worker of this process runs right now, timed from when it started; a job on hold says why it waits
+            if jid_ in HELD: st_, waiting = "waiting", HELD[jid_]
+            elif jid_ in RUNNING: st_, run_for = "running", int(now_ - RUNNING[jid_])
+            else: st_ = "queued"
+            e_ = act.setdefault(kind, {"queued": 0, "running": 0, "waiting": 0, "running_for": 0}); e_[st_] += 1
+            if run_for is not None: e_["running_for"] = max(e_["running_for"], run_for)
+            active_.append((st_, jb, RUNNING.get(jid_) or ts_))
+        res_ = conn.execute("SELECT result FROM action WHERE kind=? AND label=? AND ts>=? ORDER BY ts DESC LIMIT 1", (kind, jb.get("label", ""), (started_ or ts_) - 1)).fetchone() if not live else None   # the outcome, so the jobs table does not say only DONE
+        recent.append(dict(type=kind, status=st_, label=jb.get("label", ""), result=(res_[0] if res_ else ""), queued=datetime.datetime.fromtimestamp(ts_).isoformat(timespec="minutes"), done=datetime.datetime.fromtimestamp(done_).isoformat(timespec="minutes") if done_ else "", running_for=run_for, waiting=waiting))
+    busy_marks(latest.get("findings") or [], active_, PRESSING)
     aim = ai_made_map(conn)   # #53: the page offers 'Make AI subtitles' once, then 'again in pieces' once, then neither
     for f_ in latest.get("findings") or []:
         if f_.get("check") in SUB_CODES: f_["ai"] = aim.get(f_.get("title") or f_.get("label") or "", "")
     latest["jobs"] = {"active": act, "recent": recent, "held": len(HELD), "quiet": (sorted(set(HELD.values())) or [""])[0]}; latest["whisper_live"] = whisper_live(); latest["whisper_engine"] = _WL.get("engine", {}); latest["tests"] = tests_status()
     latest["devices"] = {"available": {k: v[0] for k, v in DEVICE_PROFILES.items()}, "chosen": devices_chosen()}; latest["names"] = CHECK_NAMES; latest["sev_names"] = SEV_NAMES; latest["auth"] = {"enabled": bool(auth_conf(conn)), "user": (auth_conf(conn) or {}).get("user"), "viewer": ((auth_conf(conn) or {}).get("viewer") or {}).get("user"), "local_no_login": local_no_login(conn), "local_no_login_env": LOCAL_NO_LOGIN_ENV in ("0", "1")}
-    latest["sandbox"] = SANDBOX
+    latest["sandbox"] = SANDBOX; latest["orphan_skip"] = orphan_skip_info(conn)
     ab_ = about_info(fetch=False, conn=conn); latest["about"] = {"version": ab_["version"], "update_available": ab_["update_available"], "latest": ab_["latest"]["tag"]}
     try:
         apps_ = arr_apps(); latest["setup"] = dict(arrs=sorted(apps_), bazarr=bool(bazarr_conf()[1]), plex=bool(plex_token()), first_run_done=bool(conn.execute("SELECT 1 FROM run WHERE finished IS NOT NULL LIMIT 1").fetchone()), degraded=degraded())
@@ -4375,6 +4914,11 @@ def ui_settings_get():
         val = setting(name); envv = E(name)
         if kind == "secret": val = ("••••" + val[-4:]) if val else ""; envv = "(set)" if envv else None
         items.append(dict(name=name, kind=kind, default=default, env=envv, saved=bool(SETTINGS.get(name)) if kind == "secret" else SETTINGS.get(name), value=val, source=src, help=help_))
+        if name == "ORPHAN_SKIP":   # #97: the same plain notes Setup shows, under the box where the list is edited
+            c_ = db()
+            try: sk = orphan_skip_info(c_)
+            finally: c_.close()
+            items[-1]["notes"] = [f"{f}: {n}" for f, n in sk["notes"].items()] + [f"Left out: {b}" for b in sk["left_out"]]
     warn = "REMEDIATE=on will be downgraded to dryrun: REMEDIATE_CONFIRM is not set in the container env" if setting("REMEDIATE") == "on" and REMEDIATE_CONFIRM != "I_UNDERSTAND_FILES_WILL_BE_DELETED" else ""
     return {"items": items, "warning": warn, "run_in_progress": RUN_LOCK.locked()}
 def ui_settings_post(conn, body, actor):
@@ -4391,11 +4935,32 @@ def ui_settings_post(conn, body, actor):
             else: new[k] = v
     except ValueError as e: return 400, {"error": str(e)}
     for k in reset: new.pop(k, None)
+    old_skip = list(ORPHAN_SKIP)
     conn.execute("INSERT OR REPLACE INTO kv VALUES('settings',?)", (json.dumps(new),)); conn.commit(); load_settings(conn)
     mask = lambda k, v: ("••••" + str(v)[-4:] if v else v) if SETTABLE[k][0] == "secret" else v   # secrets never leave the database in clear
     diff = {k: mask(k, new.get(k, "(env/default)")) for k in set(changes) | set(reset)}
-    record_action(conn, "on", "settings", "ui", "kv", f"{len(diff)} setting(s)", f"changed by {actor}", json.dumps(diff)[:300]); refresh_reports(conn)
-    return 200, {"ok": True, "saved": {k: mask(k, v) for k, v in new.items()}, "applies": "next run (and immediately for trash retention / Plex / notifications)"}
+    record_action(conn, "on", "settings", "ui", "kv", f"{len(diff)} setting(s)", f"changed by {actor}", json.dumps(diff)[:300])
+    out = {"ok": True, "saved": {k: mask(k, v) for k, v in new.items()}, "applies": "next run (and immediately for trash retention / Plex / notifications)"}
+    if ORPHAN_SKIP != old_skip:   # #97: rows below a newly skipped folder leave the list now, not only after the next audit
+        closed, back = skip_changed(conn, old_skip, ORPHAN_SKIP)
+        out["orphan_skip"] = dict(orphan_skip_info(conn), closed=closed, back=back,
+                                  note=SAY_SKIP_SAVED.format(folders=count_of(len(ORPHAN_SKIP), "folder") if ORPHAN_SKIP else "no folder", closed=count_of(closed, "finding"), back=count_of(back, "finding")))
+    refresh_reports(conn); return 200, out
+def ui_orphan_skip(conn, body, actor):
+    """POST /api/orphan_skip {folder, remove}: put one folder on ORPHAN_SKIP (the 'Skip this folder' button) or take it off again (its Undo).
+    Saved through ui_settings_post, so it is checked, stored and shown exactly like a change made on the Settings tab."""
+    raw = str(body.get("folder") or "").strip(); remove = bool(body.get("remove"))
+    guard_write(f"{'unskip' if remove else 'skip'} folder {raw}")   # a read-only copy changes nothing, this list included
+    try: folder = norm_skip(raw)
+    except ValueError as e: return 400, {"error": str(e)}
+    cur = list(ORPHAN_SKIP)
+    if (folder in cur) != remove: return 200, {"ok": True, "changed": False, "folders": cur, "note": (SAY_SKIP_NOT_LISTED if remove else SAY_SKIP_ALREADY).format(folder=folder)}
+    code, obj = ui_settings_post(conn, {"set": {"ORPHAN_SKIP": ",".join([x for x in cur if x != folder] if remove else cur + [folder])}}, actor)
+    if code != 200: return code, obj
+    sk = obj.get("orphan_skip") or orphan_skip_info(conn); n = sk.get("back" if remove else "closed", 0)
+    record_action(conn, "on", "skipfolder", "disk", folder, os.path.basename(folder) or folder, f"{'taken off' if remove else 'put on'} the skipped folders by {actor}", f"{n} unknown-file row(s) {'back' if remove else 'closed'}")
+    note = (SAY_SKIP_REMOVED if remove else SAY_SKIP_ADDED).format(folder=folder, rows=count_of(n, "finding"))
+    return 200, {"ok": True, "changed": True, "folder": folder, "folders": sk.get("folders", []), "closed": sk.get("closed", 0), "back": sk.get("back", 0), "note": note, "warning": (sk.get("notes") or {}).get(folder, "")}
 START_TS = time.time()
 SANDBOX = E("SANDBOX", "0") == "1"   # U10 playground: fake services, fake files, anyone may click; connections, hooks, passwords and updates stay locked
 SANDBOX_NOTE = {"error": "this is the playground: its connections are fixed and it resets on the hour - install Auditarr to point it at your own apps"}
@@ -4421,8 +4986,9 @@ def about_info(fetch=False, refresh=False, conn=None):
     """Settings → About: what is running, where, for how long, library totals, health messages, links, and whether a newer release exists."""
     import platform, shutil
     lr = latest_release(fetch, refresh); cur, new = _vtuple(APP_VERSION), _vtuple(lr["tag"])
-    c_ = conn or db(); stats = {}
+    c_ = conn or db(); stats = {}; skip_ = dict(scan=ORPHAN_SCAN, folders=list(ORPHAN_SKIP), notes={}, left_out=[])
     try:
+        skip_ = orphan_skip_info(c_)   # #97: About says how many folders the check for unknown files leaves alone
         ri = last_run_info(c_); stats = dict(files=ri.get("files", 0), open_findings=c_.execute("SELECT count(*) FROM finding WHERE resolved_at IS NULL").fetchone()[0], runs=c_.execute("SELECT count(*) FROM run").fetchone()[0],
                                              actions=c_.execute("SELECT count(*) FROM action").fetchone()[0], last_run=ri.get("finished", ""))
     except Exception: pass
@@ -4447,7 +5013,7 @@ def about_info(fetch=False, refresh=False, conn=None):
         if not shutil.which(t): msgs.append(dict(level="error", text=f"{t} is missing from the container - checks that need it are skipped", link=""))
     links = dict(forum="https://forums.unraid.net/topic/201247-support-auditarr-nightly-quality-control-for-your-sonarr-radarr-bazarr-plex-library/", demo="https://auditarr-demo.chrizantoz.com", docs=f"https://github.com/{APP_REPO}/blob/main/docs/USER-GUIDE.md", discussions=f"https://github.com/{APP_REPO}/discussions", issues=f"https://github.com/{APP_REPO}/issues",
                  source=f"https://github.com/{APP_REPO}", sponsors="https://github.com/sponsors/chrizantoz", kofi="https://ko-fi.com/chrizantoz")
-    return dict(version=APP_VERSION, stats=stats, health=msgs, errors=errs, links=links, releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
+    return dict(version=APP_VERSION, stats=stats, orphan_skip=skip_, health=msgs, errors=errs, links=links, releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                 db_mb=round((os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0) / 1e6, 1), config_dir=CONFIG_DIR, media_dir="/data" if os.path.isdir("/data") else "", timezone=E("TZ", "UTC"),
                 uptime_s=int(time.time() - START_TS), tools={t: bool(shutil.which(t)) for t in ("ffmpeg", "ffprobe", "mkvpropedit", "mkvmerge")},
                 latest=dict(tag=lr["tag"], url=lr["url"], name=lr["name"], checked=datetime.datetime.fromtimestamp(lr["ts"]).isoformat(timespec="minutes") if lr["ts"] else "", error=lr["error"]),
@@ -4523,8 +5089,9 @@ def whisper_live():
     if WHISPER_GPU_URL:
         try: urllib.request.urlopen(f"{WHISPER_GPU_URL.rstrip('/')}/status", timeout=2).read(); gpu_ok = True
         except Exception: gpu_ok = False
-    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME,
-                         note="desktop GPU online - new AI-subtitle jobs go there" if gpu_ok else "desktop offline - jobs fall back to shinra's CPU (about 5x slower)")
+    note = ((f"{WHISPER_GPU_NAME} is online - new AI-subtitle jobs go there" if gpu_ok else f"{WHISPER_GPU_NAME} is offline - jobs fall back to {WHISPER_CPU_NAME} (about 5x slower)")
+            if WHISPER_GPU_URL else f"AI subtitles are made by {WHISPER_CPU_NAME}")   # names come from the settings: never one person's server
+    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME, note=note)
     _WL.update(ts=time.time(), data=out); return out
 def health_info():
     """ok | running | stale | failed. Stale = last finished run older than STALE_HOURS (fresh containers get STALE_HOURS of grace)."""
@@ -4576,10 +5143,12 @@ class Handler(SimpleHTTPRequestHandler):
     def _json(self, code, obj):
         body = json.dumps(obj).encode(); self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def _actor(self):
-        """Writes are allowed from the LAN / tailnet / the docker host itself, or through NPM when Authelia has set Remote-User."""
-        ip = self.client_address[0]; user = self.headers.get("Remote-User") or self.headers.get("X-Remote-User")
+        """Who makes a change on an open page (no password): the home network, tailnet or docker host by address, or - with TRUST_PROXY_AUTH=1 - a user
+        a reverse proxy on a private address has signed in (Remote-User). None = not allowed. (#E: the header used to count from any address.)"""
+        ip = self.client_address[0]
         if SANDBOX: return f"visitor:{(self.headers.get('X-Forwarded-For') or ip).split(',')[0].strip()}"   # the playground: anyone may click; its locks and write budget do the guarding
-        if ip.startswith(("192.168.", "10.", "100.", "127.")) or ip == "::1" or ip == GATEWAY_IP: return user or f"lan:{ip}"
+        user = proxy_user(ip, self.headers)
+        if home_writer(ip): return user or f"lan:{ip}"
         if user: return f"{user}@{ip}"
         return None
     def _auth(self):
@@ -4591,7 +5160,8 @@ class Handler(SimpleHTTPRequestHandler):
         if u: return True, u[0], u[1]
         if ip in ("127.0.0.1", "::1"): return True, "local", "admin"
         if direct_local(ip, self.headers) and local_no_login(): return True, "lan", "admin"
-        if TRUST_PROXY_AUTH and (self.headers.get("Remote-User") or self.headers.get("X-Remote-User")): return True, self.headers.get("Remote-User") or self.headers.get("X-Remote-User"), "admin"
+        user = proxy_user(ip, self.headers)   # #E: TRUST_PROXY_AUTH=1 and a private address only
+        if user: return True, user, "admin"
         return False, None, None
     def _login_page(self, bad=False):
         body = LOGIN_HTML.replace("__ERR__", '<p class="err">Wrong user or password.</p>' if bad else "").encode()
@@ -4623,7 +5193,7 @@ class Handler(SimpleHTTPRequestHandler):
             finally: c_.close()
         if p == "/api/hooks":
             c_ = db()
-            try: return self._json(200, {"hooks": hook_status(c_)})
+            try: addr_ = hook_address(c_); return self._json(200, {"hooks": hook_status(c_, addr_), "address": addr_})
             finally: c_.close()
         if p == "/api/plan":
             c_ = db()
@@ -4645,20 +5215,27 @@ class Handler(SimpleHTTPRequestHandler):
             c_ = db()
             try: return self._json(200, about_info(fetch="refresh=1" in self.path, refresh="refresh=1" in self.path, conn=c_))
             finally: c_.close()
+        if p in ("/run", "/api/selftest"):   # #C: these two start something that changes things (a run with its nightly fixes, the self-test's reversible writes): a change's rights, as POST
+            if cross_site(self.headers): log(f"refused {p} sent from another website ({self.headers.get('Origin') or self.headers.get('Referer') or self.headers.get('Sec-Fetch-Site')})"); return self._json(403, {"error": SAY_OTHER_SITE})
+            if role_ == "viewer": return self._json(403, {"error": "this account can look but not change anything"})
+            actor_ = (_u if _u not in (None, "local") else None) or self._actor()
+            if not actor_: return self._json(403, {"error": "writes allowed only from the LAN/tailnet or through the Authelia-protected hostname"})
+            if p == "/run": return self._run(role_, actor_)
         if p == "/api/selftest":
             threading.Thread(target=run_selftest, daemon=True).start(); return self._json(202, {"ok": True, "note": "self-test started; results in the header chip / History tab in ~1-2 min"})
         if p == "/api/trash": return self._json(200, {"items": trash_list(), "keep": TRASH_KEEP})
-        if p == "/run": return self._run()
         return super().do_GET()
-    def _run(self):
+    def _run(self, role="admin", actor=None):
         from urllib.parse import urlparse, parse_qs
         q = {k.upper(): v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         bad = [k for k in q if k not in OVERRIDABLE]
         if q and not ALLOW_RUN_OVERRIDES: return self._json(403, {"error": "overrides disabled"})
         if bad: return self._json(400, {"error": f"not overridable: {bad}", "allowed": sorted(OVERRIDABLE)})
+        if q and role != "admin": return self._json(403, {"error": "Only the main account can change the switches for one run."})   # #C
         if RUN_LOCK.locked(): return self._json(409, {"error": "An audit is already running. It finishes by itself; the Live tab shows how far it is."})
-        if q and not self._actor(): return self._json(403, {"error": "not allowed from here"})
-        OVR.clear(); OVR.update(q); log("run requested via /run with overrides", q, "by", self._actor())
+        actor = actor or self._actor()
+        if q and not actor: return self._json(403, {"error": "not allowed from here"})
+        OVR.clear(); OVR.update(q); log("run requested via /run with overrides", q, "by", actor)
         threading.Thread(target=guarded_run, daemon=True).start(); return self._json(202, {"ok": True, "overrides": q})
     def do_POST(self):
         _REQ.press = True
@@ -4675,12 +5252,15 @@ class Handler(SimpleHTTPRequestHandler):
             try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except Exception: return self._json(400, {"error": "bad json"})
             app = p.split("/")[2] if len(p.split("/")) > 2 else "sonarr"; ev = body.get("eventType") or ""
-            if ev == "Test": return self._json(200, {"ok": True, "note": "Auditarr hears you"})
+            if ev == "Test": return self._json(200, {"ok": True, "hook": HOOK_MARK, "note": "Auditarr hears you"})   # the marker lets the Setup page tell Auditarr from a sign-in page
             if ev not in ("Download", "Upgrade"): return self._json(200, {"ok": True, "ignored": ev})
             pid = (body.get("series") or body.get("movie") or {}).get("id"); path = (body.get("episodeFile") or body.get("movieFile") or {}).get("path")
             if not pid: return self._json(400, {"error": "no series/movie id in the payload"})
             threading.Thread(target=audit_one, args=(app, pid, path, ev.lower()), daemon=True).start()
             return self._json(202, {"ok": True, "note": "checking the new file in a few seconds"})
+        if cross_site(self.headers):   # #D: a hidden form or script on another website the browser visits, sending a change with this browser's sign-in or address
+            log(f"refused {p} sent from another website ({self.headers.get('Origin') or self.headers.get('Referer') or self.headers.get('Sec-Fetch-Site')})"); return self._json(403, {"error": SAY_OTHER_SITE})
+        if p not in ("/login", "/api/logout") and not sent_as_json(self.headers): return self._json(415, {"error": SAY_SEND_AS_PAGE})   # #D: the sign-in form is a form; Sign out has no body
         if p == "/login":
             from urllib.parse import parse_qs
             form = parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")); conf = auth_conf()
@@ -4701,7 +5281,7 @@ class Handler(SimpleHTTPRequestHandler):
         if SANDBOX and not sandbox_rate_ok(self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()): return self._json(429, {"error": "slow down - the playground allows 120 changes a minute per visitor"})
         try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except Exception: return self._json(400, {"error": "bad json"})
-        if p == "/run" or p == "/api/run": return self._run()
+        if p == "/run" or p == "/api/run": return self._run(role_, actor)
         conn = db()
         try:
             INFLIGHT["n"] += 1
@@ -4729,6 +5309,7 @@ class Handler(SimpleHTTPRequestHandler):
             elif p == "/api/settings":
                 locked = [k for k in list((body.get("set") or {})) + ([] if (body.get("reset") or []) == "all" else list(body.get("reset") or [])) if k in SETTABLE and SETTABLE[k][0] in ("url", "secret")]
                 code, obj = (403, SANDBOX_NOTE) if SANDBOX and (locked or body.get("reset") == "all") else ui_settings_post(conn, body, actor)
+            elif p == "/api/orphan_skip": code, obj = ui_orphan_skip(conn, body, actor)   # #97: behind the same checks as every change above (same site, JSON, signed in, not a viewer, home network) + read-only refusal inside
             elif p == "/api/whisper": code, obj = ui_whisper(conn, body, actor)
             elif p == "/api/subsync": code, obj = ui_subsync(conn, body, actor)
             elif p == "/api/retry_job": code, obj = retry_job(conn, int(body.get("id") or 0), actor)
@@ -4769,6 +5350,7 @@ class Handler(SimpleHTTPRequestHandler):
             elif p == "/api/whisper_progress":
                 GPU_PROGRESS[str(body.get("container") or "remote")[:40]] = {"lines": [str(l)[:400] for l in (body.get("lines") or [])][-10:], "ts": time.time()}; _WL["ts"] = 0; code, obj = 200, {"ok": True}
             else: code, obj = 404, {"error": "unknown endpoint"}
+        except ReadOnly: code, obj = 403, {"error": SAY_READ_ONLY}   # #D: was a 500 with the exception text
         except urllib.error.HTTPError as e:
             code, obj = 502, {"error": f"the arr answered HTTP {e.code} for {e.url.split('/api/v3/')[-1][:60]} - the file/episode may have changed since the last audit; run the audit again"}
             try: record_action(conn, "on", "ui-error", "api", p, body.get("id") or body.get("dest") or "", f"{body.get('action') or p} by {actor}", obj["error"])
@@ -4800,6 +5382,7 @@ def daemon():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html")
     if os.path.exists(src):
         import shutil; shutil.copy(src, os.path.join(REPORT_DIR, "ui.html"))
+    lock_sweep()   # markers left from before a restart mean nothing now; cleared before any worker, page press or run can take a fresh one (#I)
     try:
         c0 = db(); load_settings(c0); reconcile_disk_findings(c0); c0.close()
     except Exception as e: log("startup:", repr(e))
@@ -4817,7 +5400,6 @@ def daemon():
     if E("JOBS", "on") != "off": threading.Thread(target=_late_repairs, daemon=True).start()   # the staging copy never queues real work
     for q_ in (SUB_Q, VERIFY_Q, WHISPER_Q, FOLLOW_Q): threading.Thread(target=sub_worker, args=(q_,), daemon=True).start()
     threading.Thread(target=lambda: ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever(), daemon=True).start()
-    lock_sweep()   # markers left from before a restart mean nothing now
     try:
         c_ = db(); n_ = backfill_changed(c_); c_.close()
         if n_: log(f"changed-files list: {n_} files filled in from earlier records")

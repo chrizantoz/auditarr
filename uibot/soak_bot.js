@@ -20,6 +20,7 @@ const samples = [];
   const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true, url: BASE, virtualConsole: vc, beforeParse(w) {
     w.fetch = (u, o) => fetch(new URL(String(u), BASE).href, o);   // the page talks to the real app
     w.HTMLElement.prototype.scrollIntoView = function () {}; w.scrollTo = () => {};
+    try { w.localStorage.setItem("auditarr.tour", "1"); } catch (e) {}   // U11: a page left open for hours has seen the guided first visit long ago; ui_bot.js tests the tour itself
   } });
   const w = dom.window, $ = s => w.document.querySelector(s);
   const pageRun = () => { try { return String(w.eval("S && S.health && S.health.last_run") || ""); } catch (e) { return ""; } };

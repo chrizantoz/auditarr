@@ -21,6 +21,10 @@ def walk(v, where):
 for f in files: walk(json.load(open(f))["body"], os.path.relpath(f, SH))
 check("no address, host, name, e-mail or key in the recorded shapes", not leaks, leaks[:3])
 check("every string is a placeholder, an enum, a date, a number or a path shape", not odd, sorted(odd)[:6])
+# 2026-12-16: the AI-engine chip told every user that jobs fall back to one particular server's CPU, by its private name
+SRV = re.compile(r"shinra|capuya|\.ts\.net", re.I)   # the same private names as PRIVATE above
+own = [(n, i + 1, l.strip()[:90]) for n in ("audit.py", "ui.html") for i, l in enumerate(open(os.path.join(ROOT, n), encoding="utf-8")) if SRV.search(l)]
+check("the app itself names no one's own server, user or network", not own, own[:3])
 # ---- the fake stack carries the real fields
 import tempfile
 T = tempfile.mkdtemp(prefix="auditarr-shapes-"); W = mock_stack.default_world(os.path.join(T, "tv"), os.path.join(T, "movies"))

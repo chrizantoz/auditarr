@@ -3,6 +3,7 @@ put on the row, so the night checked the same unchanged file again, every night 
 Here: the night checks a file once; every audit after that puts the verdict back on the row (with its severity), the night does not queue the
 check again and Tonight's plan agrees. A changed file is checked again. A check that ran out of time keeps the #98 pauses (1, 3, then 7 days),
 a check that could not run waits the same way, and a person's 'Check again' still runs and replaces the verdict.
+Rows with verdicts never crowd out an older row that needs its check, and for movies too the plan lists exactly what the night queues.
 The content check itself is a stand-in here (tests/verify_budget.py runs the real one); this suite is about when it runs and what the row keeps.
 Run: python tests/verify_once.py   Exit 1 on failure."""
 import hashlib, inspect, os, sys, tempfile, time
@@ -28,9 +29,9 @@ def fake_api(base, key, path, *a, **k):
     if path.startswith("episode?seriesId=3"): return [{"id": 11, "episodeFileId": 7, "seasonNumber": 1, "episodeNumber": 2}]
     return []
 audit.api = fake_api
-ANSWER = {"v": None}; CALLS = []
+ANSWER = {"v": None}; CALLS = []; ARGS = []
 def fake_content(app, fid, path, parent_id, ep_ids, apps):   # stands in for the dialogue comparison
-    CALLS.append(path); v = ANSWER["v"]
+    CALLS.append(path); ARGS.append((app, parent_id, list(ep_ids or []))); v = ANSWER["v"]
     if v == "slow": raise audit.TooSlow()
     if v == "crash": raise RuntimeError("speech-to-text engine said 500")
     return v, "15%: best S01E03 | 50%: best S01E03 | 85%: best S01E03"
@@ -123,6 +124,39 @@ for answer, what in (("not enough episode descriptions on TVDB to compare agains
 oid = hashlib.sha1(b"sonarr|7|NO_SUBS").hexdigest()[:16]
 audit.upsert_finding(conn, oid, "sonarr", 7, "NO_SUBS", "medium", LABEL, MEDIA, "no subtitles", time.time(), count_run=True); conn.commit()
 check("a row of another kind on the same file is written as the audit says", conn.execute("SELECT detail, severity FROM finding WHERE id=?", (oid,)).fetchone() == ("no subtitles", "medium"))
+
+# ---- 8. rows with verdicts never hide an older row that still needs its check (the list is cut to 300 only after they are left out)
+now = time.time(); conn.execute("UPDATE finding SET resolved_at=? WHERE resolved_at IS NULL", (now,))
+SHARED = os.path.join(T, "tv", "Gamma Show", "Gamma Show - S01E01.mkv"); os.makedirs(os.path.dirname(SHARED)); open(SHARED, "wb").write(b"\0" * 4096); sz, mt = os.stat(SHARED).st_size, os.stat(SHARED).st_mtime
+for i in range(300):   # 300 newer rows, each already checked, on a file that has not changed
+    conn.execute("INSERT INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?)", (f"newer{i}", "sonarr", 1000 + i, "TITLE_MISMATCH", "low", f"Gamma Show S01E{i:03d}", SHARED, "[verified 01:00: NOT A COPY] || x", now - i, now))
+    conn.execute("INSERT INTO verdict(finding, path, size, mtime, concl, ts) VALUES(?,?,?,?,?,?)", (f"newer{i}", SHARED, sz, mt, "NOT A COPY of a neighbour", now - 86400))
+OLDER = os.path.join(T, "tv", "Delta Show", "Delta Show - S01E04.mkv"); os.makedirs(os.path.dirname(OLDER)); open(OLDER, "wb").write(b"\1" * 4096)
+conn.execute("INSERT INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen) VALUES('older','sonarr',8,'RUNTIME_LONG','medium','Delta Show S01E04',?,'file 60 min vs expected 24 min',?,?)", (OLDER, now - 10 * 86400, now)); conn.commit()
+OLDER_IT = dict(app="sonarr", kind="series", fid=8, parent_id=4, ep_ids=[12], label="Delta Show S01E04", path=OLDER, size=4096, disk_size=4096, mtime=os.stat(OLDER).st_mtime)
+check("300 newer rows with verdicts on unchanged files: an older row without one is still a candidate", "older" in [r_[0] for r_ in audit.verify_candidates(conn)], len(audit.verify_candidates(conn)))
+check("…Tonight's plan lists it", "Delta Show S01E04" in [x["label"] for x in audit.plan_tonight(conn)["verify"]], audit.plan_tonight(conn)["verify"])
+QUEUED.clear(); audit.queue_nightly_verify(conn, audit.arr_apps(), [OLDER_IT]); conn.commit()
+check("…and the night queues it", [j["finding"] for j in QUEUED] == ["older"], QUEUED)
+conn.execute("UPDATE finding SET resolved_at=? WHERE id LIKE 'newer%'", (now,)); conn.commit()
+
+# ---- 9. movies: what Tonight's plan lists is what the night queues (the check reads a movie by its id; a movie has no episode list)
+audit.arr_apps = lambda: {"sonarr": ("http://sonarr.invalid", "k", "series"), "radarr": ("http://radarr.invalid", "k", "movie")}
+MOVIE = os.path.join(T, "movies", "Beta Movie (2021)", "Beta Movie (2021).mkv"); os.makedirs(os.path.dirname(MOVIE)); open(MOVIE, "wb").write(b"\2" * 8192)
+MID = hashlib.sha1(b"radarr|21|TITLE_MISMATCH").hexdigest()[:16]; MLABEL = "Beta Movie (2021)"
+def movie_audit(): audit.upsert_finding(conn, MID, "radarr", 21, "TITLE_MISMATCH", "medium", MLABEL, MOVIE, "embedded title 'Other' does not match 'Beta Movie'", time.time(), count_run=True); conn.commit()
+MOVIE_IT = dict(app="radarr", kind="movie", fid=21, parent_id=5, ep_ids=[], label=MLABEL, path=MOVIE, size=8192, disk_size=8192, mtime=os.stat(MOVIE).st_mtime)
+movie_audit(); plan_l = sorted(x["label"] for x in audit.plan_tonight(conn)["verify"])
+QUEUED.clear(); audit.queue_nightly_verify(conn, audit.arr_apps(), [OLDER_IT, MOVIE_IT]); conn.commit(); night_l = sorted(j["label"] for j in QUEUED)
+check("a movie row: Tonight's plan lists a content check for it", MLABEL in plan_l, plan_l)
+check("…and the night queues it, by the movie's id", any(j["finding"] == MID and j["parent_id"] == 5 for j in QUEUED), QUEUED)
+check("…what the plan lists is exactly what the night queues", plan_l == night_l, (plan_l, night_l))
+mj = next((j for j in QUEUED if j["finding"] == MID), None); n_args = len(ARGS)
+if mj: run_check("CONTENT MATCHES Beta Movie", mj)
+check("…the check runs on the movie (its id, no episode list)", ARGS[n_args:] == [("radarr", 5, [])], ARGS[n_args:])
+movie_audit(); md = conn.execute("SELECT detail, severity FROM finding WHERE id=?", (MID,)).fetchone()
+QUEUED.clear(); audit.queue_nightly_verify(conn, audit.arr_apps(), [MOVIE_IT]); conn.commit()
+check("…its verdict is kept like an episode's, and the night does not check it again", md[0].startswith("[verified") and "CONTENT MATCHES" in md[0] and md[1] == "low" and not QUEUED, (md, QUEUED))
 
 bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed", flush=True)
 sys.exit(1 if bad else 0)

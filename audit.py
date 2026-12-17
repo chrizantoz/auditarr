@@ -2810,7 +2810,7 @@ def queue_nightly_verify(conn, apps, items):
     for fid_, app_, afid_, label_, path_, _code in cand_[:int(setting("AUTO_VERIFY_MAX"))]:
         if fid_ in {json.loads(r[0]).get("finding") for r in conn.execute("SELECT job FROM jobs WHERE status IN ('queued','running')")}: continue
         it_ = next((x for x in items if x["app"] == app_ and x["fid"] == afid_), None)
-        if not it_ or not it_["ep_ids"] or not it_.get("path") or it_.get("missing"): continue
+        if not it_ or (it_.get("kind") == "series" and not it_.get("ep_ids")) or not it_.get("path") or it_.get("missing"): continue   # a movie has no episode list; the check reads the movie by its id
         if fix_wait(conn, "verify", it_["path"], it_.get("mtime")): continue   # #98: a check that ran out of time waits 1, then 3, then 7 days; never every night
         enqueue(dict(type="verify", finding=fid_, app=app_, fid=afid_, path=it_["path"], parent_id=it_["parent_id"], ep_ids=it_["ep_ids"], label=label_, actor="nightly")); n += 1
     return n
@@ -4617,9 +4617,10 @@ def with_verdict(conn, finding, code, sev, path, detail):
     return f"[verified {datetime.datetime.fromtimestamp(v[1]):%H:%M}: {v[0]}] || {detail}", verdict_severity(code, v[0], sev)
 def verify_candidates(conn):
     """[(id, app, fid, label, path, code)]: open rows the night may give a content check, newest first. The nightly run and Tonight's plan both
-    read this, so the plan says what the night does. A row with a verdict on the file that is there now is not one (H4)."""
-    rows = conn.execute(f"SELECT id, app, fid, label, path, check_code FROM finding WHERE resolved_at IS NULL AND check_code IN ({','.join('?' * len(VERIFY_CODES))}) AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC LIMIT 300", VERIFY_CODES).fetchall()
-    return [r_ for r_ in rows if not kept_verdict(conn, r_[0], r_[4])]
+    read this, so the plan says what the night does. A row with a verdict on the file that is there now is not one (H4). Those rows are left out
+    before the list is cut to 300, so a long run of newer rows with verdicts never hides an older row that still needs its check."""
+    rows = conn.execute(f"SELECT id, app, fid, label, path, check_code FROM finding WHERE resolved_at IS NULL AND check_code IN ({','.join('?' * len(VERIFY_CODES))}) AND app IN ('sonarr','whisparr','radarr') ORDER BY first_seen DESC", VERIFY_CODES).fetchall()
+    return [r_ for r_ in rows if not kept_verdict(conn, r_[0], r_[4])][:300]
 def _verify_job(job):
     t0 = time.time(); slow = False; ident = file_ident(job["path"]); _BUDGET.until = t0 + VERIFY_BUDGET_S   # #98: the whole check, every clip and every engine, shares one budget
     try:

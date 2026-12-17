@@ -123,7 +123,7 @@ Every option has a sensible default and can be changed on the **Settings tab** (
 ## 🧑‍💻 For developers
 
 🧪 **Testing** (full write-up: [docs/TESTING.md](docs/TESTING.md))
-- `GET /api/selftest` runs the in-container test suite (detector sampling + reversible API checks); it also runs automatically after every nightly audit.
+- `GET /api/selftest` runs the in-container test suite (detector sampling + API checks on a test file it makes itself, never on your library); it also runs automatically after every nightly audit.
 - `uibot/` is a headless browser bot (jsdom): `cd uibot && npm install jsdom && node ui_bot.js ../ui.html fixtures`, plus a real-browser run (`browser_bot.js`, Playwright). The published `ghcr.io/chrizantoz/auditarr-uibot` image is that bot packaged to run nightly against your own instance — **optional**; the app itself is `ghcr.io/chrizantoz/auditarr` alone.
 - CI runs both on every push and publishes the images. `docs/auditarr-deploy.sh` stages a new image against a *copy* of the database before promoting it.
 

@@ -36,6 +36,8 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("AI subtitles never notice subtitle files that arrived (H8)", "    if before is None or now is None: return []", "    return []", "regressions.py"),
     ("AI subtitles never notice what Bazarr downloaded meanwhile (H8)", 'if act in REAL_SUB_ACTIONS and not lg.get("forced")', 'if False and act in REAL_SUB_ACTIONS and not lg.get("forced")', "regressions.py"),
     ("Auditarr's own AI subtitles replace what arrived while Whisper listened (H8)", "new = arrived() if arrived else []", "new = []", "regressions.py"),
+    ("an intentional audio delay is removed anyway (H3: only the self-test's own file checks this)", 'if b is not None and not body.get("force"): return 409', 'if False: return 409', "selftest_safety.py"),
+    ("the self-test's own rows stay on the page after it (H3)", "c_ = db(); refresh_reports(c_); c_.close()", "c_ = db(); c_.close()", "selftest_safety.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

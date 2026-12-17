@@ -8,7 +8,7 @@ A one-person project that moves other people's files has to be paranoid. This is
 
 | step | what it proves | file |
 |---|---|---|
-| compile + pyflakes | no syntax errors, no undefined names | `audit.py`, `tests/*.py` |
+| compile + pyflakes | no syntax errors, no undefined names; every top-level name in `audit.py` is bound once (assignment, def, class, import), so a new variable cannot silently replace an old one of the same name, and an intentional second binding is listed with its reason | `audit.py`, `tests/*.py`, `tests/top_level_names.py` |
 | synthetic media | small ffmpeg-generated files, each with one known defect (French audio, no audio, 10-bit, wrong length, duplicate, orphan…), must produce exactly the expected finding and severity | `tests/synthetic_media.py` |
 | persona tasks (live browser) | three tasks a non-technical person would try, done only through the page against the live fake stack and judged by outcome: find out why an episode is missing, make AI subtitles for a whole show, ignore a finding; plus trash → Undo | `uibot/browser_bot.js` (LIVE mode, run by `tests/e2e_stack.py`) |
 | performance budget | 10,000 files, 5,000 open findings, 2,000 actions seeded; report build, page state, Today, scores, plan and history must each finish within a fixed budget, the state payload under 12 MB, peak memory under 900 MB | `tests/perf_budget.py` |

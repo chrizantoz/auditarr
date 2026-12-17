@@ -52,6 +52,7 @@ Also on every push:
 - `uibot/lint_checks.py`: a bot check that compares a count with a fixed number fails CI unless the line says `// fixed:` and why; the `tidy` fixture (a clean library) runs the full check suite so nothing assumes mess.
 - `tests/hardsub.py`: painted-subtitle detection on synthetic clips (lettering, nothing, a corner logo), verdict, cache and budget.
 - `tests/fix_during_run.py`: a finding resolved while an audit runs stays resolved when the audit writes back (the self-test false alarm of 2026-11-11).
+- `tests/fix_tries.py`: a fix button whose own check says the same afterwards is retired for that file only, the row says when it was tried and what to try next, and a changed file brings the button back (#49, the lesson of #48).
 - `tests/sandbox_mode.py`: the playground locks (connections, hooks, update, passwords refused; Test only for the fake hosts; per-visitor write budget; the page is told it is a playground).
 - `tests/lang_rule.py`: the default-track rule under both audio choices, other languages than English, and the per-title tag.
 - `tests/settings_types.py`: every setting saved as text (as the UI does) must not break a planner, selector or summary; numeric settings may only be read through int()/float().

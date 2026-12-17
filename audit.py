@@ -696,6 +696,13 @@ def count_log_line(parts):
             if k not in ks and len(ks) >= LOG_KINDS_MAX: k = LOG_KINDS_FULL
             e = ks.setdefault(k, {"n": 0, "sample": text[:200]}); e["n"] += 1
     except Exception: pass
+def _count_warning(message, category, filename, lineno, file=None, line=None):
+    """#61: a Python warning (a DeprecationWarning, say) goes straight to stderr, not through log(): count it like a log line, then show it as before."""
+    try: count_log_line((f"{getattr(category, '__name__', 'Warning')}: {message}",))   # #61
+    except Exception: pass
+    try: _SHOWWARNING(message, category, filename, lineno, file, line)
+    except Exception: pass
+import warnings; _SHOWWARNING = warnings.showwarning; warnings.showwarning = _count_warning
 def log_kinds_begin(conn, started):
     """At a run's start: the previous run's window closes (its row gets the final count) and a new one opens. Never breaks the run."""
     try:
@@ -1161,6 +1168,8 @@ def db():
     if "started_at" not in jcols: c.execute("ALTER TABLE jobs ADD COLUMN started_at REAL")
     c.execute("CREATE TABLE IF NOT EXISTS realdur(path TEXT PRIMARY KEY, mtime REAL, dur REAL, ts REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS trackprefs(path TEXT PRIMARY KEY, mtime REAL, ts REAL, note TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS fixtry(kind TEXT, path TEXT, check_code TEXT, before TEXT, size INTEGER, mtime REAL, ts REAL, after TEXT, PRIMARY KEY(kind, path))")   # #49: what a fix button's check said before and after
+    c.execute("CREATE INDEX IF NOT EXISTS fixtry_path ON fixtry(path)")
     c.execute("CREATE TABLE IF NOT EXISTS changed(path TEXT PRIMARY KEY, ts REAL, what TEXT)")   # every media file Auditarr itself changed: Dedupearr reads it at /api/changed
     c.execute("CREATE TABLE IF NOT EXISTS hardsub(path TEXT PRIMARY KEY, mtime REAL, verdict TEXT, score REAL, best_t REAL, ts REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS verdict(finding TEXT PRIMARY KEY, path TEXT, size INTEGER, mtime REAL, concl TEXT, ts REAL)")   # H4: a content check's verdict and the file it was made on
@@ -2048,6 +2057,60 @@ def gave_up(conn):
         if not os.path.exists(path): conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); continue
         out.append((kind, path, tries, err))
     return out
+# #49 (lesson of #48: Bazarr's re-time was offered again and again although it never changed the timing). A fix button notes what its own check said
+# before the press; the first time that check looks at the fixed file again, its answer is noted too. The same answer on the very file the fix left
+# (same size and mtime) retires that button for that file: the row says when it was tried and what to try next. A changed file brings it back.
+# Whatever cannot be measured (no detail, a file that cannot be read, a fix that only queued a job) changes nothing: the button stays as before.
+RETIRE_NEXT = {"subsync_fix": "'Find subtitles' gets a different file, or 'Make AI subtitles' makes one from the audio.", "fixsync": "'Download a better copy' gets a different release.",
+               "subtag": "'Find subtitles' gets a separate subtitle file, or 'Make AI subtitles' makes one.", "fixheader": "", "remuxmkv": "", "fixtag": "",
+               ("fixtag", "UND_AUDIO_NO_SUBS"): "'Detect the language' listens to the audio and labels what it hears."}
+def check_said(detail):
+    """What a check said, without what may differ between two looks at the same file: the row's verdict/working prefix, sample counts in brackets."""
+    d = re.sub(r"^\[[^\]]*\] \|\| ", "", str(detail or "")); d = re.sub(r"\s*\([^)]*\)", "", d); d = re.sub(r";[^|;]*second look", "", d)
+    return " ".join(d.split())
+def _size_mtime(path):
+    try: st = os.stat(path); return (st.st_size, st.st_mtime)
+    except OSError: return None
+def fix_tried(conn, kind, f, now=None):
+    """A fix button finished on this file: note what its check said before the press, and which file (size, mtime) the fix left behind."""
+    if kind not in RETIRE_NEXT or not f or not f.get("path") or not check_said(f.get("detail")): return
+    sm = _size_mtime(f["path"])
+    if sm: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", (kind, f["path"], f.get("check"), check_said(f["detail"]), sm[0], sm[1], now or time.time()))
+def fix_looked_again(conn, code, path, detail, started):
+    """A check wrote its finding. Its first look after a fix, at the very file the fix left, is the 'after'. A changed file drops the note."""
+    for kind, size, mt, ts in conn.execute("SELECT kind, size, mtime, ts FROM fixtry WHERE path=? AND check_code=? AND after IS NULL", (path, code)).fetchall():
+        if float(started) <= ts: continue   # this look began before the fix was done: it may have read the old file
+        if _size_mtime(path) != (size, mt): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", (kind, path)); continue
+        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (check_said(detail), kind, path))
+def fix_retired(conn, f):
+    """{kind: sentence} for the fix buttons this row no longer offers: tried on this very file, and its check said the same afterwards. Reads only."""
+    out = {}
+    if not f or not f.get("path"): return out
+    for kind, size, mt, ts, after in conn.execute("SELECT kind, size, mtime, ts, after FROM fixtry WHERE path=? AND check_code=? AND after IS NOT NULL AND after=before", (f["path"], f.get("check"))).fetchall():
+        if after != check_said(f.get("detail")) or _size_mtime(f["path"]) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
+        nxt = RETIRE_NEXT.get((kind, f.get("check"))) or RETIRE_NEXT.get(kind)
+        out[kind] = f"Tried on {time.strftime('%Y-%m-%d', time.localtime(ts))}, no change." + (f" Next: {nxt}" if nxt else "")
+    return out
+# The night's own fixes (no button is pressed) use the same notes: kind "auto:<fix>", and the fix's own reason stands in for the check's answer.
+def auto_tried(conn, kind, path, said, now=None):
+    """A nightly fix finished on this file: note why it ran and which file (size, mtime) it left behind."""
+    sm = _size_mtime(path)
+    if sm and said: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", ("auto:" + kind, path, "(night)", str(said), sm[0], sm[1], now or time.time()))
+def auto_no_change(conn, kind, path, said):
+    """True when the night already ran this fix on this very file (same size and mtime) and it would run for the same reason again: the fix changed
+    nothing, so it is not repeated. A changed file drops the note and is tried again; a different reason is a new try."""
+    r = conn.execute("SELECT before, size, mtime FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)).fetchone()
+    if not r: return False
+    if _size_mtime(path) != (r[1], r[2]): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)); return False
+    if str(said) != r[0]: return False
+    conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (str(said), "auto:" + kind, path)); return True
+def night_fixheader_picks(conn):
+    """The time bars the night repairs now: [(finding id, path)], at most 10. Left out: a file that keeps failing (it waits, so it never blocks the rest)
+    and one repaired before whose check said the same on the very same file afterwards (#49; one plain log line says how many)."""
+    rows = [r_ for r_ in conn.execute("SELECT id, path FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen").fetchall() if not fix_wait(conn, "fixheader", r_[1] or "")]
+    same = [r_ for r_ in rows if fix_retired(conn, finding_row(conn, r_[0])).get("fixheader")]   # #49 night
+    if same: log(f"auto fixheader: {len(same)} file(s) left alone: repaired before on the very same file and the check said the same afterwards (tried again when the file changes)")
+    return [r_ for r_ in rows if r_ not in same][:10]
 def do_subtag(conn, items, found):
     """Label untagged embedded subtitle tracks so Plex/Bazarr/this audit can see them. Only touches metadata, never the streams.
     Only files whose checks complained about subtitles; each file+mtime is judged once (subtag_seen)."""
@@ -2281,7 +2344,7 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
 def do_track_prefs(conn, items):
     mode = gate(setting("TRACK_PREFS"), "TRACK_PREFS")
     if mode == "off": return 0, 0
-    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0
+    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0; same = 0
     failed = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'failed:%'")}   # a failure follows the shared back-off (#40) instead of the 'seen' rule
     was_shared = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'skipped: shared%'")}
     for it in items:
@@ -2300,7 +2363,9 @@ def do_track_prefs(conn, items):
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "ok")); continue
         if shared_with_download(pth):   # the download client is still seeding this very file: an edit would change the torrent's data. Plex's own choice (do_plex_select) still applies
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
-        ap, sp, why = plan; planned += 1
+        ap, sp, why = plan
+        if mode != "dryrun" and auto_no_change(conn, "fixdefaults", pth, why): same += 1; continue   # #49: set on this very file before, and the flags read the same afterwards
+        planned += 1
         if mode == "dryrun": record_action(conn, "dryrun", "fixdefaults", it["app"], it["fid"], it["label"], why, "would set flags"); done += 1; continue
         pr = it.get("probe") or {}; na = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "audio"); ns = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "subtitle")
         ok, msg = apply_defaults(pth, ap, sp, na, ns)
@@ -2309,13 +2374,14 @@ def do_track_prefs(conn, items):
         if ok:
             try: mt = os.stat(pth).st_mtime
             except OSError: mt = it.get("mtime")
-            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, mt, time.time(), why)); conn.execute("DELETE FROM probe WHERE path=?", (pth,)); queue_plex(pth); done += 1; fix_ok(conn, "fixdefaults", pth); note_changed(conn, pth, "fixdefaults")
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, mt, time.time(), why)); conn.execute("DELETE FROM probe WHERE path=?", (pth,)); queue_plex(pth); done += 1; fix_ok(conn, "fixdefaults", pth); note_changed(conn, pth, "fixdefaults"); auto_tried(conn, "fixdefaults", pth, why)
             record_action(conn, "on", "fixdefaults", it["app"], it["fid"], it["label"], why, "mkvpropedit ok")
         else:
             record_action(conn, "on", "fixdefaults", it["app"], it["fid"], it["label"], why, f"ERROR {msg}")
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), f"failed: {msg[-120:]}")); fix_failed(conn, "fixdefaults", pth, msg, it.get("mtime"))
     conn.commit()
     if done or planned: log(f"track prefs: {done} files' default flags set ({planned} needed it)")
+    if same: log(f"track prefs: {same} file(s) left alone: the default flags were set on the very same file before and read the same afterwards (tried again when the file changes)")
     if shared: log(f"track prefs: {shared} file(s) left alone: shared with a download that is still seeding (Plex picks the tracks for them instead)")
     return done, planned
 def do_plex_select(conn, items):
@@ -2632,7 +2698,7 @@ def run_once():
     if gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off" and quiet_reason():   # F21: a remux reads and writes a whole file; the next night tries again
         log(f"auto fixheader: waits for the next night - {quiet_reason()}")
     elif gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off":
-        picked = [r_ for r_ in conn.execute("SELECT id, path FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen").fetchall() if not fix_wait(conn, "fixheader", r_[1] or "")][:10]   # a file that keeps failing waits, so it never blocks the rest
+        picked = night_fixheader_picks(conn)
         for fid_, fpath_ in picked:
             if setting("AUTO_FIXHEADER") == "dryrun": record_action(conn, "dryrun", "fixheader", "nightly", fid_, finding_row(conn, fid_)["label"], "would repair the container header", "dryrun"); continue
             try:
@@ -2832,6 +2898,7 @@ def upsert_finding(conn, fidh, app, fid, code, sev, label, path, detail, started
     row = conn.execute("SELECT first_seen, resolved_at FROM finding WHERE id=?", (fidh,)).fetchone()
     if row and row[1] is not None and float(row[1]) >= float(started) - 1: return "skipped"
     detail, sev = with_verdict(conn, fidh, code, sev, path, detail)   # H4: the fresh detail would drop the content check's verdict; it is put back while the file is the same
+    fix_looked_again(conn, code, path, detail, started)   # #49: the first look after a fix button
     if row is None or row[1] is not None:
         conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,0,1,0)", (fidh, app, fid, code, sev, label, path, detail, started, started)); return "new"
     conn.execute(f"UPDATE finding SET last_seen=?, detail=?, severity=?, label=?, path=?{', seen_runs=seen_runs+1' if count_run else ''} WHERE id=?", (started, detail, sev, label, path, fidh)); return "kept"
@@ -3417,7 +3484,10 @@ def ui_act(conn, body, actor):
         if body.get("action") in ACT_WORDS:   # a press that changes the file: Dedupearr must not move the same file meanwhile, and the other way round
             f = finding_row(conn, fid) if fid else None
             if f and f.get("path"): tok = lock_take(f["path"], ACT_WORDS[body["action"]])
+        why = fix_retired(conn, f).get(body.get("action")) if f else None
+        if why: return 409, {"error": why}   # #49: tried on this very file, and its check said the same afterwards (a group press, or a page loaded before)
         code, obj = _ui_act(conn, body, actor)
+        if code == 200 and f and not obj.get("already_gone") and not obj.get("queued"): fix_tried(conn, body.get("action"), f); conn.commit()
         if code == 200 and body.get("action") in CHANGED_WORDS and f and f.get("path") and not obj.get("already_gone") and not obj.get("queued"):
             note_changed(conn, f["path"], body["action"]); conn.commit()
         return code, obj
@@ -5015,6 +5085,9 @@ def ui_state(conn):
     aim = ai_made_map(conn)   # #53: the page offers 'Make AI subtitles' once, then 'again in pieces' once, then neither
     for f_ in latest.get("findings") or []:
         if f_.get("check") in SUB_CODES: f_["ai"] = aim.get(f_.get("title") or f_.get("label") or "", "")
+    retired_ = {p_ for (p_,) in conn.execute("SELECT path FROM fixtry WHERE after=before")}   # #49
+    for f_ in latest.get("findings") or []:
+        if f_.get("path") in retired_: f_["tried"] = fix_retired(conn, f_)
     latest["jobs"] = {"active": act, "recent": recent, "held": len(HELD), "quiet": (sorted(set(HELD.values())) or [""])[0]}; latest["whisper_live"] = whisper_live(); latest["whisper_engine"] = _WL.get("engine", {}); latest["tests"] = tests_status()
     latest["devices"] = {"available": {k: v[0] for k, v in DEVICE_PROFILES.items()}, "chosen": devices_chosen()}; latest["names"] = CHECK_NAMES; latest["switches"] = CHECK_SWITCH; latest["sev_names"] = SEV_NAMES; latest["auth"] = {"enabled": bool(auth_conf(conn)), "user": (auth_conf(conn) or {}).get("user"), "viewer": ((auth_conf(conn) or {}).get("viewer") or {}).get("user"), "local_no_login": local_no_login(conn), "local_no_login_env": LOCAL_NO_LOGIN_ENV in ("0", "1")}
     latest["sandbox"] = SANDBOX; latest["orphan_skip"] = orphan_skip_info(conn)

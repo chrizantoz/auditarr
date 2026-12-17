@@ -671,12 +671,12 @@ def log_kind(text):
     """The kind of a log line: the message with links, paths, quoted text, numbers, ids and names (runs of Capitalised words) taken out,
     so the same error on 40 files is one kind."""
     s = str(text)[:400]
-    s = re.sub(r"\w+://\S+", "<link>", s)
+    s = re.sub(r"\b[A-Za-z][A-Za-z0-9+.-]{0,15}://\S+", "<link>", s)   # bounded scheme: linear on any line
     s = re.sub(r"(?:[A-Za-z]:)?[\\/][^\n'\":;<>]*[\\/](?:[^\n'\":;<>\\/]*?\.[A-Za-z0-9]{2,4}\b|[^\s'\":;,()\[\]<>]*)", "<path>", s)   # up to the last slash and the file's extension, so names with spaces go too
     s = re.sub(r"'[^']*'|\"[^\"]*\"", lambda m: m.group(0) if re.fullmatch(r".[a-z][^\d<]{0,38}.", m.group(0)) else "'…'", s)   # short plain words stay ('database is locked'), names and numbers go
     s = re.sub(r"\b(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{6,}\b", "#", s)   # hashes and ids
     s = re.sub(r"\d+(?:\.\d+)?", "#", s)
-    s = re.sub(r"(?<![\w(])[A-Z][a-z']+(?:[ .,&-]+[A-Z][a-z']+)+(?![\w(])", "…", s)
+    s = re.sub(r"(?<![\w(])[A-Z][a-z']+(?:[ .,&-]+[A-Z][a-z']+)+", "…", s)
     return re.sub(r"\s+", " ", s).strip()[:120]
 def count_log_line(parts):
     """Called by log() for every line: an error or warning line adds one to its kind in the open run's window. Never raises, never logs."""

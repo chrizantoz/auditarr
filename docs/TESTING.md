@@ -57,6 +57,7 @@ Also on every push:
 - `tests/shapes/` + `tests/shapes_check.py`: sanitised real answers (recorded with `scripts/record_shapes.py` inside a running container: `docker exec -i auditarr python3 - /config/shapes < scripts/record_shapes.py`, then copied into the repo). The fake arr objects are laid over these samples, so CI sees real field sets; the test fails if a recording carries an address, host, name or key, or if the fake loses a real field.
 - `tests/subsync.py`: subtitle timing maths (cue parsing, offset estimate, verdict, file shift, which subtitle gets checked); the stack test runs a fake Whisper and a 3 s-late subtitle file through detection and Re-time.
 - `tests/errors_log.py`: a crash inside a job keeps its traceback (errors.log, About → Recent errors, health count); the stack test fails if errors.log is not empty at the end.
+- `tests/log_kinds.py`: every run counts its own error and warning lines by kind (the same error on 40 files is one kind); About lists last night's kinds with the new ones marked, the morning message gets one line only for a new kind, and a crash inside the counting never reaches the run.
 - `tests/watch_priority.py`: what someone is watching in Plex gets its subtitles first (Bazarr now, AI later, both at the head of the queue).
 
 CI builds the image with the kinds the `NEW_KINDS` file declares baked into its `io.github.chrizantoz.new-kinds` label (`scripts/new-kinds.sh` reads the file and fails the build on anything that is not a kind code), and checks the label is there. Only after all of that does CI publish the image.

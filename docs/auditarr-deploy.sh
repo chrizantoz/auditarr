@@ -2,7 +2,8 @@
 # Auditarr deploy / staging / rollback for a Docker host (written for Unraid). Install at /boot/config/custom/auditarr-deploy.sh with an auditarr-deploy.env beside it.
 #   auditarr-deploy.sh run <image>        recreate the production container from <image>
 #   auditarr-deploy.sh stage <image>      soak: run the image against a COPY of the database with every write gate off, wait for its run + self-test, click through it with the UI bot,
-#                                         require an empty errors.log, and compare its findings with production (no kind of problem may appear or vanish)
+#                                         require an empty errors.log, and compare its findings with production (no kind of problem may appear or vanish,
+#                                         except the kinds the image's io.github.chrizantoz.new-kinds label declares it adds on purpose: see NEW_KINDS)
 #   auditarr-deploy.sh update             pull :latest; if it is new, stage it; promote only if staging passes (nightly, cron)
 #   auditarr-deploy.sh rollback           recreate production from the previously running image
 #   auditarr-deploy.sh drill [n]          weekly fault drill: production image staged read-only with services unreachable (n=4: Sonarr behind a 200 s latency proxy)
@@ -10,7 +11,8 @@
 set -u
 # Site values live in auditarr-deploy.env next to this script (not in the repository); these are the generic defaults.
 IMG_REPO="ghcr.io/chrizantoz/auditarr"; UIBOT_IMG="ghcr.io/chrizantoz/auditarr-uibot:latest"; L=/mnt/user/appdata/auditarr; STATE=/boot/config/custom/auditarr-deploy.state
-NTFY=""; NTFY_TOKEN_FILE=""; HOST_IP=192.168.1.10; NETWORK=bridge; CONTAINER=media-audit; PAPERCLIP_ARGS=""; EXTRA_MOUNTS=""; EXTRA_ENV=""; EXTRA_ENV_ARR=(); SECRET_MOUNTS=""; EXTRA_NETWORKS=""   # EXTRA_ENV_ARR=(-e "NAME=value with spaces") for values that contain spaces
+NTFY=""; NTFY_TOKEN_FILE=""; NOTIFY_UPDATED=1; HOST_IP=192.168.1.10; NETWORK=bridge; CONTAINER=media-audit; PAPERCLIP_ARGS=""; EXTRA_MOUNTS=""; EXTRA_ENV=""; EXTRA_ENV_ARR=(); SECRET_MOUNTS=""; EXTRA_NETWORKS=""   # EXTRA_ENV_ARR=(-e "NAME=value with spaces") for values that contain spaces
+# NOTIFY_UPDATED=0: a routine "Auditarr updated" goes to the log only (held back, failed and drill messages are always sent, and so is an update that brought a declared new kind)
 [ -f "$(dirname "$0")/auditarr-deploy.env" ] && . "$(dirname "$0")/auditarr-deploy.env"
 log(){ echo "$(date '+%F %T') $*"; }
 notify(){ curl -s -o /dev/null -H "Title: $1" -H "Priority: ${3:-default}" -H "Tags: package" ${NTFY_TOKEN_FILE:+-H "Authorization: Bearer $(cat $NTFY_TOKEN_FILE)"} -d "$2" "$NTFY" || true; }
@@ -50,6 +52,9 @@ stage(){ # $1 = image, $2 = extra docker args (fault drill), $3 = "drill" to jud
     -e RUN_AT=23:59 -e RUN_ON_START=1 -e ARR_RESCAN=off -e DEDUPE=off -e REMEDIATE=off -e PAPERCLIP=off -e PLEX_REFRESH=off -e PLEX_CHECK=on \
     -e SUBTAG=off -e AUTO_FIXHEADER=off -e AUTO_VERIFY=off -e AUTO_ACCEPTLANG=off -e AUTO_WHISPER=off -e TRACK_PREFS=off -e JOBS=off -e READ_ONLY=1 -e TRASH_DIR=/data/media/.media-audit-trash-staging -e HOST_CONTAINERNAME=media-audit-staging \
     -l com.centurylinklabs.watchtower.enable=false -v $S/data:/config $extra "$img" >/dev/null || { log "staging container failed to start"; return 1; }
+  # #108: the kinds a release adds on purpose are read from the label of the very image the staging container runs (asked of the container, so a tag
+  # that moved meanwhile, production's image or an older build can never lend it their declaration); no label = the strict rule for every new kind
+  docker image inspect "$(docker inspect media-audit-staging --format '{{.Image}}' 2>/dev/null)" --format '{{json .Config.Labels}}' > "$S/labels.json" 2>/dev/null || echo null > "$S/labels.json"
   local soak="skipped"
   if [ "$mode" != "drill" ]; then   # Q39: a page left open (in jsdom, on the host network so it may start a run) through the staged audit and one more started from outside it
     docker image inspect "$UIBOT_IMG" >/dev/null 2>&1 || docker pull -q "$UIBOT_IMG" >/dev/null 2>&1
@@ -74,13 +79,24 @@ stage(){ # $1 = image, $2 = extra docker args (fault drill), $3 = "drill" to jud
   cp "$S/data/reports/errors.log" "$S/errors.log" 2>/dev/null || : > "$S/errors.log"; echo "$bot" > "$S/bot.txt"; echo "$soak" > "$S/soak.txt"
   prod=$(python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); print(len(j["findings"]), j["health"]["status"])' "$S/prod.json" 2>/dev/null)
   stag=$(python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); print(len(j["findings"]), j["progress"]["phase"])' "$S/stag.json" 2>/dev/null)
-  verdict=$(python3 - "$S/data/reports/selftest.json" "$S/prod.json" "$S/stag.json" "$S/health.json" "$mode" "$S/errors.log" "$S/bot.txt" "$S/soak.txt" <<'EOF'
-import json, sys, collections
+  verdict=$(MEDIA_HOST="${MEDIA:-/mnt/user/data}" python3 - "$S/data/reports/selftest.json" "$S/prod.json" "$S/stag.json" "$S/health.json" "$mode" "$S/errors.log" "$S/bot.txt" "$S/soak.txt" \
+            "$S/labels.json" "${NEW_KINDS_LABEL:-io.github.chrizantoz.new-kinds}" <<'EOF'
+import json, sys, collections, os, re, datetime
 def load(p):
     try: return json.load(open(p))
     except Exception: return {}
 st, P, Sg, H, mode = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3]), load(sys.argv[4]), sys.argv[5]
 pf, sf = P.get("findings", []), Sg.get("findings", []); pn, sn = len(pf), len(sf); reasons = []
+lab = load(sys.argv[9]); lab = lab if isinstance(lab, dict) else {}   # #108: the staged image's labels; its new-kinds label names the kinds this build adds on purpose
+declared = set(re.split(r"[\s,]+", str(lab.get(sys.argv[10]) or "").strip())) - {""}
+def seen(c):   # #58: a few of the files behind a kind, with the day each last changed on disk: a detector change or a library change, at a glance
+    out = []
+    for f in [f for f in sf if f.get("check") == c and f.get("severity") != "low"][:3]:
+        p = str(f.get("path") or ""); name = os.path.basename(p) or str(f.get("title") or "?")
+        try: name += f" (changed {datetime.date.fromtimestamp(os.path.getmtime(os.environ['MEDIA_HOST'] + p[5:])):%Y-%m-%d})" if p.startswith("/data/") else ""
+        except (OSError, KeyError, ValueError): pass
+        out.append(name[:100])
+    return f" (e.g. {'; '.join(out)})" if out else ""
 if mode == "drill":   # dependencies were pointed at dead ports: the run must still finish, say what was unreachable, and write nothing
     if (Sg.get("progress") or {}).get("phase") != "done": reasons.append(f"run did not finish: phase={(Sg.get('progress') or {}).get('phase')}")
     if H.get("status") not in ("ok", "running"): reasons.append(f"health {H.get('status')}")
@@ -101,12 +117,15 @@ pc, sc = collections.Counter(f["check"] for f in pf if f["severity"] != "low"), 
 notes = []
 for c in sorted(set(pc) | set(sc)):   # a check that suddenly doubles (medium+) is a regression even when the total looks fine; drops are usually the night's fixes landing, so they are noted, not failed
     a, b = pc.get(c, 0), sc.get(c, 0)
+    if a == 0 and c in declared: continue   # #108: a kind production never had and this image declares is judged (and named) below, not counted as noise
     if max(a, b) >= 20 and b > 2 * a: reasons.append(f"{c} {a} -> {b} (new noise)")
     elif max(a, b) >= 20 and b < 0.5 * a: notes.append(f"{c} {a} -> {b}")
 if notes: print("note: drops " + "; ".join(notes), file=sys.stderr)
+let = []
 for c in sorted(set(pc) | set(sc)):   # Q26: a kind of problem that appears from nowhere, or vanishes while nothing was fixed (staging is read-only), is a detector change - hold the release
     a, b = pc.get(c, 0), sc.get(c, 0)
-    if a == 0 and b >= 5: reasons.append(f"{c}: new kind of problem, {b} findings that production never had")
+    if a == 0 and b and c in declared: let.append(f"{c} {b}{seen(c)}")   # #108: declared by this image: let through, but still named with its count and files
+    elif a == 0 and b >= 5: reasons.append(f"{c}: new kind of problem, {b} findings that production never had{seen(c)}")
     if a >= 10 and b == 0: reasons.append(f"{c}: {a} findings vanished with nothing fixed")
 if H.get("write_attempts"): reasons.append(f"staging tried to write {H['write_attempts']}x: {H.get('write_log')}")
 if not H.get("read_only"): reasons.append("staging is not in READ_ONLY mode")
@@ -119,10 +138,12 @@ if "failed:" in bot or bot in ("bot did not report",): reasons.append(f"UI bot {
 try: soak = open(sys.argv[8]).read().strip()
 except Exception: soak = ""
 if "failed:" in soak or "did not" in soak: reasons.append(f"long-open page {soak}")
-print("PASS" if not reasons else "FAIL: " + "; ".join(reasons))
+note = f"; new kinds this image declares: {', '.join(let)}" if let else ""
+print(("PASS" if not reasons else "FAIL: " + "; ".join(reasons)) + note)
 EOF
 )
-  docker rm -f media-audit-staging >/dev/null 2>&1; rm -rf "$S" /mnt/user/media/media/.media-audit-trash-staging
+  STAGE_VERDICT="$verdict"   # the update step quotes it in its message
+  docker rm -f media-audit-staging >/dev/null 2>&1; rm -rf "$S" "${MEDIA:-/mnt/user/data}/media/.media-audit-trash-staging"   # staging's TRASH_DIR, seen from the host
   log "${mode:-staging} $img -> $verdict (prod: $prod | staged: $stag | UI bot: $bot | long-open page: $soak)"; echo "$verdict" | grep -q '^PASS'
 }
 current_image(){ docker inspect media-audit --format '{{.Config.Image}}@{{.Image}}' 2>/dev/null; }
@@ -143,8 +164,13 @@ case "${1:-}" in
     if stage "$new"; then
       record_previous "$cur"
       [ "$(docker inspect $IMG_REPO:latest --format '{{.Id}}' 2>/dev/null)" = "$new" ] || log "note: :latest moved while staging ran - promoting the image that passed; the newer one waits for the next update"
-      docker tag "$new" "$IMG_REPO:latest" && run_prod "$IMG_REPO:latest" && notify "Auditarr updated" "new image passed staging and is live: ${tag:0:60}" || notify "Auditarr update FAILED to start" "$tag" high
-    else notify "Auditarr update held back" "new image failed staging - production unchanged. See /var/log/auditarr-deploy.log" high; fi ;;
+      kinds=${STAGE_VERDICT:-}; kinds=${kinds#PASS}; kinds=${kinds#; }   # #108: the new kinds this image declared and staging found, with counts and files
+      if docker tag "$new" "$IMG_REPO:latest" && run_prod "$IMG_REPO:latest"; then
+        if [ -n "$kinds" ]; then notify "Auditarr updated, with a new kind of finding" "new image passed staging and is live: ${tag:0:60}. ${kinds:0:600}"
+        elif [ "${NOTIFY_UPDATED:-1}" = 0 ]; then log "Auditarr updated (no message, NOTIFY_UPDATED=0): ${tag:0:60}"
+        else notify "Auditarr updated" "new image passed staging and is live: ${tag:0:60}"; fi
+      else notify "Auditarr update FAILED to start" "$tag" high; fi
+    else why=${STAGE_VERDICT:-}; notify "Auditarr update held back" "new image failed staging - production unchanged. ${why:0:600} See /var/log/auditarr-deploy.log" high; fi ;;
   drill)   # fault drill: the running production image, staged read-only with services pointed at dead ports; rotates weekly (all three / bazarr / plex / whisparr / slow sonarr)
     img=$(docker inspect media-audit --format '{{.Config.Image}}' 2>/dev/null || echo $IMG_REPO:latest)
     case "${2:-$(( 10#$(date +%U) % 5 ))}" in 1) DRILL_SET="bazarr";; 2) DRILL_SET="plex";; 3) DRILL_SET="whisparr";; 4) DRILL_SET="slow";; *) DRILL_SET="bazarr plex whisparr";; esac

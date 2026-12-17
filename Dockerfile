@@ -10,6 +10,9 @@ COPY audit.py ui.html /app/
 COPY tests /app/tests
 ARG VERSION=dev
 ARG REVISION=
+# the kinds of finding this build adds on purpose (CI passes the NEW_KINDS file); the staged update lets only those appear from nowhere, for this image only
+ARG NEW_KINDS=
+LABEL io.github.chrizantoz.new-kinds="$NEW_KINDS"
 ENV PYTHONUNBUFFERED=1 APP_VERSION=$VERSION APP_REVISION=$REVISION
 EXPOSE 3091
 CMD ["python", "/app/audit.py", "--daemon"]

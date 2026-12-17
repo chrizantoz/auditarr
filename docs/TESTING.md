@@ -39,7 +39,7 @@ Only after all of that does CI publish the image.
 2. Start the candidate as a **staging** container on another port with a copy of the real database and `READ_ONLY=1`: every write to an arr, Bazarr, Plex or a media file is refused and counted (`guard_write` in `audit.py`), independent of the per-feature gates. Staging also runs with every nightly automation gate off and `JOBS=off`.
 3. Let it run a full audit and its self-test.
 4. Meanwhile a page stays open in the bot image (`soak_bot.js`, host network) through the staged audit and one more it starts from outside the page; a failure holds the release.
-5. Judge: self-test green, run finished, total findings within 20 % of production, no check more than doubled (medium and above), zero write attempts.
+5. Judge: self-test green, run finished, total findings within 20 % of production, no check more than doubled (medium and above), no kind of finding appearing from nowhere or vanishing, zero write attempts. The one exception: kinds the image's `io.github.chrizantoz.new-kinds` label declares (from the `NEW_KINDS` file, see `CONTRIBUTING.md`) may appear, for that image only, and are named with their counts and a few files in the log and the update message. A held-back release names the files behind each new kind too. `tests/deploy_gate.py` runs this step against a fake docker.
 6. **Promote** only then: wait until production is idle (`/health` reports `busy: 0`), recreate the container, remember the previous image for `rollback`.
 
 ## 3. Every night, in production

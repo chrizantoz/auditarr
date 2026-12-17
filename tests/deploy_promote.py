@@ -5,7 +5,7 @@ the name :latest. Anything else that pulled meanwhile (a demo refresh, Watchtowe
 image that had never been staged. This runs the script's own `update` step against a fake docker in which :latest moves during staging.
 Run: python tests/deploy_promote.py   (DEPLOY_SCRIPT=path tests another copy of the script)
 """
-import os, re, stat, subprocess, sys, tempfile
+import os, re, shlex, stat, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = open(os.environ.get("DEPLOY_SCRIPT") or os.path.join(HERE, "..", "docs", "auditarr-deploy.sh")).read()
@@ -41,7 +41,7 @@ exit 0
 """
 
 
-def run(stage_passes=True, moves=True, prod="sha256:0ld"):
+def run(stage_passes=True, moves=True, prod="sha256:0ld", verdict=None, notify_updated=None):
     d = tempfile.mkdtemp(prefix="deploy-promote-")
     fake = os.path.join(d, "docker")
     open(fake, "w").write(FAKE)
@@ -53,13 +53,15 @@ def run(stage_passes=True, moves=True, prod="sha256:0ld"):
     body = f"""set -u
 D={d}; IMG_REPO=ghcr.io/chrizantoz/auditarr; UIBOT_IMG=ghcr.io/chrizantoz/auditarr-uibot:latest; STATE={d}/state
 log(){{ echo "LOG $*" >> {d}/out; }}
-notify(){{ echo "NOTIFY $1" >> {d}/out; }}
+notify(){{ echo "NOTIFY $1 | $2" >> {d}/out; }}
 record_previous(){{ echo "PREVIOUS $1" >> {d}/out; }}
-stage(){{ echo "$1" > {d}/staged; {"echo sha256:newer > " + d + "/latest;" if moves else ""} return {0 if stage_passes else 1}; }}
+stage(){{ echo "$1" > {d}/staged; {"echo sha256:newer > " + d + "/latest;" if moves else ""} STAGE_VERDICT={shlex.quote(verdict if verdict is not None else ("PASS" if stage_passes else "FAIL: staged run phase=None"))}; return {0 if stage_passes else 1}; }}
 run_prod(){{ case "$1" in sha256:*) echo "$1" > {d}/started ;; *) cat {d}/latest > {d}/started ;; esac; }}
 {upd.group(1)}
 """
     env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], D=d, IMG_REPO="ghcr.io/chrizantoz/auditarr")
+    env.pop("NOTIFY_UPDATED", None)
+    if notify_updated is not None: env["NOTIFY_UPDATED"] = notify_updated
     p = subprocess.run(["bash", "-c", body], capture_output=True, text=True, env=env)
     rd = lambda n: open(os.path.join(d, n)).read().strip() if os.path.exists(os.path.join(d, n)) else ""
     return p, rd("staged"), rd("started"), rd("out")
@@ -86,6 +88,24 @@ check("held back" in out, "and the hold is reported")
 # 4. production already runs the newest image: nothing is staged
 p, staged, started, out = run(prod="sha256:new")
 check(staged == "" and started == "", "no new image: nothing staged, nothing started")
+
+# 5. #108: a release that brought a kind it declared says so in its message, with the count and files, even where routine messages are off
+KINDS = "new kinds this image declares: NO_SUBS 9 (e.g. a.mkv (changed 2026-01-02); b.mkv; c.mkv)"
+p, staged, started, out = run(moves=False, verdict="PASS; " + KINDS, notify_updated="0")
+check(started == "sha256:new" and "NOTIFY Auditarr updated, with a new kind of finding" in out, f"declared new kind: the update message says so ({out[-200:]!r})")
+check("NO_SUBS 9 (e.g. a.mkv (changed 2026-01-02); b.mkv; c.mkv)" in out, "and names the kind, its count and its files")
+check("PASS" not in out.split("NOTIFY", 1)[-1], "without the gate's PASS prefix")
+
+# 6. NOTIFY_UPDATED=0: a routine update goes to the log only; the default still sends it
+p, staged, started, out = run(moves=False, notify_updated="0")
+check(started == "sha256:new" and not any(x.startswith("NOTIFY ") for x in out.splitlines()) and "LOG Auditarr updated" in out, f"NOTIFY_UPDATED=0: routine update logged, no message ({out[-160:]!r})")
+p, staged, started, out = run(moves=False)
+check("NOTIFY Auditarr updated | new image passed staging and is live" in out and "new kind" not in out, "by default the routine update message is sent as before")
+
+# 7. a hold says why, files included (#58), instead of only pointing at the log
+p, staged, started, out = run(stage_passes=False, verdict="FAIL: HARDSUB: new kind of problem, 6 findings that production never had (e.g. x.mkv; y.mkv; z.mkv)", notify_updated="0")
+check(started == "" and "NOTIFY Auditarr update held back" in out and "HARDSUB: new kind of problem, 6 findings" in out and "x.mkv" in out,
+      f"held back: the message carries the gate's reasons and files, NOTIFY_UPDATED=0 or not ({out[-220:]!r})")
 
 print(f"\n{'all passed' if not fails else str(fails) + ' failed'}")
 sys.exit(1 if fails else 0)

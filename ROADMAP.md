@@ -30,9 +30,9 @@ Next, in order:
 - 🟢 **H6** (#109) Moving a file to the trash reset its modified time, which a hard-linked torrent file shares. The time is kept (#115).
 - 🟢 **H7** (#110) Fix the time bar left `.srt`/`.ass` temp files next to the video when it failed. They go in a temporary folder now (#115).
 - 🟢 **H8** (#120) A subtitle that arrives while AI subtitles are being made is kept, never replaced (#122).
-- 🔴 **H9** Release `v0.10.0`: the last release (`v0.9.1`, pre-release) is 5 weeks and 100+ commits old, and Community Apps users get `latest`. A stable release with these fixes, then releases every few weeks.
+- 🟡 **H9** Release `v0.10.0`: the last release (`v0.9.1`, pre-release) is 5 weeks and 100+ commits old, and Community Apps users get `latest`. A stable release with these fixes, then releases every few weeks. 2026-12-17: `v0.10.0` cut as a pre-release; a full release follows after clean nights.
 - 🔴 **H10** `arm64` images (Raspberry Pi, Apple silicon, many NAS boxes); amd64 only today.
-- 🔴 **H11** The GitHub Pages site and README: stale pages, 5 broken links, and no "Apps tab → search Auditarr" line.
+- 🟢 **H11** (#117) The GitHub Pages site and README: no dead links, pages that match the app, and the "Apps tab → search Auditarr" line (#119).
 - 🔴 **H12** Split `audit.py` (about 5,000 lines) into modules, with the tests guarding each move.
 
 ## 🗂️ How we track work (added 2026-11-12)

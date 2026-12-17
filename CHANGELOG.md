@@ -9,6 +9,8 @@ All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizan
 - Tests (#43): the page bot opens every tab straight from its link while the data arrives late, and each must look the same as after pressing it.
 - Tests (#42): Whisparr and Sportarr sample data in their own shapes; one audit with all four arrs feeds the page bot, and every row must sit under its own app with its own links.
 - Tests (#56): the page fuzzer saves any state that broke the page in `uibot/found/` and replays every saved case first on each run (CI uploads new ones).
+- Fix: two Whisparr scenes from the same year got the same title ("S2024E00"). A scene now shows its own name and date (#131).
+- Tests: the sample data uses made-up show, film and studio names, and a check fails if a real one comes back (#131).
 
 ## v0.10.0 — 2026-12-17
 - Fix (#112): the nightly self-test touched real things. Every night it pressed **Ignore** and **Refresh in Plex** on a real movie row, so Plex rescanned that movie's folder, and it reset a saved `STALE_HOURS`. It now presses its buttons only on a row and an 8-second video of its own, in a temporary folder no Plex library covers. It puts `ignore.txt` back byte for byte, restores the setting, removes its own rows and Actions entries, and rebuilds the page when it ends.

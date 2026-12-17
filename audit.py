@@ -1095,7 +1095,7 @@ def collect(apps, only=None):
                     for f in files:
                         eps = sorted(eps_for_file(f, eps_by_file, all_eps), key=lambda e: (e.get("seasonNumber", 0), e.get("episodeNumber", 0)))
                         edge = bool(eps) and (eps[0].get("seasonNumber") or 0) > 0 and any(e.get("episodeNumber") in (1, season_last.get(e.get("seasonNumber", 0))) for e in eps)
-                        label = s["title"] + (" " + "/".join(f"S{e.get('seasonNumber',0):02d}E{e.get('episodeNumber',0):02d}" for e in eps) if eps else "")
+                        label = file_label(s["title"], eps)
                         srt = s.get("runtime") or 0
                         exp = sum((e.get("runtime") or srt) for e in eps) * 60 if eps else srt * 60
                         exp_lo = sum(min(e.get("runtime") or srt, srt) if srt else (e.get("runtime") or 0) for e in eps) * 60 if eps else srt * 60
@@ -1530,6 +1530,13 @@ def eps_for_file(f, eps_by_file, all_eps):
     if not eps and f.get("episodeNumber") is not None:
         eps = [e for e in all_eps if e.get("seasonNumber") == f.get("seasonNumber") and e.get("episodeNumber") == f.get("episodeNumber")]
     return eps
+
+def file_label(title, eps):
+    """A file's row title. Sonarr and Sportarr: 'Show S01E02'. A Whisparr scene has a year for its season and no episode number, so it is named
+    like a missing scene, 'Site - Scene title (2024-03-01)': 'S2024E00' gave every scene of a year the same title."""
+    if not eps: return title
+    if all(e.get("episodeNumber") is not None for e in eps): return title + " " + "/".join(f"S{e.get('seasonNumber') or 0:02d}E{e.get('episodeNumber') or 0:02d}" for e in eps)
+    return f"{title} - " + " / ".join(f"{e.get('title') or '?'} ({str(e.get('releaseDate') or e.get('airDateUtc') or '?')[:10]})" for e in eps)
 
 def series_language_profile(items):
     """(app,parent_id) -> (dominant audio-language set, share of files having it). Uses ffprobe tags, falls back to arr."""

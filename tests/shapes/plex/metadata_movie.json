@@ -245,7 +245,7 @@
        "filter": "filter 20",
        "tag": "tag 42",
        "tagKey": "hex 18",
-       "role": "Jim",
+       "role": "role 11",
        "thumb": "https://ref100"
       },
       {
@@ -253,7 +253,7 @@
        "filter": "filter 21",
        "tag": "tag 43",
        "tagKey": "hex 19",
-       "role": "Selena",
+       "role": "role 12",
        "thumb": "https://ref101"
       },
       {
@@ -261,7 +261,7 @@
        "filter": "filter 22",
        "tag": "tag 44",
        "tagKey": "hex 20",
-       "role": "Frank",
+       "role": "role 10",
        "thumb": "https://ref102"
       }
      ],

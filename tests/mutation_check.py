@@ -20,6 +20,7 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("a second trash move lands on the first", 'd = os.path.join(day if n == 1 else os.path.join(day, f"+{n}"), rel_dir)', "d = os.path.join(day, rel_dir)", "regressions.py"),
     ("Put back replaces a newer subtitle in the library", "if os.path.lexists(so): kept.append(os.path.basename(so)); continue", "if False: kept.append(os.path.basename(so)); continue", "regressions.py"),
     ("purge deletes what a waiting re-download needs", "if os.path.normpath(p) in keep: kept += 1; continue", "if False: kept += 1; continue", "regressions.py"),
+    ("every Whisparr scene of a year titled S2024E00", 'if all(e.get("episodeNumber") is not None for e in eps)', 'if all(e.get("episodeNumber", 0) is not None for e in eps)', "regressions.py"),
     ("another website may send changes", 'if fs == "cross-site": return True', 'if fs == "cross-site": return False', "authz.py"),
     ("Remote-User believed from any address", "if not TRUST_PROXY_AUTH or not ip_in(ip, PROXY_NETS): return None", "if not TRUST_PROXY_AUTH: return None", "authz.py"),
     ("a read-only account starts runs from the address bar", '            if role_ == "viewer": return self._json(403, {"error": "this account can look but not change anything"})\n            actor_ =', "            actor_ =", "authz.py"),

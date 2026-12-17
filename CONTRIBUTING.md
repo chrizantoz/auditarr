@@ -38,6 +38,19 @@ CI runs all of that plus a Playwright browser pass, an accessibility scan, visua
 3. Add a synthetic case to `tests/synthetic_media.py` that produces it, and a golden sentence to `tests/plain_language.py`.
 4. If it needs a button, add the action to `ui_act()`, the label to `BTN`, the confirm text to the click handler, and a row to the user guide. `tests/contract.py` fails if any of those is missing.
 5. Describe it in `FEATURES.md` and `CHANGELOG.md`.
+6. If the check will find something on libraries that run today, add its code to `NEW_KINDS` (one code per line) in the same pull request. See below.
+
+## 🆕 A release that adds a kind of finding (`NEW_KINDS`)
+
+Before a new image goes live, the staged update (`docs/auditarr-deploy.sh update`) runs it on a copy of the database and compares its findings with production's. A kind of finding that production never had, appearing 5 or more times (or 20 or more, under the "new noise" rule), holds the release back: usually that is a detector gone wrong, not a library that changed overnight.
+
+When the new kind is the point of the change, say so:
+
+1. Put its code (as in `CHECK_NAMES`) in the `NEW_KINDS` file at the top of the repository, one per line; `#` starts a comment. CI fails if a line is not a code or names a check `CHECK_NAMES` does not have.
+2. CI writes the list into the image as the label `io.github.chrizantoz.new-kinds`. The staged update reads that label from the very image it staged, never from a tag or another image, and lets only those kinds appear from nowhere. They are still named in the log and in the update message, with their count and a few of their files, so a person can look. Any other new kind, a kind that vanishes, a check that doubles where production already has it, and a total that swings by more than 20 % still hold the release.
+3. Once an update with the new kind is live, production has the kind and the declaration no longer matters: empty `NEW_KINDS` again in the next pull request. Leaving it filled would let the same kind come back unchecked one day, after production had none of it again.
+
+An image without the label (built by hand, or before this rule existed) gets the strict rule for every kind.
 
 ## 🐞 When a bug is found
 

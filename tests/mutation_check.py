@@ -12,6 +12,7 @@ MUTANTS = [   # (name, exact text in audit.py, replacement that silently breaks 
     ("AUDIO_OFFSET threshold too high", "if off > 1.5:", "if off > 1500:"),
     ("duplicate detection off", 'code, sev = "DUPLICATE_VIDEO", "medium"', 'code, sev = "ORPHAN_FILE", "medium"'),
     ("read-only guard disabled", "    if not READ_ONLY: return\n    WRITE_LEDGER.append", "    if True: return\n    WRITE_LEDGER.append"),
+    ("a Matroska file under a .mp4/.avi name is never found (#39)", "    if kind_ and kind_ != NAME_CONTAINER[ext_]:", "    if False:"),
     ("track flags not read", '"stream_disposition=default,forced,hearing_impaired,attached_pic,comment,visual_impaired:"', '""'),   # 2026-12-16: every track looked flagless
     ("seeding files not recognised", "try: return os.stat(path).st_nlink > 1", "try: return os.stat(path).st_nlink > 99"),   # 2026-12-16: in-place edits changed torrents
 ]

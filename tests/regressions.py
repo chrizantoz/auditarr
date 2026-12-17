@@ -735,6 +735,117 @@ try:
     back()
 except Exception as e:
     import traceback; traceback.print_exc(); check("H6: trash time case runs", False, repr(e))
+# H8 (2026-12-16): AI subtitles take minutes and a job can wait hours in line. A real subtitle that Bazarr (or a person) put in place meanwhile was
+# written over (Bazarr saves its AI file under the same name), sent to the trash (Auditarr's own AI subtitles replace the .en.srt) or left under an AI
+# file that players pick first. A real subtitle beats an AI one. These cases run the real job against a fake Bazarr whose files land on a schedule.
+try:
+    import tempfile as _tf
+    d8 = _tf.mkdtemp(prefix="auditarr-h8-"); real_trash8 = audit.TRASH_DIR; audit.TRASH_DIR = os.path.join(d8, "trash")
+    REAL8, AI8, OLD8 = "1\n00:00:01,000 --> 00:00:02,000\nfrom a real release, by people\n", "1\n00:00:01,000 --> 00:00:02,000\n(whisper)\n", "1\n00:00:01,000 --> 00:00:02,000\nold AI\n"
+    saved8 = (audit.bazarr_call, audit.bazarr_conf, audit.whisper_wanted_track, audit.plex_refresh, audit._put, audit.arr_file_info, audit.subprocess.run, audit._asr_post, time.sleep)
+    queued8 = []; audit._put = queued8.append; audit.plex_refresh = lambda p: ""; audit.bazarr_conf = lambda: ("http://bazarr.invalid", "k")
+    audit.whisper_wanted_track = lambda job, w, *a: None   # Bazarr's track choice is fine: Bazarr makes the AI subtitles
+    def put8(p, txt, later=0):
+        open(p, "w").write(txt)
+        if later: t_ = time.time() + later; os.utime(p, (t_, t_))   # the clock of a later download, never the same tick as the file it replaces
+    def world8(name):
+        d_ = _tf.mkdtemp(dir=d8); v_ = os.path.join(d_, f"{name} - S01E01.mkv"); open(v_, "wb").write(b"x"); return v_, os.path.splitext(v_)[0] + ".en.srt"
+    def trashed8(name): return [open(os.path.join(r_, n_)).read() for r_, _, ns_ in os.walk(audit.TRASH_DIR) for n_ in ns_ if n_ == name]
+    class Bz8:
+        """A fake Bazarr: history rows newest first, one whisperai candidate, and a download that lands later (it answers at once, like Bazarr 1.6).
+        `events`: what happens at each look at the history after the download was asked for (Bazarr's own search, a person, the AI file)."""
+        def __init__(s, events=()): s.hist = []; s.calls = []; s.events = list(events); s.posted = False
+        def row(s, provider, sub, action, lang="en"):
+            s.hist.append(dict(id=len(s.hist) + 1, action=action, provider=provider, timestamp="just now", parsed_timestamp=datetime.datetime.now().strftime("%m/%d/%y %H:%M:%S"),
+                               language={"name": "English", "code2": lang, "code3": {"en": "eng", "fr": "fra"}[lang], "forced": False, "hi": False}, subtitles_path="/bazarr-sees/tv/Show/" + os.path.basename(sub)))
+        def __call__(s, path, data=None, method=None, timeout=900):
+            m_ = method or ("POST" if data is not None else "GET"); s.calls.append((m_, path.split("?")[0]))
+            if "history" in path:
+                if s.posted: (s.events.pop(0) if s.events else (lambda b: (_ for _ in ()).throw(RuntimeError("the fake Bazarr never landed"))))(s)
+                return {"data": sorted(s.hist, key=lambda r: -r["id"])}
+            if path.startswith("providers/") and m_ == "GET": return {"data": [dict(provider="whisperai", subtitle="whisperai-1", release_info=["transcribe English audio -> English SRT"])]}
+            if path.startswith("providers/"): s.posted = True; return None
+            return None
+    def ai_lands(sub): return lambda b: (put8(sub, AI8, later=60), b.row("whisperai", sub, 2))
+    def find8(fid, v_):
+        c_ = audit.db(); c_.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,'NO_SUBS','high',?,?,'audio=[\"jpn\"] embedded_subs=[] external=[] | Bazarr still searching',?,?,NULL,0,1,0)",
+                                    (fid, "sonarr", int(fid[-1]), os.path.basename(v_)[:-4], v_, time.time() - 5 * 86400, time.time())); c_.commit(); c_.close()
+    def open8(fid): c_ = audit.db(); r_ = c_.execute("SELECT resolved_at FROM finding WHERE id=?", (fid,)).fetchone(); c_.close(); return r_ and r_[0] is None
+    def last8(label): c_ = audit.db(); r_ = c_.execute("SELECT result FROM action WHERE kind='whisper' AND label=? ORDER BY rowid DESC LIMIT 1", (label,)).fetchone(); c_.close(); return (r_ or [""])[0]
+    def job8(v_, **k):
+        audit.enqueue(dict(type="whisper", kind="series", app="sonarr", seriesid=1, episodeid=1, label=os.path.basename(v_)[:-4], path=v_, actor="test", **k)); return queued8.pop()
+    time.sleep = lambda s: None   # the job looks at Bazarr every 10 s; here the fake's clock is its list of events
+    # 1. The nightly rule queues AI subtitles; while the job waits its turn, Bazarr's own search finds real ones. The job must not ask for AI subtitles.
+    V1, S1 = world8("Race One"); find8("h8r1", V1)
+    audit.arr_file_info = lambda apps, app, fid, path=None: dict(kind="series", path=V1, parent_id=1, ep_ids=[1], fid=fid) if path == V1 else (_ for _ in ()).throw(LookupError("not this test"))
+    c8 = audit.db(); n8 = audit.do_auto_whisper(c8, {"sonarr": ("http://sonarr.invalid", "k", "series")}); c8.close()
+    j1 = next((j for j in queued8 if j.get("path") == V1), None); queued8.clear()
+    bz = Bz8([ai_lands(S1)]); audit.bazarr_call = bz; put8(S1, REAL8, later=30); bz.row("opensubtitles", S1, 1)   # Bazarr found them while the job waited
+    audit._whisper_job(j1) if j1 else None
+    check("H8: the night queued the AI subtitles", n8 >= 1 and j1 is not None, (n8, j1))
+    check("H8: subtitles that arrived while the job waited in line: no AI subtitles are asked for", not any(c_[0] == "POST" for c_ in bz.calls), bz.calls)
+    check("H8: ...the real subtitles stay as they are", os.path.exists(S1) and open(S1).read() == REAL8)
+    check("H8: ...Actions says they were kept, never that AI subtitles were made", last8("Race One - S01E01").startswith("not done: subtitles arrived") and "kept" in last8("Race One - S01E01"), last8("Race One - S01E01"))
+    check("H8: ...and the no-subtitles row closes, with no failure counted", not open8("h8r1") and not audit.fix_wait(audit.db(), "whisper", V1))
+    # 1b. Make AI subtitles pressed on last night's "No subtitles" row, but Bazarr found real ones this afternoon: the row was stale, the subtitles win.
+    V0, S0 = world8("Race Zero"); find8("h8r0", V0); put8(S0, REAL8)
+    audit.arr_file_info = lambda apps, app, fid, path=None: dict(kind="series", path=V0, parent_id=1, ep_ids=[1], fid=fid)
+    c8 = audit.db(); st0, ob0 = audit.ui_act(c8, {"id": "h8r0", "action": "whisper"}, "test"); c8.close()
+    j0 = next((j for j in queued8 if j.get("path") == V0), None); queued8.clear()
+    bz = Bz8([ai_lands(S0)]); audit.bazarr_call = bz
+    if j0: audit._whisper_job(j0)
+    check("H8: a press on a stale no-subtitles row keeps the subtitles the file has by now", st0 == 200 and j0 and not any(c_[0] == "POST" for c_ in bz.calls) and open(S0).read() == REAL8 and not open8("h8r0"), (st0, ob0, bz.calls, last8("Race Zero - S01E01")))
+    # 2. Bazarr is transcribing when its own search downloads real subtitles; then the AI file lands under the same name and writes over them.
+    V2, S2 = world8("Race Two"); find8("h8r2", V2); j2 = job8(V2)
+    def real_arrives(sub, name=None): return lambda b: (put8(sub, REAL8, later=30), b.row("opensubtitles", sub, 1))
+    bz = Bz8([real_arrives(S2), ai_lands(S2)]); audit.bazarr_call = bz; audit._whisper_job(j2)
+    check("H8: real subtitles that arrived while Bazarr transcribed are back in place after the AI file landed on them", open(S2).read() == REAL8, open(S2).read())
+    check("H8: ...the AI file waits in the trash", trashed8(os.path.basename(S2)) == [AI8], trashed8(os.path.basename(S2)))
+    check("H8: ...Actions says the real ones were kept", last8("Race Two - S01E01").startswith("not done: subtitles arrived") and "trash" in last8("Race Two - S01E01"), last8("Race Two - S01E01"))
+    check("H8: ...the row closes", not open8("h8r2"))
+    # 3. A person drops subtitles under another name while Bazarr transcribes: the AI file next to them would be the one players pick.
+    V3, S3 = world8("Race Three"); find8("h8r3", V3); j3 = job8(V3); P3 = os.path.splitext(V3)[0] + ".eng.srt"
+    bz = Bz8([lambda b: put8(P3, REAL8, later=30), ai_lands(S3)]); audit.bazarr_call = bz; audit._whisper_job(j3)
+    check("H8: a person's subtitles under another name stay, and the AI file that would hide them goes to the trash", open(P3).read() == REAL8 and not os.path.exists(S3) and trashed8(os.path.basename(S3)) == [AI8], (os.listdir(os.path.dirname(V3)), trashed8(os.path.basename(S3))))
+    # 4. Auditarr makes the AI subtitles itself (Bazarr would use a dub track). While Whisper listens, Bazarr upgrades the old AI file to a real one.
+    V4, S4 = world8("Race Four"); put8(S4, OLD8); j4 = job8(V4, redo=True)
+    audit.whisper_wanted_track = lambda job, w, *a: (1, "jpn", "Portuguese")
+    class _R4: stdout = b"\x00\x00" * 16000
+    audit.subprocess.run = lambda cmd, **k: _R4()
+    audit._asr_post = lambda audio, q, timeout=900: (put8(S4, REAL8, later=30), bz.row("opensubtitles", S4, 3), "1\n00:00:01,500 --> 00:00:02,500\nfrom the Japanese\n")[2]
+    bz = Bz8(); audit.bazarr_call = bz; audit._whisper_job(j4)
+    check("H8: subtitles that arrived while Auditarr's own Whisper listened stay in place, not in the trash", open(S4).read() == REAL8 and not trashed8(os.path.basename(S4)), (open(S4).read(), trashed8(os.path.basename(S4))))
+    check("H8: ...no half-written AI file is left behind", not os.path.exists(S4 + ".tmp"))
+    check("H8: ...Actions says they were kept", last8("Race Four - S01E01").startswith("not done: subtitles arrived"), last8("Race Four - S01E01"))
+    # 5. Nothing arrives: the AI subtitles land as before, and a redo replaces the old AI file as before (no false alarm on either).
+    audit.whisper_wanted_track = lambda job, w, *a: None
+    V5, S5 = world8("Race Five"); find8("h8r5", V5); j5 = job8(V5)
+    bz = Bz8([lambda b: None, ai_lands(S5)]); audit.bazarr_call = bz; audit._whisper_job(j5)
+    check("H8: with nothing new, Bazarr's AI subtitles land and stay", open(S5).read() == AI8 and last8("Race Five - S01E01").startswith("whisper subtitle landed") and not open8("h8r5"), last8("Race Five - S01E01"))
+    V6, S6 = world8("Race Six"); put8(S6, OLD8); j6 = job8(V6, redo=True)
+    bz = Bz8([ai_lands(S6)]); audit.bazarr_call = bz; audit._whisper_job(j6)
+    check("H8: a redo still replaces the AI file that was there when it was queued", open(S6).read() == AI8 and last8("Race Six - S01E01").startswith("whisper subtitle landed"), last8("Race Six - S01E01"))
+    src8 = open(os.path.join(ROOT, "audit.py")).read()
+    check("H8: every path that queues AI subtitles for a no-subtitles row says the file had none (import follow-up, watch priority, the button)",
+          'actor="import follow-up", subs0={})' in src8 and 'actor=f"watch priority ({why})", subs0={})' in src8 and 'if f["check"] in ("NO_SUBS", "UND_AUDIO_NO_SUBS"): job["subs0"] = {}' in src8)
+except Exception as e:
+    import traceback; traceback.print_exc(); check("H8: arriving-subtitles case runs", False, repr(e))
+finally:
+    try: audit.bazarr_call, audit.bazarr_conf, audit.whisper_wanted_track, audit.plex_refresh, audit._put, audit.arr_file_info, audit.subprocess.run, audit._asr_post, time.sleep = saved8; audit.TRASH_DIR = real_trash8
+    except NameError: pass
+try:   # the pieces the job decides with
+    vs_ = os.path.join(d8, "Pieces - S01E01.mkv"); open(vs_, "wb").write(b"x")
+    for n_ in ("Pieces - S01E01.en.forced.srt", "Pieces - S01E01.fr.srt", "Pieces - S01E01.en.hi.srt", "Pieces - S01E01.srt", "Pieces - S01E01.en.srt.tmp"): open(os.path.join(d8, n_), "w").write("1")
+    check("H8: the subtitles a viewer would use: preferred language or unlabelled; forced, other languages and temp files do not count", sorted(audit.viewer_subs(vs_)) == ["Pieces - S01E01.en.hi.srt", "Pieces - S01E01.srt"], sorted(audit.viewer_subs(vs_)))
+    b0 = audit.viewer_subs(vs_); open(os.path.join(d8, "Pieces - S01E01.en.hi.srt"), "w").write("a longer file now")
+    check("H8: a changed file counts as arrived, an untouched one does not", audit.subs_arrived(vs_, b0) == ["Pieces - S01E01.en.hi.srt"] and audit.subs_arrived(vs_, None) == [])
+    R_ = lambda **k: {"id": 9, "action": 1, "provider": "opensubtitles", "subtitles_path": "/x/a.en.srt", "language": {"code2": "en", "code3": "eng", "forced": False}, **k}
+    rr_ = [R_(id=1, provider="whisperai"), R_(id=2, action=5), R_(id=3, action=0), R_(id=4, language={"code2": "fr", "code3": "fra"}), R_(id=5, language={"code2": "en", "code3": "eng", "forced": True}), R_(id=6, action=3), R_(id=7, language="en:hi"), R_(id=8)]
+    seen_ = {(8, None, "/x/a.en.srt")}
+    check("H8: Bazarr's history: downloads and upgrades from any source but Whisper count; re-timing, deletions, forced, other languages and rows seen before do not",
+          [r["id"] for r in audit.bazarr_real_rows(rr_, seen_)] == [6, 7], [r["id"] for r in audit.bazarr_real_rows(rr_, seen_)])
+except Exception as e:
+    import traceback; traceback.print_exc(); check("H8: helper case runs", False, repr(e))
 
 conn.close(); failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

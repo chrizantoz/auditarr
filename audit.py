@@ -2801,7 +2801,7 @@ def do_auto_whisper(conn, apps, plan=None):
         except Exception: continue
         if plan is not None: plan.append(dict(label=label_, why="Bazarr found nothing for days - make AI subtitles")); n += 1; continue
         if mode == "dryrun": record_action(conn, "dryrun", "whisper", app_, afid_, label_, "would queue AI subtitles (Bazarr found nothing)", "dryrun"); n += 1; continue
-        job = dict(type="whisper", kind=info["kind"], app=app_, label=label_, path=info["path"], actor="nightly")
+        job = dict(type="whisper", kind=info["kind"], app=app_, label=label_, path=info["path"], actor="nightly", subs0={})   # H8: a no-subtitles row - any subtitles there when it runs arrived since
         if info["kind"] == "series":
             if not info["ep_ids"]: continue
             job.update(seriesid=info["parent_id"], episodeid=info["ep_ids"][0])
@@ -3042,7 +3042,7 @@ def whisper_followup(app, afid, path, label, minutes, since=0):
         bz_eps, bz_movs = bazarr_wanted()
         wanted = (info["kind"] == "series" and any(e in bz_eps for e in info["ep_ids"])) or (info["kind"] == "movie" and info["parent_id"] in bz_movs)
         if not wanted: log(f"import follow-up: Bazarr does not want subtitles for {label} (language profile) - leaving it"); return
-        job = dict(type="whisper", kind=info["kind"], app=app, label=label, path=info["path"], actor="import follow-up")
+        job = dict(type="whisper", kind=info["kind"], app=app, label=label, path=info["path"], actor="import follow-up", subs0={})
         if info["kind"] == "series":
             if not info["ep_ids"]: return
             job.update(seriesid=info["parent_id"], episodeid=info["ep_ids"][0])
@@ -3118,7 +3118,7 @@ def watch_priority_pass(conn, targets=None, now=None, max_searches=10, max_whisp
             bz_eps, bz_movs = bazarr_wanted()
             if not ((info["kind"] == "series" and any(x in bz_eps for x in info["ep_ids"])) or (info["kind"] == "movie" and info["parent_id"] in bz_movs)): e["whisper"] = now; continue
             if mode == "dryrun": record_action(conn, "dryrun", "watch-priority", app_, afid_, label_, f"{why} in Plex: would make AI subtitles", "dryrun"); e["whisper"] = now; whispers += 1; continue
-            job = dict(type="whisper", prio=1, kind=info["kind"], app=app_, label=label_, path=info["path"], actor=f"watch priority ({why})")
+            job = dict(type="whisper", prio=1, kind=info["kind"], app=app_, label=label_, path=info["path"], actor=f"watch priority ({why})", subs0={})
             if info["kind"] == "series":
                 if not info["ep_ids"]: continue
                 job.update(seriesid=info["parent_id"], episodeid=info["ep_ids"][0])
@@ -3346,6 +3346,7 @@ def _ui_act(conn, body, actor):
         except LookupError as e:
             resolve_finding(conn, fid); refresh_reports(conn); return 409, {"error": str(e)}
         job = dict(type="whisper", kind=info["kind"], app=f["app"], label=f["label"], path=info["path"], actor=actor)
+        if f["check"] in ("NO_SUBS", "UND_AUDIO_NO_SUBS"): job["subs0"] = {}   # H8: the row says no subtitles; any there when the job runs arrived since
         if made: job.update(pieces=True, redo=True)   # AI subtitles that still drift: made again in 10-minute pieces
         if info["kind"] == "series":
             if not info["ep_ids"]: return 400, {"error": "no episode id for this file"}
@@ -3749,8 +3750,9 @@ def stitch_pieces(pieces):
             if nxt is not None: b = min(b, nxt)
             if b > a: cues.append((a, b, t))
     return srt_text(sorted(cues))
-def own_ai_subtitle(conn, path, stream_index, orig, why):
-    """Make English AI subtitles from one chosen audio track, in 10-minute pieces, and save them next to the video (an existing .en.srt goes to the trash first)."""
+def own_ai_subtitle(conn, path, stream_index, orig, why, arrived=None):
+    """Make English AI subtitles from one chosen audio track, in 10-minute pieces, and save them next to the video (an existing .en.srt goes to the trash first).
+    H8: `arrived()` names subtitles that came in while Whisper listened; asked right before the swap, any answer keeps them and drops the AI ones."""
     t0 = time.time(); lang2 = TWO_LETTER.get(orig)
     pcm = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", f"0:{stream_index}", "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-acodec", "pcm_s16le", "-"], capture_output=True, timeout=1800, check=True).stdout
     q = f"task={'transcribe' if orig == 'eng' else 'translate'}&output=srt&encode=false" + (f"&language={lang2}" if lang2 else "")
@@ -3763,6 +3765,9 @@ def own_ai_subtitle(conn, path, stream_index, orig, why):
     if "-->" not in srt: raise RuntimeError(f"the Whisper endpoint answered without subtitle lines: {(pieces[0][1] if pieces else '')[:80]!r}")
     dest = os.path.splitext(path)[0] + ".en.srt"; tmp = dest + ".tmp"
     open(tmp, "w", encoding="utf-8").write(srt)
+    new = arrived() if arrived else []   # the last look before anything in the folder changes: Whisper took minutes, Bazarr may have found subtitles meanwhile
+    if new:
+        os.remove(tmp); return kept_words(new, "no AI subtitles were added")
     if os.path.exists(dest): quarantine(conn, dest, f"AI subtitles redone from the {lang_word(orig)} track: {why}", "regrab", sidecars=False)
     os.rename(tmp, dest)
     try: st0 = os.stat(path); os.chmod(dest, 0o664); os.chown(dest, st0.st_uid, st0.st_gid)
@@ -3790,57 +3795,153 @@ def redo_wrong_track_subs(conn, now=None):
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('wrong_track_redo_v1', ?)", (str(n),)); conn.commit()
     if n: log(f"AI subtitles: {n} made from the wrong audio track are made again")
     return n
+# H8 (2026-12-16): an AI-subtitle job runs for minutes and may wait in line for hours. Bazarr (or a person) can put real subtitles in place
+# meanwhile, and the job's result then wrote over them (Bazarr saves its AI file under the same name), sent them to the trash (Auditarr's own
+# AI subtitles replace the .en.srt) or sat next to them as the file players pick. A real subtitle beats an AI one: the job looks at the disk and at
+# Bazarr's history when it starts and right before anything is written, and keeps what arrived.
+KEPT_NEW_SUBS = "not done: subtitles arrived while the AI ones were being made"   # 'not done' never counts as AI subtitles made, never retires the button
+REAL_SUB_ACTIONS = {1, 2, 3, 4, 6, 7}   # Bazarr history: downloaded, manual, upgraded, uploaded, translated, extracted from the file (0 = deleted, 5 = re-timed)
+def kept_words(names, then): return f"{KEPT_NEW_SUBS} ({', '.join(names)[:90]}), so they were kept and {then}"
+def viewer_subs(path):
+    """The video's own subtitle files a viewer would use - a preferred language or no language in the name, never forced: {name: [size, mtime_ns]}.
+    No inode: a FUSE share (Unraid's user shares) may number a file anew after a while, and a changed number would look like a new file."""
+    if not path: return {}
+    d, base = os.path.split(path); stem = os.path.splitext(base)[0]; out = {}
+    try: names = os.listdir(d)
+    except OSError: return out
+    for n in sidecar_names(names, base):
+        ext = os.path.splitext(n)[1].lower(); rest = n[len(stem):len(n) - len(ext)].strip(".").lower().split(".")
+        if ext not in SUB_EXT or "forced" in rest: continue
+        tags = [t for t in rest if t not in ("hi", "sdh", "cc", "default")]; lang = canon(tags[0]) if tags and len(tags[0]) in (2, 3) else "und"
+        if lang not in PREF_SUBS and lang != "und": continue
+        try: st = os.stat(os.path.join(d, n)); out[n] = [st.st_size, st.st_mtime_ns]
+        except OSError: pass
+    return out
+def subs_changed(now, before):
+    """Names in `now` that are new or changed since `before` (two viewer_subs() answers), sorted. None on either side = nothing to compare."""
+    if before is None or now is None: return []
+    return sorted(n for n, sig in now.items() if list(before.get(n) or []) != list(sig))
+def subs_arrived(path, before): return subs_changed(viewer_subs(path) if path else None, before)
+def bazarr_real_rows(rows, seen):
+    """Bazarr history rows not in `seen` (row identities) that put a subtitle a viewer would use in place, from any source but Whisper."""
+    out = []
+    for r in rows or []:
+        if (r.get("id"), r.get("parsed_timestamp") or r.get("timestamp"), r.get("subtitles_path")) in seen or r.get("provider") == "whisperai": continue
+        try: act = int(r.get("action"))
+        except (TypeError, ValueError): act = 1
+        lg = r.get("language"); lg = lg if isinstance(lg, dict) else {"code2": str(lg or "").split(":")[0], "forced": ":forced" in str(lg or "")}
+        code = canon(str(lg.get("code3") or lg.get("code2") or "")) or "und"
+        if act in REAL_SUB_ACTIONS and not lg.get("forced") and (code in PREF_SUBS or code == "und"): out.append(r)
+    return out
+def keep_real_over_ai(conn, path, ai_name, real, caught):
+    """H8, Bazarr's AI subtitles landed after real ones arrived during the transcription. `real`: names of those real files; `caught`: the copy of
+    each, taken when Bazarr reported it and before the AI file landed. The AI file goes to the trash; a real file it was saved over comes back.
+    -> words for Actions, or None when there is nothing to keep (the AI subtitles stand)."""
+    d = os.path.dirname(path); ai = os.path.join(d, ai_name) if ai_name else ""
+    if not ai or not os.path.isfile(ai): return None
+    others = sorted(n for n in real if n != ai_name and os.path.isfile(os.path.join(d, n)))
+    if ai_name in real:   # Bazarr saved its AI file under the real one's name
+        copy = caught.get(ai_name)
+        if copy is not None and open(ai, "rb").read() == copy: return kept_words(sorted(real), "no AI subtitles were added")   # the real one came last: it is what is there
+        if copy is None and not others: return None   # nothing to put back: the AI file is the only subtitle there now
+        quarantine(conn, ai, "AI subtitles saved over subtitles Bazarr found while they were being made", "regrab", sidecars=False)
+        if copy is not None:
+            open(ai + ".tmp", "wb").write(copy); os.rename(ai + ".tmp", ai)
+            try: st0 = os.stat(path); os.chmod(ai, 0o664); os.chown(ai, st0.st_uid, st0.st_gid)
+            except OSError: pass
+        return kept_words(sorted(real) if copy is not None else others, "the AI ones went to the trash")   # without a copy the one written over is lost: name only what is there
+    if not others: return None
+    quarantine(conn, ai, "AI subtitles next to subtitles that arrived while they were being made", "regrab", sidecars=False)   # players would pick the AI file
+    return kept_words(others, "the AI ones went to the trash")
 def _whisper_job(job):
     """Ask Bazarr for the whisperai candidate of one episode/movie and download it (this is the slow part: Whisper runs on the whole episode)."""
-    kind = job["kind"]; t0 = time.time()
+    kind = job["kind"]; t0 = time.time(); path = job.get("path")
     hist_path = f"episodes/history?episodeid={job.get('episodeid')}&start=0&length=20" if kind == "series" else f"movies/history?radarrid={job.get('radarrid')}&start=0&length=20"
-    def whisper_done_since(ts):
-        try: rows = (bazarr_call(hist_path, timeout=60) or {}).get("data", [])
-        except Exception: return False
+    def hist():
+        """Bazarr's newest history rows for this episode or movie, or None when Bazarr does not answer."""
+        try: return (bazarr_call(hist_path, timeout=60) or {}).get("data", [])
+        except Exception: return None
+    rid = lambda r: (r.get("id"), r.get("parsed_timestamp") or r.get("timestamp"), r.get("subtitles_path"))
+    def whisper_done_since(ts, rows=None):
+        rows = hist() if rows is None else rows
         def _ts(r_):   # Bazarr's 'timestamp' is prose ("7 minutes ago"); 'parsed_timestamp' is '%m/%d/%y %H:%M:%S' local time
             for v, fmt in ((r_.get("parsed_timestamp"), "%m/%d/%y %H:%M:%S"), (r_.get("timestamp"), None)):
                 if v is None: continue
                 try: return datetime.datetime.strptime(str(v), fmt).timestamp() if fmt else float(v)
                 except (TypeError, ValueError): continue
             return 0
-        return any(r.get("provider") == "whisperai" and _ts(r) >= ts - 5 for r in rows)
-    def whisper_rows():
-        """Identity of every whisperai history row right now: Bazarr may live in another time zone, so 'landed' means a row that was not there before, not a clock comparison."""
-        try: rows = (bazarr_call(hist_path, timeout=60) or {}).get("data", [])
-        except Exception: return None
-        return {(r.get("id"), r.get("parsed_timestamp") or r.get("timestamp"), r.get("subtitles_path")) for r in rows if r.get("provider") == "whisperai"}
+        return any(r.get("provider") == "whisperai" and _ts(r) >= ts - 5 for r in rows or [])
+    def whisper_rows(rows):
+        """Identity of every whisperai history row: Bazarr may live in another time zone, so 'landed' means a row that was not there before, not a clock comparison."""
+        return None if rows is None else {rid(r) for r in rows if r.get("provider") == "whisperai"}
+    subs0 = job.get("subs0")   # H8: the subtitles the job may replace, noted when it was queued
+    if subs0 is None and path: subs0 = viewer_subs(path)   # queued by an older build: what arrives from now on still counts
+    seen0 = None
+    def found(rows, now_subs):
+        """Subtitles a viewer would use that arrived since the job was queued: Bazarr's new downloads in `rows`, new or changed files in `now_subs`."""
+        got = {os.path.basename(str(r.get("subtitles_path") or "")) or "a subtitle from Bazarr" for r in bazarr_real_rows(rows, seen0)} if rows is not None and seen0 is not None else set()
+        return sorted(got | set(subs_changed(now_subs, subs0)))
+    def arrived():
+        rows = hist() if seen0 is not None else None
+        return found(rows, viewer_subs(path) if path else None)   # the disk is looked at last, closest to the write
     try:
-        if not job.get("redo") and whisper_done_since(time.time() - 86400): result = "skipped - a Whisper subtitle was already made for this in the last 24 h"
+        rows0 = hist(); seen0 = None if rows0 is None else {rid(r) for r in rows0}   # what Bazarr had done for this title when the job started
+        new = subs_arrived(path, subs0)   # the job may have waited hours in line
+        if not job.get("redo") and whisper_done_since(time.time() - 86400, rows0 or []): result = "skipped - a Whisper subtitle was already made for this in the last 24 h"
+        elif new: result = kept_words(new, "no AI subtitles were added")
         else:
             rows = bazarr_call(f"providers/episodes?episodeid={job['episodeid']}" if kind == "series" else f"providers/movies?radarrid={job['radarrid']}", timeout=900)
             rows = rows if isinstance(rows, list) else (rows or {}).get("data", [])
             w = next((r for r in rows if r.get("provider") == "whisperai"), None)
             own = whisper_wanted_track(job, w) if w else None
             if w and not own and job.get("pieces") and job.get("path"): own = whisper_track_for(job)   # #53: the AI subtitles drifted - make them again in pieces
+            new = arrived() if own else []   # Bazarr's search for candidates can take minutes too: look again before Whisper starts
             if not w: result = "FAILED Bazarr offered no AI subtitles for this file: its speech-to-text provider (Whisper in Bazarr's Settings → Providers) is off or not answering."
+            elif new: result = kept_words(new, "no AI subtitles were added")
             elif own:
                 c_ = db()
-                try: result = own_ai_subtitle(c_, job["path"], own[0], own[1], ("made again in 10-minute pieces because the last AI subtitles drifted" if own[2] == "own choice" else f"Bazarr would have used the {own[2]} track")); c_.commit()
+                try: result = own_ai_subtitle(c_, job["path"], own[0], own[1], ("made again in 10-minute pieces because the last AI subtitles drifted" if own[2] == "own choice" else f"Bazarr would have used the {own[2]} track"), arrived=arrived); c_.commit()
                 finally: c_.close()
             else:
                 form = {"hi": "false", "forced": "false", "original_format": "false", "provider": "whisperai", "subtitle": w["subtitle"]}
-                before = whisper_rows() or set()
-                if kind == "series": form.update(seriesid=job["seriesid"], episodeid=job["episodeid"]); bazarr_call("providers/episodes", form, "POST", timeout=600)
-                else: form.update(radarrid=job["radarrid"]); bazarr_call("providers/movies", form, "POST", timeout=600)
-                # Bazarr answers immediately and transcribes in the background: wait for the history entry so jobs run one at a time
-                deadline = time.time() + 50 * 60; ok = False
-                while time.time() < deadline:
-                    time.sleep(10); now_rows = whisper_rows()
-                    if (now_rows is not None and now_rows - before) or whisper_done_since(t0): ok = True; break
-                result = (f"whisper subtitle landed after {(time.time()-t0)/60:.1f} min" if ok else "submitted to Bazarr, still transcribing after 50 min (check Bazarr history later)") + f" ({w.get('release_info', [''])[0] if w.get('release_info') else 'translate/transcribe'})"
+                rows1 = hist(); subs1 = viewer_subs(path) if path else None   # the last look before Bazarr is asked, and what the wait compares with
+                new = found(rows1, subs1); before = whisper_rows(rows1) or set(); seen1 = {rid(r) for r in rows1} if rows1 is not None else seen0
+                if new: result = kept_words(new, "no AI subtitles were added")
+                else:
+                    if kind == "series": form.update(seriesid=job["seriesid"], episodeid=job["episodeid"]); bazarr_call("providers/episodes", form, "POST", timeout=600)
+                    else: form.update(radarrid=job["radarrid"]); bazarr_call("providers/movies", form, "POST", timeout=600)
+                    # Bazarr answers immediately and transcribes in the background: wait for the history entry so jobs run one at a time
+                    deadline = time.time() + 50 * 60; ok = False; real = set(); caught = {}; ai_row = None
+                    while time.time() < deadline:
+                        time.sleep(10); rows_ = hist()
+                        if rows_ is None: continue
+                        landed = [r for r in rows_ if r.get("provider") == "whisperai" and rid(r) not in before]
+                        for r in bazarr_real_rows(rows_, seen1) if seen1 is not None else []:   # H8: Bazarr found real subtitles while it transcribes
+                            n_ = os.path.basename(str(r.get("subtitles_path") or ""))
+                            if not n_ or n_ in real: continue
+                            real.add(n_); p_ = os.path.join(os.path.dirname(path), n_) if path else ""
+                            if not landed and p_ and os.path.isfile(p_) and os.path.getsize(p_) < 8e6: caught[n_] = open(p_, "rb").read()   # a copy, in case the AI file is saved over it
+                        if landed or whisper_done_since(t0, rows_):
+                            ok = True; ai_row = (landed or [r for r in rows_ if r.get("provider") == "whisperai"] or [None])[0]; break
+                    result = (f"whisper subtitle landed after {(time.time()-t0)/60:.1f} min" if ok else "submitted to Bazarr, still transcribing after 50 min (check Bazarr history later)") + f" ({w.get('release_info', [''])[0] if w.get('release_info') else 'translate/transcribe'})"
+                    if ok and path:
+                        ai_name = os.path.basename(str((ai_row or {}).get("subtitles_path") or "")) or None
+                        real |= {n_ for n_ in subs_arrived(path, subs1) if ai_name and n_ != ai_name}   # a person's file, or Bazarr's under another name
+                        if real:
+                            c_ = db()
+                            try: kept = keep_real_over_ai(c_, path, ai_name, real, caught); c_.commit()
+                            finally: c_.close()
+                            result = kept or f"whisper subtitle landed after {(time.time()-t0)/60:.1f} min, but subtitles that arrived meanwhile could not be kept ({', '.join(sorted(real))[:80]})"
     except Exception as e: result = err_result(e)
     conn = db()
     try:
         record_action(conn, "on", "whisper", job["app"], job.get("episodeid") or job.get("radarrid"), job["label"], f"Whisper subtitles via Bazarr by {job['actor']}", result[:200])
         if job.get("path"):
-            if result.startswith("whisper subtitle") or result.startswith("skipped - a Whisper subtitle was already made"):
-                for (fid_,) in conn.execute("SELECT id FROM finding WHERE resolved_at IS NULL AND path=? AND check_code IN ('NO_SUBS','UND_AUDIO_NO_SUBS')", (job["path"],)).fetchall(): resolve_finding(conn, fid_, "AI subtitles made")
+            kept = result.startswith(KEPT_NEW_SUBS)   # H8: real subtitles are there now - the rows close, their timing is checked, and nothing failed
+            if kept or result.startswith("whisper subtitle") or result.startswith("skipped - a Whisper subtitle was already made"):
+                for (fid_,) in conn.execute("SELECT id FROM finding WHERE resolved_at IS NULL AND path=? AND check_code IN ('NO_SUBS','UND_AUDIO_NO_SUBS')", (job["path"],)).fetchall(): resolve_finding(conn, fid_, "subtitles arrived" if kept else "AI subtitles made")
                 if result.startswith("whisper subtitle"): recheck_timing(conn, job["path"], "re-check after AI subtitles")   # #53: a skipped press changed nothing: nothing to re-check
+                elif kept: recheck_timing(conn, job["path"], "re-check after new subtitles")   # a verdict belongs to the file it was made on
                 fix_ok(conn, "whisper", job["path"])
                 conn.execute("DELETE FROM probe WHERE path=?", (job["path"],)); conn.commit(); refresh_reports(conn)
             elif not result.startswith("submitted to Bazarr"): clear_working(conn, path=job["path"]); fix_failed(conn, "whisper", job["path"], result); conn.commit(); refresh_reports(conn)
@@ -3882,6 +3983,7 @@ def ui_whisper(conn, body, actor):
 def enqueue(job):
     if getattr(_REQ, "press", False): job.setdefault("pressed", True)   # F21: queued while answering a page request = a person pressed it
     if job.get("type") == "whisper" and job.get("path"):
+        job.setdefault("subs0", viewer_subs(job["path"]))   # H8: the subtitles this job may replace; what arrives after this is kept
         try:
             c_ = db()
             if mark_working(c_, "AI subtitles queued", path=job["path"]): refresh_reports(c_)

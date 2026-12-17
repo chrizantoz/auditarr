@@ -10,7 +10,7 @@ const dump = /Traceback|Errno|Error\(|URLError|gaierror|HTTPConnection|<urlopen|
 const plain = t => !!t && t.trim().length > 12 && !dump.test(t);
 const world = async w => { const r = await fetch(MURL + "/__world", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(w) }); return r.ok; };
 (async () => {
-  const browser = await chromium.launch(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }); const jsErrors = [];
+  const browser = await chromium.launch(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }); await page.addInitScript(() => { try { localStorage.setItem("auditarr.tour", "1"); } catch (e) {} });   /* U11: this browser has seen the guided first visit; browser_bot.js and ui_bot.js test the tour itself */ const jsErrors = [];
   page.on("pageerror", e => jsErrors.push(String(e)));
   const toastAfter = async (prev, ms = 15000) => { await page.waitForFunction(pv => { const t = document.querySelector("#toast"); return t && !t.classList.contains("hidden") && t.textContent.trim() !== "" && t.textContent !== pv; }, prev, { timeout: ms }).catch(() => {}); return (await page.textContent("#toast")).trim(); };
   const showAll = async () => { await page.fill("#f-q", TITLE); await page.evaluate(() => document.querySelectorAll(".sev").forEach(c => { if (!c.checked) c.click(); })); await page.waitForTimeout(300); await page.evaluate(() => document.querySelectorAll("#findings details.grp-d").forEach(d => d.open = true)); };

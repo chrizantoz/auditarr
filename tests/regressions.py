@@ -4,6 +4,7 @@ Run: python tests/regressions.py   Exit 1 on failure."""
 import datetime, json, os, sys, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="auditarr-reg-"); os.environ["CONFIG_DIR"] = TMP; os.environ["REPORT_DIR"] = os.path.join(TMP, "reports"); os.makedirs(os.environ["REPORT_DIR"])
+os.environ["LOCK_DIR"] = os.path.join(TMP, "locks")   # never the default beside /data/media (a machine running the stack test has one)
 sys.path.insert(0, ROOT)
 import audit  # noqa: E402
 results = []
@@ -98,7 +99,7 @@ try:
     audit.apply_defaults = lambda *a: (calls.append(a[0]), (False, "Error: not a Matroska file"))[1]
     audit.setting = lambda k: {"TRACK_PREFS": "on", "TRACK_PREFS_MAX": "50"}.get(k, real_setting(k)); audit.gate = lambda v, n: v
     audit.plan_defaults = lambda it: (1, 1, "audio default None->1 (eng)")
-    item = {"path": mkv, "mtime": 1000.0, "missing": False, "intent": {"ignore": False}, "app": "sonarr", "fid": 1, "label": "Show S01E01", "probe": {"streams": [{"codec_type": "audio"}]}}
+    item = {"path": mkv, "mtime": 1000.0, "missing": False, "intent": {"ignore": False}, "app": "sonarr", "fid": 1, "label": "Show S01E01", "probe": {"streams": [{"codec_type": "audio", "disposition": {"default": 0}}]}}   # flags known (a probe that reads them)
     audit.do_track_prefs(conn, [item]); audit.do_track_prefs(conn, [item]); audit.do_track_prefs(conn, [item])
     check("a failed default-flags edit is not retried on every pass (one try, then a day's wait)", len(calls) == 1, calls)
     conn.execute("UPDATE fixfail SET last=last-90000 WHERE kind='fixdefaults' AND path=?", (mkv,)); audit.do_track_prefs(conn, [item])
@@ -520,6 +521,220 @@ ui_ = open(os.path.join(ROOT, "ui.html")).read()
 check("the page asks /health once a minute while idle and refreshes when a run started or finished", "++QUIET%6===0" in ui_ and "fetch('health?'" in ui_)
 # 2026-11-18 (Q36 sign-in bot): the read-only account form read the main password from the closed 'change the password' box
 check("the read-only account form has its own main-password field for a browser let in without signing in", 'id="vw-current"' in ui_ and "$('#vw-current')" in ui_)
+
+# ---- the trash (2026-12-16 review). Files live under a fake media root, so trash paths look like production's.
+MEDIA16 = os.path.join(TMP, "data16"); TRASH16 = os.path.join(MEDIA16, "media", ".media-audit-trash")
+def trash16():
+    """A fresh fake library + trash; returns a function that puts the real settings back."""
+    import shutil
+    shutil.rmtree(MEDIA16, ignore_errors=True); os.makedirs(TRASH16)
+    keep = (getattr(audit, "MEDIA_ROOT", "/data"), audit.TRASH_DIR, dict(audit.TRASH_KEEP), audit.RESTORE_SEEN_S, audit.api)
+    audit.MEDIA_ROOT, audit.TRASH_DIR, audit.RESTORE_SEEN_S = MEDIA16, TRASH16, 0
+    audit.api = lambda base, key, path, *a, **k: {"id": 1} if path == "command" else []
+    conn.execute("DELETE FROM regrab"); conn.commit()
+    def back(): audit.MEDIA_ROOT, audit.TRASH_DIR, audit.RESTORE_SEEN_S, audit.api = keep[0], keep[1], keep[3], keep[4]; audit.TRASH_KEEP.clear(); audit.TRASH_KEEP.update(keep[2])
+    return back
+def put16(rel, text):
+    p = os.path.join(MEDIA16, rel); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "w").write(text); return p
+def rows16(name): return sorted((t for t in audit.trash_list() if t["name"] == name), key=lambda t: t["dest"])
+
+# A: a second move of the same file on the same day replaced the first one in the trash (two file-rewriting fixes on one file, or a second
+# re-grab of a replacement with the same name), and the automatic restore then brought back the replacement: the true original was gone.
+try:
+    back = trash16()
+    p = put16("media/tv/Show/Season 01/Show - S01E01.mkv", "ORIGINAL"); m1 = time.time() - 9 * 86400; os.utime(p, (m1, m1))
+    d1, _ = audit.quarantine(conn, p, "ui fixheader by test", "regrab", sidecars=False)
+    open(p, "w").write("AFTER THE FIRST FIX"); m2 = time.time() - 3600; os.utime(p, (m2, m2)); d2, _ = audit.quarantine(conn, p, "ui fixtag mp4 remux by test", "regrab", sidecars=False)
+    r_ = rows16("Show - S01E01.mkv")
+    check("A: two moves of one file on one day keep both versions in the trash", d1 != d2 and sorted(open(x).read() for x in (d1, d2)) == ["AFTER THE FIRST FIX", "ORIGINAL"], (d1, d2))
+    check("A: the Trash tab lists both, each with its own reason and the library path", len(r_) == 2 and {x["why"] for x in r_} == {"ui fixheader by test", "ui fixtag mp4 remux by test"} and all(x["original"] == p for x in r_), r_)
+    day_ = datetime.date.today().isoformat()
+    check("A: the first move keeps the usual place, the second goes into a numbered folder under the same date",
+          d1 == os.path.join(TRASH16, "regrab", day_, "media/tv/Show/Season 01/Show - S01E01.mkv") and d2 == os.path.join(TRASH16, "regrab", day_, "+2", "media/tv/Show/Season 01/Show - S01E01.mkv"), (d1, d2))
+    check("A: both keep the file's own time, not the time they were moved (H6)", [os.stat(x).st_mtime for x in (d1, d2)] == [m1, m2], [os.stat(x).st_mtime for x in (d1, d2)])
+    os.remove(os.path.join(TRASH16, "LOG.txt"))
+    check("A: without the log, the library path of the numbered copy is still read from its place", [x["original"] for x in rows16("Show - S01E01.mkv")] == [p, p], rows16("Show - S01E01.mkv"))
+    # purge still goes by the date folder, numbered folders included
+    old_ = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+    os.rename(os.path.join(TRASH16, "regrab", day_), os.path.join(TRASH16, "regrab", old_))
+    n_ = audit.purge_trash(conn)
+    check("A: past its retention, a numbered copy is purged with its date folder", n_ == 2 and not rows16("Show - S01E01.mkv") and not os.path.exists(os.path.join(TRASH16, "regrab", old_)), (n_, rows16("Show - S01E01.mkv")))
+    # a re-grab, the same-named replacement re-grabbed again the same day, nothing arrives: the true original comes back
+    p = put16("media/tv/Show/Season 01/Show - S01E02.mkv", "TRUE ORIGINAL"); s_ = put16("media/tv/Show/Season 01/Show - S01E02.en.srt", "ORIGINAL SUBS")
+    d1, m1 = audit.quarantine(conn, p, "ui regrab WRONG_LANGUAGE by test", "regrab"); audit.record_regrab(conn, "sonarr", "series", 7, 701, [70], "Show S01E02", p, d1, "WRONG_LANGUAGE", "test")
+    put16("media/tv/Show/Season 01/Show - S01E02.mkv", "REPLACEMENT"); put16("media/tv/Show/Season 01/Show - S01E02.en.srt", "REPLACEMENT SUBS")
+    d2, m2 = audit.quarantine(conn, p, "ui regrab WRONG_LANGUAGE by test", "regrab"); audit.record_regrab(conn, "sonarr", "series", 7, 702, [70], "Show S01E02", p, d2, "WRONG_LANGUAGE", "test")
+    check("A: each re-grab keeps its own file and subtitles in the trash", d1 != d2 and m1 == m2 == ["Show - S01E02.mkv", "Show - S01E02.en.srt"] and open(d1).read() == "TRUE ORIGINAL" and open(d2).read() == "REPLACEMENT", (d1, d2, m1, m2))
+    conn.execute("UPDATE regrab SET ts=ts-5*86400"); conn.commit()
+    out_ = audit.check_regrabs(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, time.time())
+    st_ = conn.execute("SELECT trash_dest, status, note FROM regrab ORDER BY id").fetchall()
+    check("A: nothing imported: the true original comes back, not the replacement", open(p).read() == "TRUE ORIGINAL" and open(s_).read() == "ORIGINAL SUBS", (open(p).read(), open(s_).read(), out_))
+    check("A: the later re-grab says the earlier original was put back, and its copy stays in the trash", [x[1] for x in st_] == ["restored", "restored"] and "first re-download was put back" in st_[1][2]
+          and open(d2).read() == "REPLACEMENT", st_)
+    # quarantine: a shorter name never takes the subtitles of a longer one in the same folder
+    a_ = put16("media/movies/Movie (2020)/Movie.2020.mkv", "A"); put16("media/movies/Movie (2020)/Movie.2020.Extended.mkv", "EXT")
+    ext_srt = put16("media/movies/Movie (2020)/Movie.2020.Extended.en.srt", "EXT SUBS"); put16("media/movies/Movie (2020)/Movie.2020.en.srt", "A SUBS")
+    da_, ma_ = audit.quarantine(conn, a_, "ui regrab by test", "regrab")
+    check("A: moving Movie.2020.mkv leaves Movie.2020.Extended's subtitles in the library", ma_ == ["Movie.2020.mkv", "Movie.2020.en.srt"] and os.path.exists(ext_srt), ma_)
+    sub_rows = rows16("Movie.2020.en.srt")
+    check("A: a sidecar is listed with its exact library path and the reason of its move", len(sub_rows) == 1 and sub_rows[0]["original"] == os.path.join(os.path.dirname(a_), "Movie.2020.en.srt") and sub_rows[0]["why"] == "ui regrab by test", sub_rows)
+    # a file outside the media root stays inside its date folder (it used to climb out of it with '..' and was never purged)
+    outside = os.path.join(TMP, "elsewhere16", "x.mkv"); os.makedirs(os.path.dirname(outside)); open(outside, "w").write("x")
+    do_, _ = audit.quarantine(conn, outside, "test", "dedupe", sidecars=False)
+    check("A: a file from outside the media root is kept below the date folder", do_.startswith(os.path.join(TRASH16, "dedupe", day_) + os.sep) and rows16("x.mkv")[0]["original"] == outside, do_)
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("A: trash case runs", False, repr(e))
+
+# B: Put back on Movie.2020.mkv also brought back a separately trashed Movie.2020.Extended.mkv (anything in that day's folder whose name
+# started with 'Movie.2020.'), and replaced a newer .en.srt in the library with the old one.
+try:
+    back = trash16(); mdir = "media/movies/Movie (2020)"
+    a_ = put16(f"{mdir}/Movie.2020.mkv", "A"); s_ = put16(f"{mdir}/Movie.2020.en.srt", "OLD SUBS"); x_ = put16(f"{mdir}/Movie.2020.Extended.mkv", "EXT")
+    da_, ma_ = audit.quarantine(conn, a_, "ui regrab by test", "regrab"); dx_, mx_ = audit.quarantine(conn, x_, "ui quarantine by test", "regrab")   # same day, same folder in the trash
+    put16(f"{mdir}/Movie.2020.en.srt", "NEW SUBS")   # Bazarr found a newer subtitle meanwhile
+    c_, o_ = audit.ui_restore(conn, {"dest": da_}, "test")
+    check("B: Put back brings the file back", c_ == 200 and open(a_).read() == "A", (c_, o_))
+    check("B: a separately trashed file with a longer name stays in the trash", not os.path.exists(x_) and os.path.exists(dx_), os.listdir(os.path.join(MEDIA16, mdir)))
+    check("B: a newer subtitle in the library is kept, the old one stays in the trash and is still listed", open(s_).read() == "NEW SUBS" and len(rows16("Movie.2020.en.srt")) == 1, rows16("Movie.2020.en.srt"))
+    check("B: the answer says in plain words what stayed in the trash", "Movie.2020.en.srt stayed in the trash because a newer file of that name is in the library now" == o_.get("note"), o_)
+    os.remove(s_); c_, o_ = audit.ui_restore(conn, {"dest": rows16("Movie.2020.en.srt")[0]["dest"]}, "test")
+    check("B: the old subtitle can still be put back on its own, and only it comes back", c_ == 200 and open(s_).read() == "OLD SUBS" and os.path.exists(dx_), (c_, o_))
+    # a move from before this fix (no move id in LOG.txt): only the subtitles stamped into the trash with it, never those of a longer name
+    # or one that went to the trash on its own
+    day_ = os.path.join(TRASH16, "regrab", datetime.date.today().isoformat(), "media", "tv", "Old", "Season 01"); os.makedirs(day_); lib_ = os.path.join(MEDIA16, "media", "tv", "Old", "Season 01")
+    for n_ in ("Old - S01E01.mkv", "Old - S01E01.en.srt", "Old - S01E01.nfo", "Old - S01E01.Extended.mkv", "Old - S01E01.Extended.en.srt", "Old - S01E01.fr.srt", "Old - S01E01.de.srt"): open(os.path.join(day_, n_), "w").write(n_)
+    later = time.time() + 600; os.utime(os.path.join(day_, "Old - S01E01.de.srt"), (later, later))   # moved ten minutes later, on another occasion
+    with open(os.path.join(TRASH16, "LOG.txt"), "a") as fh:
+        fh.write(f"2026-12-01T05:00:00\tregrab WRONG_LANGUAGE sonarr:Old\t{lib_}/Old - S01E01.mkv\t->\t{day_}/Old - S01E01.mkv\n")
+        fh.write(f"2026-12-01T06:00:00\tAI subtitles redone\t{lib_}/Old - S01E01.fr.srt\t->\t{day_}/Old - S01E01.fr.srt\n")
+    left_ = audit.restore_file(os.path.join(day_, "Old - S01E01.mkv"), os.path.join(lib_, "Old - S01E01.mkv"))
+    check("B: an older move brings back only the subtitles and info file that went with it", sorted(os.listdir(lib_)) == ["Old - S01E01.en.srt", "Old - S01E01.mkv", "Old - S01E01.nfo"] and left_ == "", sorted(os.listdir(lib_)))
+    try: audit.restore_file(os.path.join(day_, "Old - S01E01.Extended.mkv"), os.path.join(lib_, "Old - S01E01.mkv")); check("B: a file in the library is never replaced by a restore", False)
+    except FileExistsError: check("B: a file in the library is never replaced by a restore", open(os.path.join(lib_, "Old - S01E01.mkv")).read() == "Old - S01E01.mkv")
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("B: restore case runs", False, repr(e))
+
+# F: the re-grab wait (4 days) and the trash retention are set separately; with a retention shorter than the wait, or 'Delete all now',
+# the original of a re-download that was still waiting was deleted, and the re-grab then ended as 'lost'.
+try:
+    back = trash16(); audit.REGRAB_WAIT_DAYS = 4.0; sdir = "media/tv/Show/Season 01"
+    p = put16(f"{sdir}/Show - S01E03.mkv", "ORIGINAL 3"); s_ = put16(f"{sdir}/Show - S01E03.en.srt", "SUBS 3")
+    d1, _ = audit.quarantine(conn, p, "regrab WRONG_LANGUAGE sonarr:Show S01E03", "regrab"); audit.record_regrab(conn, "sonarr", "series", 7, 703, [73], "Show S01E03", p, d1, "WRONG_LANGUAGE", "nightly")
+    conn.execute("UPDATE regrab SET ts=ts-5*86400"); conn.commit()
+    o_ = put16(f"{sdir}/Show - S01E09.mkv", "NO ONE WAITS"); do_, _ = audit.quarantine(conn, o_, "ui fixheader by test", "regrab", sidecars=False)
+    audit.TRASH_KEEP["regrab"] = -1   # today's folder is past its retention
+    n_ = audit.purge_trash(conn)
+    check("F: the nightly purge keeps the original and subtitles a waiting re-download needs, and purges the rest", n_ == 1 and os.path.exists(d1) and len(rows16("Show - S01E03.en.srt")) == 1 and not os.path.exists(do_), (n_, os.path.exists(d1), os.path.exists(do_)))
+    out_ = audit.check_regrabs(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, time.time())
+    check("F: nothing imported after the wait: the original comes back instead of being 'lost'", open(p).read() == "ORIGINAL 3" and open(s_).read() == "SUBS 3" and out_ and ": restored - " in out_[0], out_)
+    p4 = put16(f"{sdir}/Show - S01E04.mkv", "ORIGINAL 4"); put16(f"{sdir}/Show - S01E04.en.srt", "SUBS 4")
+    d4, _ = audit.quarantine(conn, p4, "ui regrab by test", "regrab"); audit.record_regrab(conn, "sonarr", "series", 7, 704, [74], "Show S01E04", p4, d4, "WRONG_LANGUAGE", "test")
+    dd_, _ = audit.quarantine(conn, put16(f"{sdir}/Show.S01E04.720p.mkv", "DUP"), "dedupe", "dedupe")
+    c_, o_ = audit.ui_purge(conn, {"kind": "all"}, "test")
+    check("F: 'Delete all now' keeps what a waiting re-download needs and says so in plain words", c_ == 200 and o_["kept"] == 2 and o_["deleted"] == 1 and os.path.exists(d4) and not os.path.exists(dd_)
+          and o_["note"] == audit.SAY_PURGE_KEPT.format(n=2), o_)
+    conn.execute("UPDATE regrab SET status='imported' WHERE trash_dest=?", (d4,)); conn.commit()
+    c_, o_ = audit.ui_purge(conn, {"kind": "all"}, "test")
+    check("F: once the re-download is decided, the trash empties as usual", c_ == 200 and o_["deleted"] == 2 and o_["kept"] == 0 and not audit.trash_list(), o_)
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("F: purge case runs", False, repr(e))
+
+# H: the nightly duplicate clean-up trusted the list read at the start of the run: when the managed copy had gone (or broke) since, the
+# duplicate - by then the only copy - still went to the trash.
+try:
+    back = trash16(); real_probe = audit.ffprobe; real_dedupe = audit.DEDUPE; hdir = "media/tv/Other/Season 01"
+    probe_ok = {"v": True}; audit.ffprobe = lambda path: (True, {"streams": [{"codec_type": "video"}]}) if probe_ok["v"] else (False, {"error": "x"})
+    def dedupe16(case, spoil):
+        m_ = put16(f"{hdir}/Other - S01E0{case}.mkv", "MANAGED"); dup_ = put16(f"{hdir}/Other.S01E0{case}.720p.mkv", "DUPLICATE")
+        fid_ = f"dup16{case}"; conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,1,5,0)",
+                                            (fid_, "disk", case, "DUPLICATE_VIDEO", "medium", os.path.basename(dup_), dup_, "d", 1, 1)); conn.commit()
+        items_ = [dict(app="sonarr", fid=800 + case, path=m_, missing=False, probe_ok=True, disk_size=7, label=f"Other S01E0{case}")]
+        spoil(m_); audit.DEDUPE = "on"; n_ = audit.do_dedupe(conn, items_, time.time())
+        conn.execute("UPDATE finding SET resolved_at=1 WHERE id=?", (fid_,)); conn.commit()
+        res_ = (conn.execute("SELECT result FROM action WHERE kind='dedupe' AND target=? ORDER BY rowid DESC LIMIT 1", (fid_,)).fetchone() or [""])[0]
+        return n_, os.path.exists(dup_), res_
+    n_, there, res_ = dedupe16(1, os.remove)
+    check("H: the managed copy vanished since the listing: the duplicate stays, and Actions says why", n_ == 0 and there and "the managed copy is gone now" in res_, (n_, there, res_))
+    n_, there, res_ = dedupe16(2, lambda m: open(m, "w").close())
+    check("H: the managed copy is empty now: the duplicate stays", n_ == 0 and there and "the managed copy is empty now" in res_, (n_, there, res_))
+    probe_ok["v"] = False; n_, there, res_ = dedupe16(3, lambda m: None); probe_ok["v"] = True
+    check("H: the managed copy cannot be read now: the duplicate stays", n_ == 0 and there and "cannot be read now" in res_, (n_, there, res_))
+    n_, there, res_ = dedupe16(4, lambda m: None)
+    check("H: a healthy managed copy: the duplicate goes to the trash as before", n_ == 1 and not there and "moved 1 file(s)" in res_, (n_, there, res_))
+    audit.ffprobe = real_probe; audit.DEDUPE = real_dedupe; back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("H: dedupe case runs", False, repr(e))
+
+# J: a restart in the middle of a remux left 'Show.fixsync.tmp.mkv' beside the file; the scan reported it as an unknown or duplicate video
+# (with a Move to trash button, even while a repair was still writing it) and nothing ever cleaned it up.
+try:
+    back = trash16(); jdir = "media/tv/Third/Season 01"; root_ = os.path.join(MEDIA16, "media", "tv")
+    mj = put16(f"{jdir}/Third - S01E01.mkv", "MANAGED"); tj = put16(f"{jdir}/Third - S01E01.fixsync.tmp.mkv", "HALF MADE")
+    tj_sub = put16(f"{jdir}/Third - S01E01.fixheader.tmp.mkv", "HALF MADE 2"); tj_srt = put16(f"{jdir}/Third - S01E01.fixheader.tmp.mkv.eng.srt", "1")
+    orphan_tmp = put16(f"{jdir}/Gone - S01E02.subsync.tmp.mkv", "ORIGINAL IS GONE")
+    mp4_ = put16(f"{jdir}/Third - S01E05.mp4", "MANAGED MP4"); rw_ = put16(f"{jdir}/Third - S01E05.remux.tmp.mkv", "HALF REWRAP")
+    left_ = []; found_ = audit.orphan_scan([dict(app="sonarr", path=mj, missing=False), dict(app="sonarr", path=mp4_, missing=False)], {"sonarr": [root_]}, left_)
+    check("J: a half-made copy beside its original is not reported as a video of the library", not [f for _, _, f, _ in found_ if f in (tj, tj_sub, rw_)] and sorted(left_) == sorted([tj, tj_sub, rw_]), (found_, left_))
+    check("J: a half-made rewrap (.mkv) belongs to the .mp4 it was made from", audit.tmp_original(rw_) == mp4_, audit.tmp_original(rw_))
+    check("J: one whose original is gone is still reported (nothing is hidden that someone must look at)", [c for c, _, f, _ in found_ if f == orphan_tmp] == ["ORPHAN_FILE"], found_)
+    check("J: the tmp names of every repair map back to the file they copy", audit.tmp_original("/x/A.remux.tmp.mkv") == "/x/A.mkv" and audit.tmp_original("/x/A.fixtag.tmp.mp4") == "/x/A.mp4"
+          and audit.tmp_original("/x/A.subsync.tmp.mkv") == "/x/A.mkv" and audit.tmp_original("/x/A.tmp.mkv") is None and audit.tmp_original("/x/A.mkv") is None)
+    check("J: fresh half-made copies stay (a repair may still be writing them)", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj) and os.path.exists(tj_sub))
+    old_ = time.time() - 7 * 3600
+    for f_ in (tj, tj_sub, tj_srt): os.utime(f_, (old_, old_))
+    tok_ = audit.lock_take(mj, "fixing the audio delay")
+    check("J: not while this app is working on the original", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj)); audit.lock_drop(tok_)
+    os.makedirs(audit.LOCK_DIR, exist_ok=True); mk_ = os.path.join(audit.LOCK_DIR, f"{os.stat(mj).st_ino}.lock"); json.dump(dict(app="Dedupearr", what="x", path=mj, since=time.time()), open(mk_, "w"))
+    check("J: not while Dedupearr is working on the original", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj)); os.remove(mk_)
+    audit.READ_ONLY = True; audit.WRITE_LEDGER.clear()
+    check("J: a read-only copy leaves them alone and tries no write", audit.clean_leftovers(conn, left_) == 0 and os.path.exists(tj) and not audit.WRITE_LEDGER, audit.WRITE_LEDGER); audit.READ_ONLY = False
+    os.utime(rw_, (old_, old_)); n_ = audit.clean_leftovers(conn, left_); r_ = rows16("Third - S01E01.fixsync.tmp.mkv")
+    check("J: stale ones go to the trash (kept like duplicates), never deleted", n_ == 3 and not os.path.exists(rw_) and open(mp4_).read() == "MANAGED MP4" and not os.path.exists(tj) and not os.path.exists(tj_sub) and r_ and r_[0]["kind"] == "dedupe" and "half-made copy" in r_[0]["why"], (n_, r_))
+    check("J: the subtitles a stopped time-bar repair left go with its copy", not os.path.exists(tj_srt) and len(rows16(os.path.basename(tj_srt))) == 1)
+    check("J: the original is untouched", open(mj).read() == "MANAGED")
+    check("J: the nightly run cleans up what its scan found", "clean_leftovers(conn, leftovers)" in open(os.path.join(ROOT, "audit.py")).read())
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("J: leftover case runs", False, repr(e))
+
+# H6 (2026-12-16): a move to the trash set the moved file's time to 'now'. A library file is often a hard link of a torrent download: one file
+# with two names, so the seeding copy's time changed too (a torrent client may then re-check or re-download it). The file keeps its own times
+# now; when it went to the trash is read from the log and its date folder, so the Trash tab, purge and Put back work as before.
+try:
+    back = trash16(); hdir6 = "media/tv/Linked/Season 01"
+    v6 = put16(f"{hdir6}/Linked - S01E01.mkv", "SEEDING"); s6 = put16(f"{hdir6}/Linked - S01E01.en.srt", "SUBS")
+    seed6 = os.path.join(MEDIA16, "torrents", "Linked.S01E01.mkv"); os.makedirs(os.path.dirname(seed6)); os.link(v6, seed6)   # the torrent client's name for the same file
+    vt6 = (1_700_000_000_123_456_789, 1_700_000_100_987_654_321); st6 = (1_765_000_000_111_111_111, 1_765_000_000_222_222_222)   # a month-old video, a newer subtitle (atime, mtime in ns)
+    os.utime(v6, ns=vt6); os.utime(s6, ns=st6)
+    def times6(p_): st_ = os.stat(p_); return (st_.st_atime_ns, st_.st_mtime_ns)
+    d6, m6 = audit.quarantine(conn, v6, "ui regrab by test", "regrab")
+    sd6 = os.path.join(os.path.dirname(d6), os.path.basename(s6))
+    check("H6: the seeding copy keeps its times when its library name goes to the trash", times6(seed6) == vt6, (times6(seed6), vt6))
+    check("H6: in the trash, the file and its subtitle keep their own times, and the file is still the torrent's (same file, two names)",
+          m6 == [os.path.basename(v6), os.path.basename(s6)] and times6(d6) == vt6 and times6(sd6) == st6 and os.stat(d6).st_ino == os.stat(seed6).st_ino, (m6, times6(d6), times6(sd6)))
+    r6 = rows16(os.path.basename(v6)); today6 = datetime.date.today()
+    check("H6: the Trash tab still knows when it was moved and when it is purged", len(r6) == 1 and r6[0]["quarantined"][:10] == today6.isoformat() and r6[0]["day"] == today6.isoformat()
+          and r6[0]["purge_on"] == (today6 + datetime.timedelta(days=audit.TRASH_KEEP["regrab"])).isoformat(), r6)
+    check("H6: a month-old file moved today is not purged early (purge goes by the day it was moved)", audit.purge_trash(conn) == 0 and os.path.exists(d6) and os.path.exists(sd6))
+    c6_, o6_ = audit.ui_restore(conn, {"dest": d6}, "test")
+    check("H6: Put back brings the file back with exactly its own times, still the torrent's file", c6_ == 200 and times6(v6) == vt6 and times6(seed6) == vt6 and os.stat(v6).st_ino == os.stat(seed6).st_ino, (c6_, o6_, times6(v6)))
+    check("H6: the subtitle comes back with it (the log ties them together, not their times), with its own time", times6(s6) == st6 and open(s6).read() == "SUBS", times6(s6) if os.path.exists(s6) else "missing")
+    # the trash on another disk: the file is copied, then its library name removed; the copy keeps the times, the torrent's file is left alone
+    real_rename6 = os.rename
+    def other_disk6(a_, b_):
+        if os.path.realpath(str(b_)).startswith(os.path.realpath(TRASH16) + os.sep): raise OSError(18, "Invalid cross-device link")
+        return real_rename6(a_, b_)
+    os.rename = other_disk6
+    try: d6b, _ = audit.quarantine(conn, v6, "ui regrab by test", "regrab", sidecars=False)
+    finally: os.rename = real_rename6
+    check("H6: moved to a trash on another disk, the copy keeps the time and the seeding copy is untouched",   # modified time only: the copy reads the file, which may update its last-read time, as any reader does
+          times6(d6b)[1] == vt6[1] and times6(seed6)[1] == vt6[1] and open(seed6).read() == "SEEDING" and not os.path.exists(v6) and os.stat(d6b).st_ino != os.stat(seed6).st_ino, (times6(d6b), times6(seed6)))
+    back()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("H6: trash time case runs", False, repr(e))
 
 conn.close(); failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

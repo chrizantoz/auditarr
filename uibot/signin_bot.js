@@ -10,7 +10,7 @@ const ADMIN = ["owner", "owner-pass-1"], VIEWER = ["family", "family-pass-1"];
 const rawCode = /\b[A-Z]{2,}_[A-Z_]{2,}\b|Traceback|Error\(|Errno|\{"error"/;   // a code dump instead of a sentence
 (async () => {
   const browser = await chromium.launch(); const jsErrors = [];
-  const fresh = async () => { const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } }); const p = await ctx.newPage(); p.on("pageerror", e => jsErrors.push(String(e))); return [ctx, p]; };
+  const fresh = async () => { const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } }); await ctx.addInitScript(() => { try { localStorage.setItem("auditarr.tour", "1"); } catch (e) {} });   /* U11: these browsers have seen the guided first visit; browser_bot.js and ui_bot.js test the tour itself */ const p = await ctx.newPage(); p.on("pageerror", e => jsErrors.push(String(e))); return [ctx, p]; };
   const toastAfter = async (p, prev, re) => { await p.waitForFunction(([pv, r]) => { const t = document.querySelector("#toast").textContent; return t !== pv && new RegExp(r, "i").test(t); }, [prev, re.source], { timeout: 15000 }).catch(() => {}); return p.textContent("#toast"); };
   const login = async (p, user, pw) => { await p.fill("input[name=user]", user); await p.fill("input[name=password]", pw); await Promise.all([p.waitForLoadState("load"), p.click("form button")]); };
   try {

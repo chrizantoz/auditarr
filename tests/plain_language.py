@@ -1,6 +1,7 @@
 """Plain-language guard: the sentences and names people see must stay human.
 1. Golden tests: known detail strings produce the pinned sentence (a changed template is a deliberate change, update the table).
 2. Lint: every check name, every sentence for every check, and every button label in ui.html is code-free, jargon-free, short, and a sentence.
+3. The guided first visit (U11): its three steps are pinned word for word and linted the same way.
 Run: python tests/plain_language.py   Exit 1 on failure."""
 import os, re, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -45,6 +46,8 @@ GOLDEN = [
   "The audio starts a moment after the video. That is intentional here (the video is cut at the same spot), nothing to do."),
  ("PLEX_MISSING", "medium", "Show S01E01", "file exists on disk, Plex has not indexed it", "sonarr", "The file is on disk but Plex has not picked it up. 'Refresh in Plex' makes it rescan the folder."),
  ("TITLE_MISMATCH", "low", "Show S01E02", "[verified 14:24: CONTENT MATCHES S01E02 (3/3 samples)] || embedded title 'x'", "sonarr", "Checked: the dialogue matches this episode. Safe to ignore."),
+ ("TITLE_MISMATCH", "medium", "Beta Movie (2021)", "[check took too long 03:41] || embedded title 'x' does not match 'Beta Movie'", "radarr",   # #98: out of time is not a verdict
+  "The content check took over 30 minutes, so nothing was decided. A GPU or a smaller speech-to-text model makes it quick. The night tries again later, or press 'Check the episode'."),
  ("AV1", "low", "Show S01E01", "AV1 video - PS5 / older Shield / older TVs need a transcode | affects: PlayStation 5", "sonarr", "AV1 video: your PlayStation 5 cannot play it directly, so Plex transcodes for it."),
  ("SUBS_OUT_OF_SYNC", "medium", "Show S01E01", "external 'x.en.srt': subtitles 2.4s late (3/3 samples agree) | fix: shift | lang=en | src=sidecar:/x.en.srt", "sonarr",
   "The subtitles run about 2 seconds late through the whole file. 'Re-time the subtitles' shifts them into place, no re-download."),
@@ -102,6 +105,10 @@ for code in audit.CHECK_NAMES:
     lint(f"sentence {code}", txt)
 for sev, name in audit.SEV_NAMES.items(): lint(f"severity {sev}", name + ".", max_words=3)
 
+# refusals and warnings the page shows as they are (2026-12-16: seeding files, a file replaced while its repaired copy was made, a hook address behind a sign-in page)
+for where, text in [("refusal: shared with a download", audit.SHARED_REFUSAL), ("refusal: file changed meanwhile", audit.SWAP_CHANGED)] + [(f"hook address: {k}", v) for k, v in audit.HOOK_WHY.items()]:
+    lint(where, text, max_words=40)
+
 # button labels in ui.html (the visible word, not the tooltip)
 ui = open(os.path.join(ROOT, "ui.html"), encoding="utf-8").read()
 m = re.search(r"const BTN=\{(.*?)\};", ui, re.S); labels = re.findall(r"\w+:\['([^']+)'", m.group(1)) if m else []
@@ -109,6 +116,60 @@ check("BTN label table found in ui.html", len(labels) >= 12, len(labels))
 for l in labels: lint(f"button '{l}'", l + ".", max_words=5)
 for key, title in re.findall(r"(\w+):\['[^']+','([^']*)'", m.group(1) if m else ""):
     check(f"button {key} has a tooltip explaining it", len(title) > 15)
+
+# the trash's own sentences (2026-12-16 review): what stayed behind after Put back, a later copy, what Delete all now kept
+lint("trash: a sidecar stayed in the trash", audit.SAY_RESTORE_KEPT.format(names="Show - S01E01.en.srt") + ".")
+lint("trash: a later copy of a re-downloaded file", audit.SAY_LATER_COPY[0].upper() + audit.SAY_LATER_COPY[1:] + ".")
+lint("trash: Delete all now kept files", audit.SAY_PURGE_KEPT.format(n=2))
+# #98: a content check that ran out of time, as Actions and the failed-jobs list say it
+check("content check out of time: the sentence is the pinned one", audit.say_verify_slow() == "The content check took over 30 minutes, so nothing was decided. A GPU or a smaller speech-to-text model makes it quick.", audit.say_verify_slow())
+lint("content check out of time (Actions)", audit.say_verify_slow()); lint("content check out of time (failed jobs)", audit.plain_failure("verify", "FAILED " + audit.say_verify_slow()) + " Retry runs it again once that is sorted.")
+lint("refused: sent from another website", audit.SAY_OTHER_SITE); lint("refused: not sent the way the page sends it", audit.SAY_SEND_AS_PAGE); lint("refused: read-only copy", audit.SAY_READ_ONLY)
+
+# #97 skipped folders (ORPHAN_SKIP): what the server and the page say about them, pinned word for word with sample values filled in, and linted
+A_ = "/data/media/tv/Anime"
+SKIP_GOLDEN = [
+ ("not a full path", audit.SAY_SKIP_FULL_PATH, "Write each folder as a full path that starts with /, for example /data/media/tv/Anime."),
+ ("contains ..", audit.SAY_SKIP_NO_UP, "A folder may not contain .. (one level up); write the full path to it instead."),
+ ("skips /", audit.SAY_SKIP_NOT_ALL, "Skipping / would leave nothing to check; to stop looking for unknown files everywhere, switch the check off on the container."),
+ ("outside every root folder", audit.SAY_SKIP_OUTSIDE, "This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."),
+ ("holds a whole root folder", audit.SAY_SKIP_WHOLE_ROOT.format(root="/data/media/tv"), "This folder holds the whole root folder /data/media/tv, so nothing in it is checked for unknown files."),
+ ("skipped", audit.SAY_SKIP_ADDED.format(folder=A_, rows="7 findings"), "/data/media/tv/Anime is skipped from now on: 7 findings left the list, and every other folder is still checked."),
+ ("checked again", audit.SAY_SKIP_REMOVED.format(folder=A_, rows="1 finding"), "/data/media/tv/Anime is checked for unknown files again: 1 finding came back, and the next audit finds any new ones."),
+ ("already skipped", audit.SAY_SKIP_ALREADY.format(folder=A_), "/data/media/tv/Anime was already skipped, so nothing changed."),
+ ("was not skipped", audit.SAY_SKIP_NOT_LISTED.format(folder=A_), "/data/media/tv/Anime was not skipped, so nothing changed."),
+ ("saved on Settings", audit.SAY_SKIP_SAVED.format(folders="2 folders", closed="7 findings", back="0 findings"), "The check for unknown files now skips 2 folders: 7 findings left the list and 0 findings came back."),
+]
+for where, got, want in SKIP_GOLDEN: check(f"golden skipped folders: {where}", got == want, f"got: {got}"); lint(f"skipped folders: {where}", got)
+SKIP_SAY_GOLDEN = {"ask": "Stop looking for unknown files in {dir}? {rows} leave the list now, and every other folder is still checked.",
+                   "none": "The check for unknown files looks in every root folder.", "some": "The check for unknown files skips {folders}; change the list in Settings.",
+                   "off": "The check for unknown files is switched off on the container."}
+ms = re.search(r"^const SKIP_SAY=\{(.*)\};$", ui, re.M); skip_say = dict(re.findall(r"(\w+):'([^']*)'", ms.group(1))) if ms else {}
+check("skipped folders: the page's own sentences are the pinned ones", skip_say == SKIP_SAY_GOLDEN, skip_say)
+for k, v in skip_say.items(): lint(f"skipped folders: page sentence {k}", v.replace("{dir}", A_).replace("{rows}", "7 current findings").replace("{folders}", "2 folders"))
+
+# U11 the guided first visit: its sentences are pinned word for word, and held to the same rules (two short sentences per step, no codes, no jargon, no setting names)
+TOUR_GOLDEN = [
+ ("today", "Start with Today", "Auditarr checks your shows and movies every night and lists what it found on this page.",
+  "“Needs you” means the few things only you can decide; everything else can wait."),
+ ("row", "One row is one problem", "Each row is one file with a problem, or one episode that is missing.",
+  "The coloured word says how bad it is, and the sentence says what is wrong and what fixes it."),
+ ("buttons", "These buttons are safe to press", "Each button says what it does and asks “sure?” before anything happens.",
+  "Nothing is ever deleted: a file that is moved waits in the Trash tab, and every button can be undone."),
+]
+TOUR_EMPTY_GOLDEN = "Nothing is listed right now; when a problem is found, it shows up below as a row with buttons to fix it."
+mt = re.search(r"const TOUR=\[(.*?)\]\];", ui, re.S); tour = [tuple(re.findall(r'"([^"]*)"', part)) for part in mt.group(1).split("],")] if mt else []
+me = re.search(r'const TOUR_EMPTY="([^"]*)";', ui)
+check("tour: the three steps in ui.html are the pinned ones, in order", tour == TOUR_GOLDEN, tour)
+check("tour: the nothing-listed sentence is the pinned one", bool(me) and me.group(1) == TOUR_EMPTY_GOLDEN, me.group(1) if me else "not found")
+for key, head, one, two in tour:
+    lint(f"tour {key} heading", head + ".", max_words=7)
+    for i, sentence in enumerate((one, two), 1):
+        lint(f"tour {key} sentence {i}", sentence, max_words=22)
+        check(f"tour {key} sentence {i} is one sentence", len(re.findall(r"[.!?](?:\s|$)", sentence)) == 1 and not re.search(r"[a-z]+_[a-z]+|[A-Z]{3,}", sentence), sentence)
+if me: lint("tour nothing-listed sentence", me.group(1), max_words=22)
+for b in re.findall(r'<button class="tb[^"]*" id="tour-[a-z]+">([^<]+)</button>', ui): lint(f"tour button '{b}'", b + ".", max_words=5)
+check("tour: Skip, Back, Next and Show the tour again are on the page", set(re.findall(r'<button class="tb[^"]*" id="(tour-[a-z]+)">', ui)) == {"tour-skip", "tour-back", "tour-next", "tour-again"})
 
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

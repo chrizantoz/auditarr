@@ -1,0 +1,4 @@
+# Kinds of finding (check codes from CHECK_NAMES in audit.py) that the next build adds ON PURPOSE, one per line.
+# Normally empty. CI writes this list into the image as the label io.github.chrizantoz.new-kinds, and the staged update
+# (docs/auditarr-deploy.sh) then lets those kinds appear from nowhere for that image only; every other new kind still holds
+# the release. Empty it again once an update with the new kind is live. CONTRIBUTING.md, "Adding a check", says when.

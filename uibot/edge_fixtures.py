@@ -101,6 +101,10 @@ for i, (extra, det) in enumerate([({"busy": {"what": "making AI subtitles", "sta
     f = dict(tpl); f.update(id=f"busy{i}", check="SUBS_OUT_OF_SYNC", name="Subtitles out of sync", severity="medium", sev_name="waiting", library="Anime", title=f"Harbor Tales S00E3{i}",
              path=f"/data/media/anime/Harbor Tales/Season 00/Harbor Tales - S00E3{i}.mkv", show="Harbor Tales", detail=det, plain="The subtitles run late through the whole file.", **extra); rows.append(f)
 g["state"]["findings"] = rows + [f for f in base["state"]["findings"] if f["check"] != "SUBS_OUT_OF_SYNC"][:30]
+# #98: one content check runs (with its timer), one waits because Plex is playing - waiting is never shown as running
+g["state"]["jobs"] = {"active": {"verify": {"queued": 0, "running": 1, "waiting": 1, "running_for": 125}}, "held": 1, "quiet": "someone is watching on Plex (1 stream)",
+                      "recent": [dict(type="verify", status="running", label="Harbor Tales S00E30", result="", queued="2026-11-18T21:00", done="", running_for=125, waiting=None),
+                                 dict(type="verify", status="waiting", label="Harbor Tales S00E31", result="", queued="2026-11-18T21:00", done="", running_for=None, waiting="someone is watching on Plex (1 stream)")] + base["state"]["jobs"]["recent"][:3]}
 write("busy", g)
 # subsgroup (2026-11-13): a show's subtitle rows get group buttons - AI subtitles, Re-time and Check timing again for all of them at once
 g = copy.deepcopy(base); tpl = next(f for f in base["state"]["findings"] if f["app"] == "sonarr"); rows = []
@@ -141,4 +145,32 @@ for fid_, title_, lib_, det_ in (
                      plain="10-bit H.264 video: normal for anime, but TVs and consoles cannot play it directly, so Plex transcodes.", first_seen="2026-11-18T05:00", age_days=6, library=lib_, upcoming=False, watching=False, plex=None, arr="http://radarr.test/movie/1"))
 g["state"]["findings"] = rows + base["state"]["findings"][:30]
 write("agreed", g)
+# hookblocked (2026-12-16): the import hook's address led to a sign-in page in front of Auditarr. The apps showed the hook as fine (their Test got the
+# login page's 200), Setup said "connected", and no import message arrived for 17 days. Setup must say they do not arrive, why, and offer the address field.
+hb = copy.deepcopy(base); why_ = "That address leads to a sign-in page (or somewhere else), so the apps' messages never arrive. Set the hook address to one they can reach directly."
+hb["hooks"] = {"hooks": [dict(app=a, connected=True, url_ok=False, same_address=True, reach=False, url="https://192.0.2.7/webhook/" + a, wants="https://192.0.2.7/webhook/" + a) for a in ("sonarr", "radarr")],
+               "address": {"url": "https://192.0.2.7", "source": "PUBLIC_URL", "setting": "", "ok": False, "reason": why_}}
+write("hookblocked", hb)
+# orphanskip (#97): a folder of your own inside a root folder makes a pile of Unknown file rows. Rows and group headers offer 'Skip this folder' for
+# the top folder below the root (never for a file straight in the root, never inside a folder an arr lists); Setup says which folders are skipped.
+g = copy.deepcopy(base); tpl = next(f for f in base["state"]["findings"] if f["check"] == "ORPHAN_FILE"); rows = []
+def orphan(id_, path, check="ORPHAN_FILE", detail=None, skip_dir=None, sev="medium"):
+    f = dict(tpl); f.update(id=id_, check=check, name={"ORPHAN_FILE": "Unknown file", "DUPLICATE_VIDEO": "Duplicate file"}[check], severity=sev, sev_name=sev, title=path.rsplit("/", 1)[1], path=path, library="TV",
+                            detail=detail or "900 MB in sonarr root /data/media/tv - not managed by any arr", plex=None, arr=None)
+    if skip_dir is not None: f["skip_dir"] = skip_dir
+    return f
+for i in range(4): rows.append(orphan(f"osk{i}", f"/data/media/tv/Anime/Lantern Tales (2019)/Season 01/Lantern Tales (2019) - S01E0{i + 1} - Episode.mkv", skip_dir="/data/media/tv/Anime"))
+for i in range(2): rows.append(orphan(f"osp{i}", f"/data/media/tv/Anime/Paper Moon (2021)/Paper Moon (2021) - S01E0{i + 1} - Episode.mkv", skip_dir="/data/media/tv/Anime"))
+rows.append(orphan("osdup", "/data/media/tv/Anime/Paper Moon (2021)/Paper Moon (2021) - S01E01 - Episode.other-group.mkv", check="DUPLICATE_VIDEO", skip_dir="/data/media/tv/Anime",
+                   detail="900 MB in sonarr root /data/media/tv - not managed by any arr (same episode as a managed file)"))
+for i in range(2): rows.append(orphan(f"oshv{i}", f"/data/media/tv/Home Videos/Birthday {2019 + i}.mkv", skip_dir="/data/media/tv/Home Videos"))
+rows.append(orphan("osroot", "/data/media/tv/Loose Clip.mkv", skip_dir=None))   # straight in the root folder: skipping it would skip the whole root
+rows.append(orphan("osgap", "/data/media/tv/Harbor Tales/Season 01/Harbor Tales - S01E09.mkv", skip_dir="/data/media/tv/Harbor Tales", sev="low",
+                   detail="900 MB inside sonarr's folder for 'Harbor Tales' (/data/media/tv/Harbor Tales) but the arr did not list this file - probably a reading gap: rescan in sonarr first"))
+g["state"]["findings"] = rows + [f for f in base["state"]["findings"] if f["check"] not in ("ORPHAN_FILE", "DUPLICATE_VIDEO")][:30]
+g["state"]["orphan_skip"] = {"scan": True, "folders": ["/data/media/tv/Downloads", "/srv/elsewhere"], "source": "saved on the page", "left_out": [],
+                             "notes": {"/srv/elsewhere": "This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."}}
+g["settings"]["items"] = g["settings"]["items"] + [{"name": "ORPHAN_SKIP", "kind": "paths", "default": "", "env": None, "saved": "/data/media/tv/Downloads,/srv/elsewhere", "value": "/data/media/tv/Downloads,/srv/elsewhere",
+                                                    "source": "saved in UI", "help": "folders the check for unknown files leaves alone", "notes": ["/srv/elsewhere: This folder is not inside any Sonarr or Radarr root folder, so the check never looks there anyway."]}]
+write("orphanskip", g)
 print("edge fixtures:", ", ".join(sorted(os.listdir(DST))))

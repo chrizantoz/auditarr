@@ -1,0 +1,28 @@
+{
+ "_meta": {
+  "endpoint": "history/since",
+  "recorded": "2026-12-17T00:00",
+  "note": "written by hand from Prowlarr's published API v1 schema (IndexerResource, IndexerStatusResource, HistoryResource), not recorded from a live server; every name is made up"
+ },
+ "body": [
+  {
+   "id": 1,
+   "indexerId": 1,
+   "date": "2026-12-17T03:00:00Z",
+   "downloadId": null,
+   "successful": false,
+   "eventType": "indexerQuery",
+   "data": {
+    "elapsedTime": "412",
+    "query": "query 1",
+    "queryType": "search",
+    "categories": "5000",
+    "source": "Sonarr",
+    "host": "host 1",
+    "limit": "100",
+    "offset": "0",
+    "url": "https://example.invalid/api"
+   }
+  }
+ ]
+}

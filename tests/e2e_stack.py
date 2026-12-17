@@ -30,6 +30,7 @@ dup2 = os.path.join(season, "Alpha.Show.S01E01.third-group.mkv"); shutil.copy(W[
 orphan = os.path.join(TV, "Random.Home.Video.mkv"); shutil.copy(W["files"][0]["path"], orphan)                                                           # ORPHAN_FILE
 for f in W["files"] + W["mfiles"]: f["size"] = os.path.getsize(f["path"])
 W["plex_missing"] = [W["mfiles"][0]["id"]]   # Plex has not indexed the movie -> PLEX_MISSING
+mock_stack.prowlarr_world(W)   # #134: a fake Prowlarr: one indexer backed off, one whose last searches failed, and the one Sonarr warns about too
 mock_stack.stuck_world(W)   # F16: Radarr holds a finished download it cannot import (4 days); Sonarr says an indexer keeps failing
 mock = mock_stack.start(W); MP = mock.server_address[1]; MURL = f"http://127.0.0.1:{MP}"
 
@@ -41,7 +42,7 @@ if samples: shutil.copy(samples[-1], os.path.join(CFG, "state.db")); print("seed
 PORT = free_port()
 env = dict(os.environ, CONFIG_DIR=CFG, REPORT_DIR=os.path.join(CFG, "reports"), ARR_CONFIG_DIR=os.path.join(CFG, "no-arr-dir"), HTTP_PORT=str(PORT), HOST_IP="127.0.0.1", TZ="UTC",
            RUN_AT="23:59", RUN_ON_START="1", SONARR_URL=f"{MURL}/sonarr", SONARR_APIKEY="test", RADARR_URL=f"{MURL}/radarr", RADARR_APIKEY="test", WHISPARR_APIKEY="",
-           BAZARR_URL=f"{MURL}/bazarr", BAZARR_APIKEY="test", PLEX_URL=f"{MURL}/plex", PLEX_TOKEN="test", PLEX_CHECK="on", PLEX_REFRESH="on", PLEX_PATH_MAP=f"{CFG}={CFG}", PAPERCLIP="off", NTFY_URL="", TRASH_DIR=TRASH,
+           BAZARR_URL=f"{MURL}/bazarr", BAZARR_APIKEY="test", PROWLARR_URL=f"{MURL}/prowlarr", PROWLARR_APIKEY="test", PLEX_URL=f"{MURL}/plex", PLEX_TOKEN="test", PLEX_CHECK="on", PLEX_REFRESH="on", PLEX_PATH_MAP=f"{CFG}={CFG}", PAPERCLIP="off", NTFY_URL="", TRASH_DIR=TRASH,
            DEDUPE="off", REMEDIATE="off", SUBTAG="off", AUTO_FIXHEADER="off", AUTO_VERIFY="off", AUTO_WHISPER="off", AUTO_ACCEPTLANG="off", TRACK_PREFS="off", ARR_RESCAN="on",
            MISSING_MIN_DAYS="3", SUBGEN_URLS=f"{MURL}/whisper", DOCKER_API="", PROBE_WORKERS="2", TAUTULLI_INI=os.path.join(CFG, "none.ini"), DISCOVER_EXTRA=f"{MURL}/sonarr,{MURL}/radarr,{MURL}/bazarr")
 log = open(os.path.join(CFG, "daemon.log"), "w")
@@ -113,6 +114,11 @@ check("F16: …linked to Radarr's queue page", stk and (stk.get("arr") or "").en
 check("F16: …and it is in Needs you", stk and any(n.get("id") == stk["id"] for n in (st.get("today") or {}).get("needs", [])), [(n.get("check"), n.get("title")) for n in (st.get("today") or {}).get("needs", [])][:8])
 ixr = next((f for f in byt.get("INDEXER_DOWN", []) if f["app"] == "sonarr"), None)
 check("F16: Sonarr's failing indexer is an 'Indexer not working' row with no fix button behind it", ixr and "Prowlarr" in ixr["plain"] and (ixr.get("arr") or "").endswith("/settings/indexers"), ixr)
+ixp = {f["title"]: f for f in byt.get("INDEXER_DOWN", []) if f["app"] == "prowlarr"}
+check("#134: Prowlarr's backed-off indexer and the one whose last searches failed are 'Indexer not working' rows, app Prowlarr, in plain words, linked to Prowlarr",
+      sorted(ixp) == ["Backed Off Indexer", "Gap Indexer"] and all("Prowlarr says" in f["plain"] and f.get("arr") == f"{MURL}/prowlarr" and f["name"] == "Indexer not working" for f in ixp.values()), [(f["app"], f["title"]) for f in byt.get("INDEXER_DOWN", [])])
+check("#134: the indexer Sonarr and Prowlarr both report is one row, not two", sum("Test Indexer" in f["title"] + f["detail"] for f in byt.get("INDEXER_DOWN", [])) == 1, [(f["app"], f["title"]) for f in byt.get("INDEXER_DOWN", [])])
+check("#134: Prowlarr was only read", not [c for c in mock.calls if c["app"] == "prowlarr"], [c for c in mock.calls if c["app"] == "prowlarr"])
 if stk:
     mock.calls.clear(); s, j = api("/api/act", {"id": stk["id"], "action": "unqueue"})
     dels = [c for c in mock.calls if c["method"] == "DELETE"]

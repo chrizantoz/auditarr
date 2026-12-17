@@ -2,6 +2,14 @@
 
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
+## v0.11.0 — 2026-12-17
+- New (#39): **File name hides its real type** (`CONTAINER_MISNAMED`, low). A Matroska file named `.mp4`, `.m4v` or `.avi`, or MP4 and AVI with each other's ending, is now found from what ffprobe reports and explained: renaming it to its real ending and a rescan fixes it without re-encoding. A `.mkv` name stays with the existing check.
+- New (#61): About shows last night's errors and warnings from the log, counted by kind (the same error on 40 files is one kind). A kind not seen in the 7 nights before is marked **new**, and the morning message adds one line only then. Nothing shows on a clean night, and the counting can never break a run.
+- Tests (#45): a lint fails when `audit.py` binds the same top-level name twice (the 2026-11-12 `INFLIGHT` near miss; pyflakes passes it).
+- Tests (#43): the page bot opens every tab straight from its link while the data arrives late, and each must look the same as after pressing it.
+- Tests (#42): Whisparr and Sportarr sample data in their own shapes; one audit with all four arrs feeds the page bot, and every row must sit under its own app with its own links.
+- Tests (#56): the page fuzzer saves any state that broke the page in `uibot/found/` and replays every saved case first on each run (CI uploads new ones).
+
 ## v0.10.0 — 2026-12-17
 - Fix (#112): the nightly self-test touched real things. Every night it pressed **Ignore** and **Refresh in Plex** on a real movie row, so Plex rescanned that movie's folder, and it reset a saved `STALE_HOURS`. It now presses its buttons only on a row and an 8-second video of its own, in a temporary folder no Plex library covers. It puts `ignore.txt` back byte for byte, restores the setting, removes its own rows and Actions entries, and rebuilds the page when it ends.
 - Fix (#114): a failing indexer never showed. This check makes one row per app, so one press of **Ignore "Indexer not working" everywhere** switched it off for every app for good, and nothing on the page said so. That press now turns off the setting **Flag indexers the apps stopped using**, which Settings shows and can turn back on. An older such line in `ignore.txt` counts as that setting being off, and Settings says why; turning it on takes that line out and leaves every other rule as it was. Each warning is its own row now, so ignoring one indexer's warning no longer hides a later one about another indexer.

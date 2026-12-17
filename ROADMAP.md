@@ -22,14 +22,14 @@ Fixed, in the `latest` image (each with a test that would have caught it):
 - 🟢 **#99** CI builds even when Docker Hub refuses GitHub's runners.
 
 Next, in order:
-- 🟢 **H1** (#97) Skip chosen folders in the Unknown file check instead of switching it off (asked for by a user with an unmanaged folder inside an arr root). Built, in review.
+- 🟢 **H1** (#97) Skip chosen folders in the Unknown file check instead of switching it off (asked for by a user with an unmanaged folder inside an arr root). Done in #101: `ORPHAN_SKIP` and a **Skip this folder** button.
 - 🟢 **H2** (#98, 2026-12-16) The content check has a 30-minute budget, and waiting no longer shows as running (a user saw one run for six hours on a CPU engine). Still open: subtitle-timing and language jobs share the queue without a total budget.
 - 🔴 **H3** The nightly self-test must not touch the real library: today it changes one real file's track choice and asks Plex to refresh every night.
-- 🔴 **H4** Content checks that already have a verdict are not run again every night unless the file changed.
+- 🟢 **H4** (#111) Content checks that already have a verdict are not run again every night unless the file changed. Done in #116.
 - 🔴 **H5** The indexer-down finding did not appear while an indexer had been failing for hours.
-- 🔴 **H6** Moving a file to the trash resets its modified time, which a hard-linked torrent file shares. Keep the time.
-- 🔴 **H7** Fix the time bar leaves `.srt`/`.ass` temp files next to the video when it fails.
-- 🔴 **H8** A Bazarr subtitle that arrives while AI subtitles are being made can still be replaced.
+- 🟢 **H6** (#109) Moving a file to the trash reset its modified time, which a hard-linked torrent file shares. The time is kept (#115).
+- 🟢 **H7** (#110) Fix the time bar left `.srt`/`.ass` temp files next to the video when it failed. They go in a temporary folder now (#115).
+- 🟢 **H8** (#120) A subtitle that arrives while AI subtitles are being made is kept, never replaced (#122).
 - 🔴 **H9** Release `v0.10.0`: the last release (`v0.9.1`, pre-release) is 5 weeks and 100+ commits old, and Community Apps users get `latest`. A stable release with these fixes, then releases every few weeks.
 - 🔴 **H10** `arm64` images (Raspberry Pi, Apple silicon, many NAS boxes); amd64 only today.
 - 🔴 **H11** The GitHub Pages site and README: stale pages, 5 broken links, and no "Apps tab → search Auditarr" line.

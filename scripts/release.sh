@@ -51,7 +51,7 @@ else echo "skipped (--no-baselines)"; fi
 
 say "4/6 commit, push, tag"
 git add CHANGELOG.md uibot/baseline/
-if [ $DRY = 1 ]; then echo "dry run: would commit, tag $V and push"; git --no-pager diff --cached --stat; git checkout -q -- CHANGELOG.md uibot/baseline/; exit 0; fi
+if [ $DRY = 1 ]; then echo "dry run: would commit, tag $V and push"; git --no-pager diff --cached --stat; git reset -q -- CHANGELOG.md uibot/baseline/; git checkout -q -- CHANGELOG.md uibot/baseline/; exit 0; fi
 if ! git diff --cached --quiet; then git "${GITID[@]}" commit -q -m "release $V"; fi
 git push -q origin main
 git "${GITID[@]}" tag -a "$V" -m "$V"; git push -q origin "$V"; echo "tagged $V at $(git rev-parse --short HEAD)"

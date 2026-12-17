@@ -83,6 +83,11 @@ check("a Sonarr file record (no episodeNumber) never guesses", audit.eps_for_fil
 # 2026-11-12: Sportarr reported episodeFileCount 0 for a series holding 29 files (145 GB); Auditarr skipped its file list and called all 29 "Unknown file" with Move to trash offered
 check("a series with size on disk but a zero file count is still read", audit.series_has_files({"statistics": {"episodeFileCount": 0, "sizeOnDisk": 145170807220}}))
 check("a truly empty series is still skipped", not audit.series_has_files({"statistics": {"episodeFileCount": 0, "sizeOnDisk": 0}}) and not audit.series_has_files({}))
+# 2026-12-17 (#42): a Whisparr scene has a year for its season and no episode number, so every file was titled 'Site S2024E00' and two scenes of one year looked alike
+sc1, sc2 = ({"id": 1, "seasonNumber": 2024, "title": "First Scene", "releaseDate": "2024-03-01"}, {"id": 2, "seasonNumber": 2024, "title": "Second Scene", "releaseDate": "2024-03-08"})
+la, lb = audit.file_label("Studio Scenes", [sc1]), audit.file_label("Studio Scenes", [sc2])
+check("two Whisparr scenes of the same year get different titles, named like a missing scene (title - scene (date))", la != lb and la == "Studio Scenes - First Scene (2024-03-01)" and "E00" not in la + lb, (la, lb))
+check("a Sonarr or Sportarr file keeps its S01E02 title", audit.file_label("Alpha Show", [{"seasonNumber": 1, "episodeNumber": 2}, {"seasonNumber": 1, "episodeNumber": 3}]) == "Alpha Show S01E02/S01E03")
 
 # 2026-11-12: five MP4 files named .mkv failed "set default tracks" every night (mkvpropedit: not a Matroska file) and filled Today's error list
 check("an MP4 inside a .mkv name is not sent to mkvpropedit", not audit.is_matroska({"probe": {"format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}}}))

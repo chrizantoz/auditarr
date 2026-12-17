@@ -29,6 +29,7 @@ const results = []; const check = (name, cond, info = "") => { results.push([con
 process.on("uncaughtException", e => errors.push("uncaught: " + String(e && e.stack ? e.stack.split("\n")[0] : e)));   // a page handler that throws must fail a check, not kill the bot
 process.on("unhandledRejection", e => errors.push("unhandled: " + String(e && e.stack ? e.stack.split("\n")[0] : e)));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fixture = n => fs.readFileSync(fs.existsSync(path.join(dataDir, n + ".json")) ? path.join(dataDir, n + ".json") : path.join(__dirname, "fixtures", n + ".json"), "utf8");   // an answer the world does not bring comes from the base fixtures
 const EDGE = fs.existsSync(path.join(dataDir, "edge.json")) ? JSON.parse(fs.readFileSync(path.join(dataDir, "edge.json"), "utf8")).case : null;
 async function edgeChecks(S) {
   const txt = sel => ($(sel) || { textContent: "" }).textContent;
@@ -74,6 +75,17 @@ async function edgeChecks(S) {
     await sleep(300); const avail = Object.keys(JSON.parse(data.state).devices.available || {});
     check("deeplink: opening straight on Setup lists every player without pressing anything", avail.length > 0 && $$("#devices .dev").length === avail.length, `${$$("#devices .dev").length} of ${avail.length}`);
     check("deeplink: and the sign-in step is drawn from the real state", /Protect the page|Sign-in is on|Turn sign-in on/.test($("#setup").textContent));
+    // #43: every tab the page's nav has, opened straight from its link on a fresh load while the state answers late, must draw what pressing that tab after loading draws
+    const norm = p => p.q("#tab-" + p.t).textContent.replace(/\s+/g, " ").trim();
+    for (const t of $$("nav button[data-tab]").map(b => b.dataset.tab)) {
+      const deep = await openPage({ hash: "#" + t, slow: 80, full: true }), clicked = await openPage({ full: true }); deep.t = clicked.t = t; await clicked.press(`nav button[data-tab="${t}"]`); await sleep(250);
+      const shown = [...deep.d.querySelectorAll("section[id^=tab-]")].filter(s => !s.classList.contains("hidden")).map(s => s.id), txt = norm(deep), toast = deep.q("#toast").textContent;
+      check(`deeplink #${t}: the page opens on that tab and only that tab`, shown.join() === "tab-" + t && deep.q(`nav button[data-tab="${t}"]`).classList.contains("on"), shown.join());
+      check(`deeplink #${t}: no error message and no JavaScript error`, !/could not load right now|status unavailable|could not search|did not answer/i.test(txt) && !/failed|unavailable|did not answer/i.test(toast) && deep.errs.length === 0, (deep.errs[0] || toast || txt).slice(0, 160));
+      check(`deeplink #${t}: content drawn from the data (nothing still loading, no undefined or NaN)`, txt && !/loading…|\bundefined\b|\bNaN\b/.test(txt), txt.slice(0, 160));
+      check(`deeplink #${t}: shows the same as pressing the tab after the page loaded`, txt === norm(clicked), [txt, norm(clicked)].map(x => x.slice(0, 80)).join(" | "));
+      deep.close(); clicked.close();
+    }
   }
   if (EDGE === "mp4mkv") {
     $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "show"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
@@ -210,13 +222,14 @@ async function edgeChecks(S) {
 }
 // U11 the guided first visit. Every other check in this file runs on a page that has seen the tour already (the storage line above); this persona opens fresh pages of its own:
 // a first open, the walk through the steps pointing at real elements, Skip on every step, never again on the next load, Show the tour again, Escape, and the cases where it must stay away.
-async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false } = {}) {
+async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false, slow = 0, full = false } = {}) {   // slow: the state answers that late; full: about/hooks/setup answered from the fixtures too
   const errs = []; const vc2 = new VirtualConsole(); vc2.on("jsdomError", e => errs.push(String(e.message || e))); vc2.on("error", m => errs.push(String(m)));
   const dm = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true, url: "http://auditarr.test/" + hash, virtualConsole: vc2, beforeParse(pw) {
     pw.fetch = async (url, opts) => {
       const u = String(url); const body = (t) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(t), text: async () => t });
       if (opts && opts.method === "POST") return body("{}");
-      if (u.includes("api/state")) return body(state); if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
+      if (u.includes("api/state")) { if (slow) await sleep(slow); return body(state); } if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
+      for (const n of full ? ["about", "hooks", "setup"] : []) if (u.includes("api/" + n)) return body(fixture(n));
       if (u.includes("api/setup")) return body(JSON.stringify({ services: [], first_run_done: true, runs: 1, complete: true, roots: [] }));
       return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
     };

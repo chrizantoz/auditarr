@@ -852,5 +852,26 @@ try:   # the pieces the job decides with
 except Exception as e:
     import traceback; traceback.print_exc(); check("H8: helper case runs", False, repr(e))
 
+# #39 (lesson of #32/#35, a name can lie): a Matroska file under a .mp4/.m4v/.avi name, or MP4 and AVI swapped, is CONTAINER_MISNAMED (low);
+#      a correctly named file never is, whatever list of names ffprobe gives for the container, and no format at all is never a guess
+def _box(path, fmt):
+    it_ = dict(app="sonarr", kind="series", fid=39, parent_id=39, label="Show S01E01", path=path, size=1, orig="eng", intent=audit.intent_from_tags([]), title="Alpha Show", season=1, ep_titles=[], quality={}, mi={},
+               expected=0, expected_lo=0, date_added=None, ep_ids=[39], n_eps=1, series_type="standard", edge=False, slug="s", monitored=True, probe_ok=True, disk_size=1, mtime=0,
+               probe={"streams": [{"codec_type": "video", "codec_name": "h264"}, {"codec_type": "audio", "tags": {"language": "eng"}}], "format": {"format_name": fmt} if fmt is not None else {}})
+    return {c: (s_, d_) for c, s_, d_ in audit.check(it_, set(), set()) if c in ("CONTAINER_MISNAMED", "MP4_IN_MKV")}
+MKVF, MP4F = "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2"
+wrong39 = [("/data/tv/A - S01E01.mp4", MKVF, ".mkv"), ("/data/tv/A - S01E01.M4V", MKVF, ".mkv"), ("/data/tv/A - S01E01.avi", MKVF, ".mkv"), ("/data/tv/A - S01E01.avi", "webm", ".mkv"),
+           ("/data/tv/A - S01E01.avi", MP4F, ".mp4"), ("/data/tv/A - S01E01.mp4", "avi", ".avi"), ("/data/tv/A - S01E01.m4v", "AVI", ".avi")]
+got39 = {(p_, f_): _box(p_, f_) for p_, f_, _ in wrong39}
+check("#39: Matroska under .mp4/.m4v/.avi, MP4 under .avi, AVI under .mp4/.m4v -> CONTAINER_MISNAMED low, never MP4_IN_MKV as well",
+      all(set(g_) == {"CONTAINER_MISNAMED"} and g_["CONTAINER_MISNAMED"][0] == "low" for g_ in got39.values()), got39)
+check("#39: the detail names the real container and the ending to rename to",
+      all(f"under a {os.path.splitext(p_)[1].lower()} name" in got39[(p_, f_)].get("CONTAINER_MISNAMED", ("", ""))[1] and f"renaming it to {r_} " in got39[(p_, f_)].get("CONTAINER_MISNAMED", ("", ""))[1] for p_, f_, r_ in wrong39), got39)
+right39 = [("/data/tv/A - S01E01.mkv", MKVF), ("/data/tv/A - S01E01.mp4", MP4F), ("/data/tv/A - S01E01.MP4", "mov,mp4"), ("/data/tv/A - S01E01.m4v", MP4F), ("/data/tv/A - S01E01.avi", "avi"),
+           ("/data/tv/A - S01E01.webm", MKVF), ("/data/tv/A - S01E01.mov", MP4F), ("/data/tv/A - S01E01.ts", "mpegts"), ("/data/tv/A - S01E01.mp4", None), ("/data/tv/A - S01E01.mp4", ""),
+           ("/data/tv/A - S01E01.mp4", "mpegts"), ("/data/tv/A - S01E01.avi", "asf"), ("/data/tv/A - S01E01", MKVF), ("/data/tv/A.mp4 - S01E01.mkv", MKVF)]
+check("#39: a correctly named file (or an unknown or missing format) never gets a container finding", not any(_box(p_, f_) for p_, f_ in right39), {(p_, f_): _box(p_, f_) for p_, f_ in right39 if _box(p_, f_)})
+check("#39: an MP4 under a .mkv name is still MP4_IN_MKV alone (Rewrap the file), not both", set(_box("/data/tv/A - S01E01.mkv", MP4F)) == {"MP4_IN_MKV"}, _box("/data/tv/A - S01E01.mkv", MP4F))
+
 conn.close(); failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

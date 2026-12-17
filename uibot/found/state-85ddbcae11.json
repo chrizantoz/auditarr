@@ -1,0 +1,23 @@
+{
+ "changes": [
+  {
+   "op": "set",
+   "path": [
+    "space",
+    "watched_cold",
+    0
+   ],
+   "value": null
+  }
+ ],
+ "data": "fixtures",
+ "error": "TypeError: Cannot read properties of null (reading 'title')",
+ "found": {
+  "issue": 55,
+  "mutations": [
+   "space.watched_cold.0 <- null"
+  ],
+  "note": "hand-made from #55: the fuzzer found it before cases were saved, so its seed is not known"
+ },
+ "target": "state"
+}

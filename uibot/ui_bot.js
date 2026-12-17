@@ -18,6 +18,7 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
     if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
     if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media" }));
     if (u.includes("api/hooks") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "hooks.json"))) return body(fs.readFileSync(path.join(dataDir, "hooks.json"), "utf8"));   // edge worlds that bring their own hook status
+    if (u.includes("api/about") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "about.json"))) return body(fs.readFileSync(path.join(dataDir, "about.json"), "utf8"));   // edge worlds that bring their own About answer
     if (u.includes("api/run")) return body("{}"); return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
   };
   w.setInterval = () => 0; // no background polling in the test
@@ -29,6 +30,7 @@ const results = []; const check = (name, cond, info = "") => { results.push([con
 process.on("uncaughtException", e => errors.push("uncaught: " + String(e && e.stack ? e.stack.split("\n")[0] : e)));   // a page handler that throws must fail a check, not kill the bot
 process.on("unhandledRejection", e => errors.push("unhandled: " + String(e && e.stack ? e.stack.split("\n")[0] : e)));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fixture = n => fs.readFileSync(fs.existsSync(path.join(dataDir, n + ".json")) ? path.join(dataDir, n + ".json") : path.join(__dirname, "fixtures", n + ".json"), "utf8");   // an answer the world does not bring comes from the base fixtures
 const EDGE = fs.existsSync(path.join(dataDir, "edge.json")) ? JSON.parse(fs.readFileSync(path.join(dataDir, "edge.json"), "utf8")).case : null;
 async function edgeChecks(S) {
   const txt = sel => ($(sel) || { textContent: "" }).textContent;
@@ -74,6 +76,17 @@ async function edgeChecks(S) {
     await sleep(300); const avail = Object.keys(JSON.parse(data.state).devices.available || {});
     check("deeplink: opening straight on Setup lists every player without pressing anything", avail.length > 0 && $$("#devices .dev").length === avail.length, `${$$("#devices .dev").length} of ${avail.length}`);
     check("deeplink: and the sign-in step is drawn from the real state", /Protect the page|Sign-in is on|Turn sign-in on/.test($("#setup").textContent));
+    // #43: every tab the page's nav has, opened straight from its link on a fresh load while the state answers late, must draw what pressing that tab after loading draws
+    const norm = p => p.q("#tab-" + p.t).textContent.replace(/\s+/g, " ").trim();
+    for (const t of $$("nav button[data-tab]").map(b => b.dataset.tab)) {
+      const deep = await openPage({ hash: "#" + t, slow: 80, full: true }), clicked = await openPage({ full: true }); deep.t = clicked.t = t; await clicked.press(`nav button[data-tab="${t}"]`); await sleep(250);
+      const shown = [...deep.d.querySelectorAll("section[id^=tab-]")].filter(s => !s.classList.contains("hidden")).map(s => s.id), txt = norm(deep), toast = deep.q("#toast").textContent;
+      check(`deeplink #${t}: the page opens on that tab and only that tab`, shown.join() === "tab-" + t && deep.q(`nav button[data-tab="${t}"]`).classList.contains("on"), shown.join());
+      check(`deeplink #${t}: no error message and no JavaScript error`, !/could not load right now|status unavailable|could not search|did not answer/i.test(txt) && !/failed|unavailable|did not answer/i.test(toast) && deep.errs.length === 0, (deep.errs[0] || toast || txt).slice(0, 160));
+      check(`deeplink #${t}: content drawn from the data (nothing still loading, no undefined or NaN)`, txt && !/loading…|\bundefined\b|\bNaN\b/.test(txt), txt.slice(0, 160));
+      check(`deeplink #${t}: shows the same as pressing the tab after the page loaded`, txt === norm(clicked), [txt, norm(clicked)].map(x => x.slice(0, 80)).join(" | "));
+      deep.close(); clicked.close();
+    }
   }
   if (EDGE === "mp4mkv") {
     $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "show"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
@@ -175,6 +188,12 @@ async function edgeChecks(S) {
     check("arrgap: the listed folder gets a bulk Rescan the folder", seen.rescan > 0, seen.rescan + " bulk rescan buttons");
     check("arrgap: every such row offers Rescan the folder", [...gapIds].every(id => !!$(`#findings button[data-act=arrrescan][data-id="${id}"]`)));
   }
+  if (EDGE === "logkinds") {   // #61: About lists last night's log errors by kind, a kind not seen before marked new
+    $("nav button[data-tab=about]").click(); await sleep(200); const li = $$("#log-kinds li").map(x => x.textContent);
+    check("logkinds: About lists each kind of log error once with its count", li.length === 2 && /track prefs failed/.test(li[0]) && /1 time$/.test(li[0]) && /database is locked/.test(li[1]) && /2 times$/.test(li[1]), li.join(" | "));
+    check("logkinds: only the kind not seen in the runs before is marked new", /^new · /.test(li[0]) && !/new/.test(li[1]), li.join(" | "));
+    $("nav button[data-tab=findings]").click(); await sleep(50);
+  }
   if (EDGE === "orphanskip") {   // #97: skip a folder of your own instead of switching the check for unknown files off everywhere
     $$(".sev").forEach(c => { c.checked = true; }); const ANIME = "/data/media/tv/Anime", walked = f => f.app === "disk" && ["ORPHAN_FILE", "DUPLICATE_VIDEO"].includes(f.check);
     const inAnime = S.findings.filter(f => walked(f) && f.path.startsWith(ANIME + "/")), offer = inAnime.filter(f => f.check === "ORPHAN_FILE");
@@ -204,19 +223,33 @@ async function edgeChecks(S) {
     $("nav button[data-tab=settings]").click(); await sleep(200); const box = $("#settings [data-set=ORPHAN_SKIP]");
     check("orphanskip: Settings shows the list in its own box, in the simple view too, with the same note under it", box && box.value === sk.join(",") && !box.closest("tr").classList.contains("adv-only") && /not inside any Sonarr or Radarr root folder/.test(txt("#settings [data-notes=ORPHAN_SKIP]")), box ? box.value : "no box");
   }
+  if (EDGE === "everyarr") {   // #42: what one real audit made with Sonarr, Radarr, Whisparr and Sportarr connected at once (tests/e2e_every_arr.py writes this world from the daemon)
+    const LIB = { sonarr: "TV", radarr: "Movies", whisparr: "XXX", sportarr: "Sports" }, runTxt = txt("#s-run");
+    check("everyarr: the header counts the files of every arr", Object.keys(LIB).every(a => new RegExp(`\\b${a} [1-9]`).test(runTxt)), runTxt.slice(0, 160));
+    check("everyarr: the library filter offers every arr's library", Object.values(LIB).every(l => $$("#f-lib option").some(o => o.value === l)), $$("#f-lib option").map(o => o.value).join(","));
+    $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "library"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; });
+    for (const [app, lib] of Object.entries(LIB)) {
+      const mine = S.findings.filter(f => f.app === app), rows = mine.map(f => $(`#r-${f.id}`));
+      check(`everyarr: every ${app} row is on the page, under ${lib}`, mine.length > 0 && rows.every(r => r && r.closest("details.grp-d").dataset.k === lib), `${rows.filter(Boolean).length} of ${mine.length} rows`);
+      check(`everyarr: each ${app} row links to its title in ${app}, named ${app}`, mine.length > 0 && mine.every(f => { const a = $(`#r-${f.id} a[title="open in ${app}"]`); return f.arr && a && a.getAttribute("href") === f.arr && a.textContent === app; }), mine.map(f => f.arr).join(" "));
+    }
+    const shown = txt("#findings") + txt("#s-run") + txt("#today-body");
+    check("everyarr: nothing on the page reads undefined, NaN or [object Object]", !/undefined|NaN|\[object /.test(shown), (shown.match(/.{0,40}(undefined|NaN|\[object ).{0,40}/) || [""])[0]);
+  }
   check(`${EDGE}: no JavaScript errors`, errors.length === 0, errors.slice(0, 3).join(" | "));
   let bad = 0; for (const [ok, name, info] of results) { console.log((ok ? "PASS " : "FAIL ") + name + (info ? `  [${info}]` : "")); if (!ok) bad++; }
   console.log(`\n${bad} failure(s) of ${results.length} (edge case: ${EDGE})`); process.exit(bad ? 1 : 0);
 }
 // U11 the guided first visit. Every other check in this file runs on a page that has seen the tour already (the storage line above); this persona opens fresh pages of its own:
 // a first open, the walk through the steps pointing at real elements, Skip on every step, never again on the next load, Show the tour again, Escape, and the cases where it must stay away.
-async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false } = {}) {
+async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false, slow = 0, full = false } = {}) {   // slow: the state answers that late; full: about/hooks/setup answered from the fixtures too
   const errs = []; const vc2 = new VirtualConsole(); vc2.on("jsdomError", e => errs.push(String(e.message || e))); vc2.on("error", m => errs.push(String(m)));
   const dm = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true, url: "http://auditarr.test/" + hash, virtualConsole: vc2, beforeParse(pw) {
     pw.fetch = async (url, opts) => {
       const u = String(url); const body = (t) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(t), text: async () => t });
       if (opts && opts.method === "POST") return body("{}");
-      if (u.includes("api/state")) return body(state); if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
+      if (u.includes("api/state")) { if (slow) await sleep(slow); return body(state); } if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
+      for (const n of full ? ["about", "hooks", "setup"] : []) if (u.includes("api/" + n)) return body(fixture(n));
       if (u.includes("api/setup")) return body(JSON.stringify({ services: [], first_run_done: true, runs: 1, complete: true, roots: [] }));
       return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
     };

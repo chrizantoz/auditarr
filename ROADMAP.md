@@ -24,9 +24,9 @@ Fixed, in the `latest` image (each with a test that would have caught it):
 Next, in order:
 - 🟢 **H1** (#97) Skip chosen folders in the Unknown file check instead of switching it off (asked for by a user with an unmanaged folder inside an arr root). Done in #101: `ORPHAN_SKIP` and a **Skip this folder** button.
 - 🟢 **H2** (#98, 2026-12-16) The content check has a 30-minute budget, and waiting no longer shows as running (a user saw one run for six hours on a CPU engine). Still open: subtitle-timing and language jobs share the queue without a total budget.
-- 🔴 **H3** The nightly self-test must not touch the real library: today it changes one real file's track choice and asks Plex to refresh every night.
+- 🟢 **H3** (#112) The nightly self-test touches nothing real: it pressed Ignore and Refresh in Plex on a real row every night and reset a saved setting; now it uses a row and a video of its own (#121).
 - 🟢 **H4** (#111) Content checks that already have a verdict are not run again every night unless the file changed. Done in #116.
-- 🔴 **H5** The indexer-down finding did not appear while an indexer had been failing for hours.
+- 🟢 **H5** (#114) The indexer-down finding did not appear while an indexer had been failing for hours: one "Ignore everywhere" press had switched it off for every app, out of sight. That press is now a setting Settings shows, and each warning is its own row (#123). Still open: an arr lists a failing indexer only while it is backed off, so a night can miss one.
 - 🟢 **H6** (#109) Moving a file to the trash reset its modified time, which a hard-linked torrent file shares. The time is kept (#115).
 - 🟢 **H7** (#110) Fix the time bar left `.srt`/`.ass` temp files next to the video when it failed. They go in a temporary folder now (#115).
 - 🟢 **H8** (#120) A subtitle that arrives while AI subtitles are being made is kept, never replaced (#122).

@@ -444,13 +444,13 @@
 "sev_name": "Waiting",
 "plain": "Released 8 days ago and not downloaded yet. Nothing found on your indexers so far; 'Search now' tries again.",
 "title": "Show 909 (2026)",
-"path": "/data/media/movies/Show 909 (2026) {tmdb-1381071}",
+"path": "/data/media/movies/Show 909 (2026) {tmdb-9900005}",
 "detail": "released 2026-11-03 (8 days ago), monitored, no file | last searched 2026-11-10, nothing found - press 'search' to look again (Huntarr/RSS also keep trying)",
 "first_seen": "2026-11-10T10:42",
 "age_days": 0.4,
 "library": "Movies",
 "plex": null,
-"arr": "http://example.local:7878/movie/1381071"
+"arr": "http://example.local:7878/movie/9900005"
 },
 {
 "id": "b476cc131515f602",
@@ -461,13 +461,13 @@
 "sev_name": "Waiting",
 "plain": "Released 39 days ago and not downloaded yet. Nothing found on your indexers so far; 'Search now' tries again.",
 "title": "Show 202 (2026)",
-"path": "/data/media/movies/Show 202 (2026) {tmdb-1491920}",
+"path": "/data/media/movies/Show 202 (2026) {tmdb-9900007}",
 "detail": "released 2026-10-03 (39 days ago), monitored, no file | last searched 2026-11-10, nothing found - press 'search' to look again (Huntarr/RSS also keep trying)",
 "first_seen": "2026-11-10T10:42",
 "age_days": 0.4,
 "library": "Movies",
 "plex": null,
-"arr": "http://example.local:7878/movie/1491920"
+"arr": "http://example.local:7878/movie/9900007"
 },
 {
 "id": "4fb74c56c8a69a7e",
@@ -9811,13 +9811,13 @@
 "sev_name": "FYI",
 "plain": "Released 601 days ago and not downloaded yet. Nothing found on your indexers so far; 'Search now' tries again.",
 "title": "Show 1004 (2025)",
-"path": "/data/media/movies/Show 1004 (2025) {tmdb-1451616}",
+"path": "/data/media/movies/Show 1004 (2025) {tmdb-9900006}",
 "detail": "released 2025-03-20 (601 days ago), monitored, no file | last searched 2026-11-10, nothing found - older than a year, may simply not exist on your indexers",
 "first_seen": "2026-11-10T10:42",
 "age_days": 0.4,
 "library": "Movies",
 "plex": null,
-"arr": "http://example.local:7878/movie/1451616"
+"arr": "http://example.local:7878/movie/9900006"
 },
 {
 "id": "5834c36caf7c6b1e",
@@ -9828,13 +9828,13 @@
 "sev_name": "FYI",
 "plain": "Released 1320 days ago and not downloaded yet. Nothing found on your indexers so far; 'Search now' tries again.",
 "title": "Show 792 (2023)",
-"path": "/data/media/movies/Show 792 (2023) {tmdb-1585479}",
+"path": "/data/media/movies/Show 792 (2023) {tmdb-9900011}",
 "detail": "released 2023-04-01 (1320 days ago), monitored, no file | last searched 2026-11-10, nothing found - older than a year, may simply not exist on your indexers",
 "first_seen": "2026-11-10T10:42",
 "age_days": 0.4,
 "library": "Movies",
 "plex": null,
-"arr": "http://example.local:7878/movie/1585479"
+"arr": "http://example.local:7878/movie/9900011"
 },
 {
 "id": "d8693cc92de6096c",
@@ -9845,13 +9845,13 @@
 "sev_name": "FYI",
 "plain": "Released 369 days ago and not downloaded yet. Nothing found on your indexers so far; 'Search now' tries again.",
 "title": "Show 202 (2025)",
-"path": "/data/media/movies/Show 202 (2025) {tmdb-1539104}",
+"path": "/data/media/movies/Show 202 (2025) {tmdb-9900009}",
 "detail": "released 2025-11-07 (369 days ago), monitored, no file | last searched 2026-11-10, nothing found - older than a year, may simply not exist on your indexers",
 "first_seen": "2026-11-10T10:42",
 "age_days": 0.4,
 "library": "Movies",
 "plex": null,
-"arr": "http://example.local:7878/movie/1539104"
+"arr": "http://example.local:7878/movie/9900009"
 },
 {
 "id": "bb6e29259c7042b3",
@@ -9862,13 +9862,13 @@
 "sev_name": "FYI",
 "plain": "Released 442 days ago and not downloaded yet. Nothing found on your indexers so far; 'Search now' tries again.",
 "title": "Show 128 (2025)",
-"path": "/data/media/movies/Show 128 (2025) {tmdb-1535842}",
+"path": "/data/media/movies/Show 128 (2025) {tmdb-9900008}",
 "detail": "released 2025-08-26 (442 days ago), monitored, no file | last searched 2026-11-10, nothing found - older than a year, may simply not exist on your indexers",
 "first_seen": "2026-11-10T10:42",
 "age_days": 0.4,
 "library": "Movies",
 "plex": null,
-"arr": "http://example.local:7878/movie/1535842"
+"arr": "http://example.local:7878/movie/9900008"
 },
 {
 "id": "d2d4860cd40c68d4",
@@ -9879,13 +9879,13 @@
 "sev_name": "FYI",
 "plain": "Released 12459 days ago and not downloaded yet. Nothing found on your indexers so far; 'Search now' tries again.",
 "title": "Show 424 (1993)",
-"path": "/data/media/movies/Show 424 (1993) {tmdb-48628}",
+"path": "/data/media/movies/Show 424 (1993) {tmdb-99001}",
 "detail": "released 1992-10-01 (12459 days ago), monitored, no file | last searched 2026-11-10, nothing found - older than a year, may simply not exist on your indexers",
 "first_seen": "2026-11-10T10:42",
 "age_days": 0.4,
 "library": "Movies",
 "plex": null,
-"arr": "http://example.local:7878/movie/48628"
+"arr": "http://example.local:7878/movie/99001"
 },
 {
 "id": "c9add8cfe783717b",
@@ -17613,10 +17613,10 @@
 "label": "Show 528 (2012)",
 "code": "HI10P",
 "status": "imported",
-"note": "replacement Show 528 (2012) {tmdb-49051} - [Bluray-1080p][FLAC 7.1][x264]-NTb.mkv passes HI10P - clean",
+"note": "replacement Show 528 (2012) {tmdb-99002} - [Bluray-1080p][FLAC 7.1][x264]-NTb.mkv passes HI10P - clean",
 "actor": "lan:10.0.0.1",
 "checked": "2026-11-10T13:34",
-"orig": "/data/media/movies/Show 528 (2012) {tmdb-49051}/Show 528 (2012) {tmdb-49051} - {edition-Extended Edition} [Bluray-1080p][DTS 5.1][x264]-DON.mkv",
+"orig": "/data/media/movies/Show 528 (2012) {tmdb-99002}/Show 528 (2012) {tmdb-99002} - {edition-Extended Edition} [Bluray-1080p][DTS 5.1][x264]-DON.mkv",
 "wait_days": 4.0
 },
 {

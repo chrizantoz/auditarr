@@ -129,9 +129,11 @@ for fid_, app_, code_, name_, sev_, title_, det_, plain_ in (
         ("stk2", "radarr", "IMPORT_STUCK", "Download not imported", "high", "Gamma Movie (2022)", "queue: finished, not imported - status completed, importBlocked/warning, 100% done, grabbed 2026-11-14 10:00 (4 days ago) | client Deluge | release 'Gamma.Movie.2022' | says: No files found are eligible for import | queue=78 | download=DEF",
          "The download finished, but 4 days after the grab Radarr has still not brought it into the library (details say why). 'Take off the queue' stops the wait; the download itself stays in your download client."),
         ("stk3", "sonarr", "INDEXER_DOWN", "Indexer not working", "medium", "Sonarr indexers", "IndexerLongTermStatusCheck: Indexers unavailable due to failures for more than 6 hours: Test Indexer | warning",
-         "Sonarr stopped using some indexers because they kept failing, so its searches skip them. Check them in its indexer settings, or in Prowlarr if you use it.")):
+         "Sonarr stopped using some indexers because they kept failing, so its searches skip them. Check them in its indexer settings, or in Prowlarr if you use it."),
+        ("stk4", "prowlarr", "INDEXER_DOWN", "Indexer not working", "medium", "Gap Indexer", "ProwlarrIndexer: Gap Indexer | its last 2 searches failed, last success 2026-11-17 09:00 | failing since 2026-11-17 23:00 (6 hours) | torrent",
+         "Prowlarr says this indexer has been failing for 6 hours, so searches skip it or come back empty. Open Prowlarr, press Test on it, and check its address and login.")):
     rows.append(dict(id=fid_, app=app_, check=code_, name=name_, severity=sev_, sev_name=sev_, title=title_, path=None, detail=det_, plain=plain_, first_seen="2026-11-18T05:00", age_days=0.2,
-                     library="Movies" if app_ == "radarr" else "TV", upcoming=False, watching=False, plex=None, arr=f"http://{app_}.test/{'settings/indexers' if code_ == 'INDEXER_DOWN' else 'activity/queue'}"))
+                     library="Movies" if app_ == "radarr" else "TV", upcoming=False, watching=False, plex=None, arr="http://prowlarr.test" if app_ == "prowlarr" else f"http://{app_}.test/{'settings/indexers' if code_ == 'INDEXER_DOWN' else 'activity/queue'}"))
 g["state"]["findings"] = rows + base["state"]["findings"][:30]
 write("stuck", g)
 # agreed (2026-11-24): a movie whose re-grabbed replacement has the same 10-bit video. The page hides the re-grab on that row on purpose, and its code (HI10P)
@@ -178,4 +180,19 @@ lk = copy.deepcopy(base); lk["about"] = json.load(open(os.path.join(SRC, "about.
 lk["about"]["log_kinds"] = [{"kind": "track prefs failed: PermissionError(#, '…')", "label": "track prefs failed", "n": 1, "new": True, "sample": "track prefs failed: PermissionError(13, 'Permission denied')"},
                             {"kind": "subsync auto-search: OperationalError('database is locked')", "label": "subsync auto-search", "n": 2, "new": False, "sample": "subsync auto-search: OperationalError('database is locked')"}]
 write("logkinds", lk)
+# tried (#49): a fix tried on a file whose check said the same afterwards is not offered again for that file; the row says when it was tried and
+# what to try next. The same problem on another file keeps its button, and a group button leaves the retired row out.
+g = copy.deepcopy(base); tpl = next(f for f in base["state"]["findings"] if f["app"] == "sonarr"); rows = []
+HDR_ = "container header says 98 min but the streams end at 24 min (expected 24) - the header is wrong; 'fix header' rewrites it losslessly"
+OFF_ = "audio track starts 1.80s after/before video with no matching cut in the picture - 'fix sync' removes the delay losslessly"
+for i, (code, det, tried) in enumerate([("BAD_DURATION_HEADER", HDR_, {"fixheader": "Tried on 2026-12-10, no change."}), ("BAD_DURATION_HEADER", HDR_, None),
+                                        ("SUBS_OUT_OF_SYNC", "external 'c.en.srt': subtitles 2.4s late (3/3 samples agree) | fix: shift | lang=en | src=sidecar:/c.en.srt",
+                                         {"subsync_fix": "Tried on 2026-12-11, no change. Next: 'Find subtitles' gets a different file, or 'Make AI subtitles' makes one from the audio."}),
+                                        ("AUDIO_OFFSET", OFF_, {"fixsync": "Tried on 2026-12-12, no change. Next: 'Download a better copy' gets a different release."}), ("AUDIO_OFFSET", OFF_, None), ("AUDIO_OFFSET", OFF_, None)]):
+    f = dict(tpl); f.update(id=f"tr{i}", app="sonarr", check=code, name=(base["state"].get("names") or {}).get(code, code), severity="medium", sev_name="waiting", library="TV", title=f"Lantern Bay S01E0{i + 1}", show="Lantern Bay",
+             path=f"/data/media/tv/Lantern Bay/Season 01/Lantern Bay - S01E0{i + 1}.mkv", detail=det, plain="Needs a fix.", ai=""); f.pop("busy", None); f.pop("tried", None)
+    if tried: f["tried"] = tried
+    rows.append(f)
+g["state"]["findings"] = rows + [f for f in base["state"]["findings"] if f["check"] not in ("BAD_DURATION_HEADER", "SUBS_OUT_OF_SYNC", "AUDIO_OFFSET")][:30]
+write("tried", g)
 print("edge fixtures:", ", ".join(sorted(os.listdir(DST))))

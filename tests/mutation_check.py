@@ -44,9 +44,22 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("turning the indexer check on in Settings leaves the old ignore.txt line hiding it (H5)", "            try: drop_bare_ignore(c)", "            try: pass", "stuck_downloads.py"),
     ("taking the old line out leaves ignore.txt without a last newline (H5)", 'out = b"".join(keep); out += b"\\n" if out and out[-1:] not in (b"\\n", b"\\r") else b""', 'out = b"".join(keep)', "stuck_downloads.py"),
     ("a new ignore rule glues onto a last line saved without a newline", 'with open(IGNORE_FILE, "a") as f: f.write(lead + line.rstrip() + "\\n")', 'with open(IGNORE_FILE, "a") as f: f.write(line.rstrip() + "\\n")', "stuck_downloads.py"),
+    ("About blames the self-test when only the public demo failed (#44)", 'if not ts_["bots_ok"] or (bk_ and not bk_.get("ok")): msgs.append', 'if not ts_["ok"]: msgs.append', "status_sentences.py"),
+    ("Today blames a self-test on this server when none failed (#44)", 'which = "a self-test on this server is failing" if fails else ""', 'which = "a self-test on this server is failing"', "status_sentences.py"),
+    ("an indexer whose last searches failed between two back-offs is missed (#134)", "        elif fails:\n            since = fails[0]", "        elif False:\n            since = fails[0]", "stuck_downloads.py"),
+    ("an indexer an arr and Prowlarr both report gives two rows (#134)", "        if name.lower() in arr_named: continue", "        if False: continue", "stuck_downloads.py"),
+    ("Prowlarr is asked although the indexer check is switched off (#134)", 'if not p_key or setting("INDEXER_CHECK") != "on": asked.add', 'if not p_key: asked.add', "stuck_downloads.py"),
+    ("a switched-off indexer in Prowlarr counts as failing (#134)", 'if not isinstance(i, dict) or not i.get("enable") or not i.get("name"): continue', 'if not isinstance(i, dict) or not i.get("name"): continue', "stuck_downloads.py"),
     ("one silenced indexer warning hides every later one (H5)", "fid = -(INDEXER_FID + int(hashlib.sha1(f\"{src}|{h.get('message') or ''}\".encode()).hexdigest()[:8], 16))", "fid = -(INDEXER_FID + INDEXER_SOURCES.index(src))", "stuck_downloads.py"),
     ("the busy marks take over the deploy's request counter INFLIGHT (#45)", "PRESSING = {}   # finding id ->", "PRESSING = INFLIGHT = {}   # finding id ->", "top_level_names.py"),
     ("a kind of log error seen every night is still called new (#61)", 'new=k not in before and k != LOG_KINDS_FULL', 'new=k != LOG_KINDS_FULL', "log_kinds.py"),
+    ("a fix that changed nothing keeps offering its button (#49)", "    fix_looked_again(conn, code, path, detail, started)   # #49", "    pass   # #49", "fix_tries.py"),
+    ("a Python warning on stderr is not counted with the log errors (#61)", """    try: count_log_line((f"{getattr(category, '__name__', 'Warning')}: {message}",))   # #61""", "    try: pass   # #61", "log_kinds.py"),
+    ("the night repairs a time bar again although the last repair changed nothing (#49)", 'same = [r_ for r_ in rows if fix_retired(conn, finding_row(conn, r_[0])).get("fixheader")]   # #49 night', 'same = []   # #49 night', "fix_tries.py"),
+    ("the night sets the default flags again on the very same file (#49)", 'if mode != "dryrun" and auto_no_change(conn, "fixdefaults", pth, why): same += 1; continue', 'if False: same += 1; continue', "fix_tries.py"),
+    ("a changed file is never given the night's fix again (#49)", 'if _size_mtime(path) != (r[1], r[2]): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)); return False', 'if False: return False', "fix_tries.py"),
+    ("a retired fix button stays retired after the file changed (#49)", 'if after != check_said(f.get("detail")) or _size_mtime(f["path"]) != (size, mt): continue', 'if after != check_said(f.get("detail")): continue', "fix_tries.py"),
+    ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

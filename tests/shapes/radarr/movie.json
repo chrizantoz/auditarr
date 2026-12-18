@@ -67,9 +67,9 @@
    "folderName": "/data/movies/Movie 24 (2023)",
    "runtime": 114,
    "cleanTitle": "barbie",
-   "imdbId": "tt1517268",
-   "tmdbId": 346698,
-   "titleSlug": "346698",
+   "imdbId": "tt9900002",
+   "tmdbId": 990007,
+   "titleSlug": "990007",
    "rootFolderPath": "/data/movies/Movie 25 (2020)",
    "certification": "PG-13",
    "genres": [
@@ -254,9 +254,9 @@
    "folderName": "/data/movies/Movie 29 (2025)",
    "runtime": 100,
    "cleanTitle": "chainsawmanmovierezearc",
-   "imdbId": "tt30472557",
-   "tmdbId": 1218925,
-   "titleSlug": "1218925",
+   "imdbId": "tt99000005",
+   "tmdbId": 9900004,
+   "titleSlug": "9900004",
    "rootFolderPath": "/data/movies/Movie 25 (2020)",
    "certification": "R",
    "genres": [
@@ -368,7 +368,7 @@
    },
    "collection": {
     "title": "title 25",
-    "tmdbId": 1544712
+    "tmdbId": 9900010
    },
    "popularity": 22.7397,
    "lastSearchTime": "2026-11-10T03:27:09Z",
@@ -452,9 +452,9 @@
    "folderName": "/data/movies/Movie 33 (2025)",
    "runtime": 98,
    "cleanTitle": "thestrangerschapter2",
-   "imdbId": "tt28671344",
-   "tmdbId": 1010756,
-   "titleSlug": "1010756",
+   "imdbId": "tt99000004",
+   "tmdbId": 9900001,
+   "titleSlug": "9900001",
    "rootFolderPath": "/data/movies/Movie 25 (2020)",
    "certification": "R",
    "genres": [
@@ -551,7 +551,7 @@
    },
    "collection": {
     "title": "title 30",
-    "tmdbId": 1172926
+    "tmdbId": 9900003
    },
    "popularity": 5.1185,
    "lastSearchTime": "2026-11-08T08:45:34Z",

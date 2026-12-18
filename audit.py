@@ -327,6 +327,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "WHISPARR_URL": ("url", "", "Whisparr address (optional)"), "WHISPARR_APIKEY": ("secret", "", "Whisparr API key (optional)"),
  "SPORTARR_URL": ("url", "", "Sportarr address (optional)"), "SPORTARR_APIKEY": ("secret", "", "Sportarr API key (optional)"),
  "BAZARR_URL": ("url", "", "Bazarr address, e.g. http://192.168.1.10:6767"), "BAZARR_APIKEY": ("secret", "", "Bazarr API key (Settings > General); blank = env or the mounted config.yaml"),
+ "PROWLARR_URL": ("url", "", "Prowlarr address, e.g. http://192.168.1.10:9696 (optional): the indexers Prowlarr reports as failing join the indexer check"), "PROWLARR_APIKEY": ("secret", "", "Prowlarr API key (optional; Settings > General); blank = env or the mounted config.xml"),
  "DEDUPEARR_URL": ("url", "", "Dedupearr address, e.g. http://192.168.1.10:3092 (optional): its summary of the disk joins the daily phone message"), "DEDUPEARR_KEY": ("secret", "", "Dedupearr key (optional): only when Dedupearr asks for a sign-in. The same text as DIGEST_KEY on its container"),
  "PLEX_URL": ("url", "", "Plex address, e.g. http://192.168.1.10:32400"), "PLEX_TOKEN": ("secret", "", "Plex token (X-Plex-Token); blank = env or the mounted Preferences.xml"),
  "HOOK_URL": ("url", "", "the address Sonarr and Radarr use to reach Auditarr for the import hook, e.g. http://192.168.1.10:3091 - one they can open directly, with no sign-in page in front (blank = http://HOST_IP:HTTP_PORT, else PUBLIC_URL)"),
@@ -581,6 +582,9 @@ def plain_sentence(code, sev, label, detail, app=None):
         if "failed" in d.split(" | ")[0]: return f"The download client reports this download as failed. 'Take off the queue' clears it so it can be searched again; {keep}"
         return f"This download has been in the queue for {ago} without finishing{' and looks stalled' if 'stalled' in d.split(' | ')[0] else ''}. 'Take off the queue' stops the wait so it can be searched again; {keep}"
     if code == "INDEXER_DOWN":
+        if d.startswith("ProwlarrIndexer:"):
+            since = (re.search(r"failing since [^(|]*\(([^)]*)\)", d) or [None, "a while"])[1]
+            return f"Prowlarr says this indexer has been failing for {since}, so searches skip it or come back empty. Open Prowlarr, press Test on it, and check its address and login."
         if "IndexerSearchCheck" in d or "IndexerRssCheck" in d: return f"{who} has no indexer it can use right now, so nothing new can be found. Check its indexer settings, or Prowlarr if you use it."
         return f"{who} stopped using some indexers because they kept failing, so its searches skip them. Check them in its indexer settings, or in Prowlarr if you use it."
     if code == "MISSING_FILE": return f"{who} still lists this file but it is not on disk." + (" A re-download is in progress." if "re-grab" in d else " A rescan will fix the record.")
@@ -696,6 +700,13 @@ def count_log_line(parts):
             if k not in ks and len(ks) >= LOG_KINDS_MAX: k = LOG_KINDS_FULL
             e = ks.setdefault(k, {"n": 0, "sample": text[:200]}); e["n"] += 1
     except Exception: pass
+def _count_warning(message, category, filename, lineno, file=None, line=None):
+    """#61: a Python warning (a DeprecationWarning, say) goes straight to stderr, not through log(): count it like a log line, then show it as before."""
+    try: count_log_line((f"{getattr(category, '__name__', 'Warning')}: {message}",))   # #61
+    except Exception: pass
+    try: _SHOWWARNING(message, category, filename, lineno, file, line)
+    except Exception: pass
+import warnings; _SHOWWARNING = warnings.showwarning; warnings.showwarning = _count_warning
 def log_kinds_begin(conn, started):
     """At a run's start: the previous run's window closes (its row gets the final count) and a new one opens. Never breaks the run."""
     try:
@@ -777,6 +788,12 @@ def bazarr_conf():
             import yaml; key = (yaml.safe_load(open(yml)).get("auth") or {}).get("apikey")
         except Exception as e: log("bazarr yaml:", e)
     return (conn_value("BAZARR_URL") or (f"http://{HOST_IP}:6767" if HOST_IP else "")).rstrip("/"), key
+def prowlarr_conf():
+    """#134: (address, key) of Prowlarr, or ("", None) when it is not set up - then nothing asks it."""
+    key = conn_value("PROWLARR_APIKEY"); xml = os.path.join(ARR_DIR, "prowlarr.xml")
+    if not key and os.path.exists(xml): key = read_key(xml)
+    url = (conn_value("PROWLARR_URL") or (f"http://{HOST_IP}:9696" if HOST_IP else "")).rstrip("/")
+    return (url, key) if url and key else ("", None)
 TWO_LETTER = {"eng":"en","jpn":"ja","spa":"es","fre":"fr","ger":"de","kor":"ko","chi":"zh","por":"pt","ita":"it","rus":"ru","ara":"ar","hin":"hi","dut":"nl","pol":"pl","tur":"tr",
               "swe":"sv","nor":"no","dan":"da","fin":"fi","heb":"he","tha":"th","vie":"vi","ind":"id","cze":"cs","hun":"hu","gre":"el","ukr":"uk","rum":"ro","bul":"bg","fil":"tl","may":"ms"}
 def bazarr_wanted():
@@ -989,6 +1006,15 @@ def stuck_pass(conn, apps, upsert, now=None):
             if setting("INDEXER_CHECK") == "on": rows += indexer_rows(app, ev["health"])
         for fid, code, sev, label, folder, detail in rows:
             upsert(app, fid, code, sev, label, folder, detail); links.append((app, fid, None, queue_link(apps, app, code))); n += 1
+    p_url, p_key = prowlarr_conf()   # #134: Prowlarr's own view of its indexers, when it is set up
+    if not p_key or setting("INDEXER_CHECK") != "on": asked.add(("prowlarr", "health"))   # not asked on purpose: rows from an earlier night close
+    else:
+        try:
+            ans = prowlarr_answers(p_url, p_key, now); asked.add(("prowlarr", "health")); dep_status("prowlarr", True)
+            named = arr_named_indexers([h for ev in MISSING_EV.values() for h in ev.get("health") or []])
+            for fid, code, sev, label, folder, detail in prowlarr_rows(*ans, now, named):
+                upsert("prowlarr", fid, code, sev, label, folder, detail); links.append(("prowlarr", fid, None, p_url)); n += 1
+        except Exception as e: log("prowlarr indexers:", repr(e)); dep_status("prowlarr", False, repr(e))
     conn.executemany("INSERT OR REPLACE INTO links VALUES(?,?,?,?)", links)
     conn.execute("INSERT OR REPLACE INTO kv VALUES('queue_first_seen',?)", (json.dumps({k: v for k, v in seen_q.items() if k in live}),)); conn.commit()
     if n: log(f"stuck downloads / indexers: {n} row(s)")
@@ -1051,6 +1077,49 @@ def indexer_rows(app, health):
         if src not in INDEXER_SOURCES: continue
         fid = -(INDEXER_FID + int(hashlib.sha1(f"{src}|{h.get('message') or ''}".encode()).hexdigest()[:8], 16)); sev = "high" if str(h.get("type") or "").lower() == "error" or src != "IndexerLongTermStatusCheck" else "medium"
         out.append((fid, "INDEXER_DOWN", sev, f"{SERVICE_NAMES.get(app, app.capitalize())} indexers", None, f"{src}: {str(h.get('message') or '')[:300]} | {h.get('type') or '?'}"))
+    return out
+PROWLARR_WINDOW_H = 24   # how far back Prowlarr's history is read for "its last search failed"
+def prowlarr_answers(base, key, now):
+    """#134: three read-only questions to Prowlarr (API v1): its indexers, the ones it has backed off right now, and the last day of search history."""
+    get = lambda path: _probe(f"{base}/api/v1/{path}", {"X-Api-Key": key}, timeout=budget_left(60))
+    since = datetime.datetime.fromtimestamp(now - PROWLARR_WINDOW_H * 3600, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ixs, sts = get("indexer"), get("indexerstatus")
+    if not isinstance(ixs, list) or not isinstance(sts, list): raise ValueError("unexpected answer from Prowlarr")
+    try: hist = get(f"history/since?date={since}")
+    except Exception as e: log("prowlarr history:", repr(e)); hist = None   # an older Prowlarr: the backed-off list alone still counts
+    return ixs, sts, hist if isinstance(hist, list) else []
+def arr_named_indexers(health):
+    """Indexer names the arrs' own warnings already name ('...: A (Prowlarr), B'), lower case: those have a row, Prowlarr adds no second one."""
+    out = set()
+    for h in health or []:
+        if str(h.get("source") or "") not in INDEXER_SOURCES or ": " not in str(h.get("message") or ""): continue
+        for nm in str(h["message"]).rsplit(": ", 1)[1].split(","): out.add(re.sub(r"\s*\(Prowlarr\)\s*$", "", nm.strip(), flags=re.I).strip().lower())
+    return out - {""}
+PROWLARR_SEARCH_EVENTS = {"indexerquery", "indexerrss", "indexerauth", "2", "3", "4"}   # a search, an RSS read, a login (a failed grab is about one release, not the indexer)
+def prowlarr_rows(indexers, statuses, history, now, arr_named=()):
+    """#134: Prowlarr's answers -> [(fid, 'INDEXER_DOWN', sev, label, None, detail)], one row per failing indexer that is switched on.
+    Failing = Prowlarr has it backed off right now (indexerstatus), or - an app lists an indexer only while it is backed off, so a night can fall
+    between two back-offs - its most recent search in the history failed (most recent failure newer than most recent success)."""
+    fmt = lambda t: datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+    blocked = {s.get("indexerId"): s for s in statuses or [] if isinstance(s, dict)}; ev = {}
+    for i in indexers or []:   # some versions carry the status on the indexer itself
+        if isinstance(i, dict) and isinstance(i.get("status"), dict) and i.get("id") not in blocked: blocked[i.get("id")] = i["status"]
+    for h in history or []:
+        if isinstance(h, dict) and str(h.get("eventType")).lower() in PROWLARR_SEARCH_EVENTS and _when(h.get("date")): ev.setdefault(h.get("indexerId"), []).append((_when(h["date"]), bool(h.get("successful"))))
+    out = []
+    for i in indexers or []:
+        if not isinstance(i, dict) or not i.get("enable") or not i.get("name"): continue
+        name = str(i["name"])[:120]; st = blocked.get(i.get("id")) or {}; evs = sorted(ev.get(i.get("id"), [])); till = _when(st.get("disabledTill"))
+        ok = [t for t, good in evs if good]; last_ok = ok[-1] if ok else None; fails = [t for t, good in evs if not good and (last_ok is None or t > last_ok)]
+        if till and till > now:
+            since = _when(st.get("initialFailure")) or _when(st.get("mostRecentFailure")) or (fails[0] if fails else now)
+            why = f"Prowlarr stopped using it until {fmt(till)} after repeated failures" + (f", last failure {fmt(_when(st['mostRecentFailure']))}" if _when(st.get("mostRecentFailure")) else "")
+        elif fails:
+            since = fails[0]; why = f"its last {len(fails)} search{'es' if len(fails) != 1 else ''} failed" + (f", last success {fmt(last_ok)}" if last_ok else f", no success in the last {PROWLARR_WINDOW_H} hours")
+        else: continue
+        if name.lower() in arr_named: continue   # an arr's own warning names it: that row stands, no second one
+        fid = -(INDEXER_FID + int(hashlib.sha1(f"prowlarr|{name}".encode()).hexdigest()[:8], 16))
+        out.append((fid, "INDEXER_DOWN", "medium", name, None, f"ProwlarrIndexer: {name} | {why} | failing since {fmt(since)} ({_ago(max(now - since, 0) / 3600)}) | {i.get('protocol') or '?'}"))
     return out
 def queue_link(apps, app, code):
     base = (ARR_LINK.get(app) or apps.get(app, ("",))[0] or "").rstrip("/")
@@ -1161,6 +1230,8 @@ def db():
     if "started_at" not in jcols: c.execute("ALTER TABLE jobs ADD COLUMN started_at REAL")
     c.execute("CREATE TABLE IF NOT EXISTS realdur(path TEXT PRIMARY KEY, mtime REAL, dur REAL, ts REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS trackprefs(path TEXT PRIMARY KEY, mtime REAL, ts REAL, note TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS fixtry(kind TEXT, path TEXT, check_code TEXT, before TEXT, size INTEGER, mtime REAL, ts REAL, after TEXT, PRIMARY KEY(kind, path))")   # #49: what a fix button's check said before and after
+    c.execute("CREATE INDEX IF NOT EXISTS fixtry_path ON fixtry(path)")
     c.execute("CREATE TABLE IF NOT EXISTS changed(path TEXT PRIMARY KEY, ts REAL, what TEXT)")   # every media file Auditarr itself changed: Dedupearr reads it at /api/changed
     c.execute("CREATE TABLE IF NOT EXISTS hardsub(path TEXT PRIMARY KEY, mtime REAL, verdict TEXT, score REAL, best_t REAL, ts REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS verdict(finding TEXT PRIMARY KEY, path TEXT, size INTEGER, mtime REAL, concl TEXT, ts REAL)")   # H4: a content check's verdict and the file it was made on
@@ -1332,13 +1403,17 @@ def probe_all(conn, items):
     log(f"ffprobe: {len(todo)} new/changed files (workers={PROBE_WORKERS})"); progress("ffprobe", f"{len(todo)} new/changed files", 0, len(todo))
     done = 0
     def work(it): ok, data = ffprobe(it["path"]); return it, ok, data
-    with ThreadPoolExecutor(PROBE_WORKERS) as ex:
-        for it, ok, data in ex.map(work, todo):
-            conn.execute("INSERT OR REPLACE INTO probe(path,size,mtime,probed_at,ok,data,ver) VALUES(?,?,?,?,?,?,?)", (it["path"], it["disk_size"], it["mtime"], time.time(), int(ok), json.dumps(data), PROBE_VERSION))
-            done += 1
-            if done % 25 == 0: progress(done=done, detail=os.path.basename(it["path"]))
-            if done % 200 == 0: conn.commit(); log(f"  probed {done}/{len(todo)}")
-    conn.commit()
+    conn.commit(); buf = []; flushed = time.time()   # the database is never held while waiting for a file: results are collected, then written and committed in one go
+    def flush():
+        if buf: conn.executemany("INSERT OR REPLACE INTO probe(path,size,mtime,probed_at,ok,data,ver) VALUES(?,?,?,?,?,?,?)", buf); conn.commit(); buf.clear()
+    try:
+        with ThreadPoolExecutor(PROBE_WORKERS) as ex:
+            for it, ok, data in ex.map(work, todo):
+                buf.append((it["path"], it["disk_size"], it["mtime"], time.time(), int(ok), json.dumps(data), PROBE_VERSION)); done += 1
+                if len(buf) >= 200 or time.time() - flushed > 10: flush(); flushed = time.time()
+                if done % 25 == 0: progress(done=done, detail=os.path.basename(it["path"]))
+                if done % 200 == 0: log(f"  probed {done}/{len(todo)}")
+    finally: flush()
     rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT path,ok,data FROM probe")}
     for it in items:
         r = rows.get(it.get("path"))
@@ -2048,6 +2123,60 @@ def gave_up(conn):
         if not os.path.exists(path): conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); continue
         out.append((kind, path, tries, err))
     return out
+# #49 (lesson of #48: Bazarr's re-time was offered again and again although it never changed the timing). A fix button notes what its own check said
+# before the press; the first time that check looks at the fixed file again, its answer is noted too. The same answer on the very file the fix left
+# (same size and mtime) retires that button for that file: the row says when it was tried and what to try next. A changed file brings it back.
+# Whatever cannot be measured (no detail, a file that cannot be read, a fix that only queued a job) changes nothing: the button stays as before.
+RETIRE_NEXT = {"subsync_fix": "'Find subtitles' gets a different file, or 'Make AI subtitles' makes one from the audio.", "fixsync": "'Download a better copy' gets a different release.",
+               "subtag": "'Find subtitles' gets a separate subtitle file, or 'Make AI subtitles' makes one.", "fixheader": "", "remuxmkv": "", "fixtag": "",
+               ("fixtag", "UND_AUDIO_NO_SUBS"): "'Detect the language' listens to the audio and labels what it hears."}
+def check_said(detail):
+    """What a check said, without what may differ between two looks at the same file: the row's verdict/working prefix, sample counts in brackets."""
+    d = re.sub(r"^\[[^\]]*\] \|\| ", "", str(detail or "")); d = re.sub(r"\s*\([^)]*\)", "", d); d = re.sub(r";[^|;]*second look", "", d)
+    return " ".join(d.split())
+def _size_mtime(path):
+    try: st = os.stat(path); return (st.st_size, st.st_mtime)
+    except OSError: return None
+def fix_tried(conn, kind, f, now=None):
+    """A fix button finished on this file: note what its check said before the press, and which file (size, mtime) the fix left behind."""
+    if kind not in RETIRE_NEXT or not f or not f.get("path") or not check_said(f.get("detail")): return
+    sm = _size_mtime(f["path"])
+    if sm: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", (kind, f["path"], f.get("check"), check_said(f["detail"]), sm[0], sm[1], now or time.time()))
+def fix_looked_again(conn, code, path, detail, started):
+    """A check wrote its finding. Its first look after a fix, at the very file the fix left, is the 'after'. A changed file drops the note."""
+    for kind, size, mt, ts in conn.execute("SELECT kind, size, mtime, ts FROM fixtry WHERE path=? AND check_code=? AND after IS NULL", (path, code)).fetchall():
+        if float(started) <= ts: continue   # this look began before the fix was done: it may have read the old file
+        if _size_mtime(path) != (size, mt): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", (kind, path)); continue
+        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (check_said(detail), kind, path))
+def fix_retired(conn, f):
+    """{kind: sentence} for the fix buttons this row no longer offers: tried on this very file, and its check said the same afterwards. Reads only."""
+    out = {}
+    if not f or not f.get("path"): return out
+    for kind, size, mt, ts, after in conn.execute("SELECT kind, size, mtime, ts, after FROM fixtry WHERE path=? AND check_code=? AND after IS NOT NULL AND after=before", (f["path"], f.get("check"))).fetchall():
+        if after != check_said(f.get("detail")) or _size_mtime(f["path"]) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
+        nxt = RETIRE_NEXT.get((kind, f.get("check"))) or RETIRE_NEXT.get(kind)
+        out[kind] = f"Tried on {time.strftime('%Y-%m-%d', time.localtime(ts))}, no change." + (f" Next: {nxt}" if nxt else "")
+    return out
+# The night's own fixes (no button is pressed) use the same notes: kind "auto:<fix>", and the fix's own reason stands in for the check's answer.
+def auto_tried(conn, kind, path, said, now=None):
+    """A nightly fix finished on this file: note why it ran and which file (size, mtime) it left behind."""
+    sm = _size_mtime(path)
+    if sm and said: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", ("auto:" + kind, path, "(night)", str(said), sm[0], sm[1], now or time.time()))
+def auto_no_change(conn, kind, path, said):
+    """True when the night already ran this fix on this very file (same size and mtime) and it would run for the same reason again: the fix changed
+    nothing, so it is not repeated. A changed file drops the note and is tried again; a different reason is a new try."""
+    r = conn.execute("SELECT before, size, mtime FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)).fetchone()
+    if not r: return False
+    if _size_mtime(path) != (r[1], r[2]): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)); return False
+    if str(said) != r[0]: return False
+    conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (str(said), "auto:" + kind, path)); return True
+def night_fixheader_picks(conn):
+    """The time bars the night repairs now: [(finding id, path)], at most 10. Left out: a file that keeps failing (it waits, so it never blocks the rest)
+    and one repaired before whose check said the same on the very same file afterwards (#49; one plain log line says how many)."""
+    rows = [r_ for r_ in conn.execute("SELECT id, path FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen").fetchall() if not fix_wait(conn, "fixheader", r_[1] or "")]
+    same = [r_ for r_ in rows if fix_retired(conn, finding_row(conn, r_[0])).get("fixheader")]   # #49 night
+    if same: log(f"auto fixheader: {len(same)} file(s) left alone: repaired before on the very same file and the check said the same afterwards (tried again when the file changes)")
+    return [r_ for r_ in rows if r_ not in same][:10]
 def do_subtag(conn, items, found):
     """Label untagged embedded subtitle tracks so Plex/Bazarr/this audit can see them. Only touches metadata, never the streams.
     Only files whose checks complained about subtitles; each file+mtime is judged once (subtag_seen)."""
@@ -2281,7 +2410,7 @@ def apply_defaults(path, ap, sp, n_audio, n_subs):
 def do_track_prefs(conn, items):
     mode = gate(setting("TRACK_PREFS"), "TRACK_PREFS")
     if mode == "off": return 0, 0
-    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0
+    mx = int(setting("TRACK_PREFS_MAX")); seen = {r[0]: r[1] for r in conn.execute("SELECT path, mtime FROM trackprefs")}; done = 0; planned = 0; shared = 0; same = 0
     failed = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'failed:%'")}   # a failure follows the shared back-off (#40) instead of the 'seen' rule
     was_shared = {r[0] for r in conn.execute("SELECT path FROM trackprefs WHERE note LIKE 'skipped: shared%'")}
     for it in items:
@@ -2300,7 +2429,9 @@ def do_track_prefs(conn, items):
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), "ok")); continue
         if shared_with_download(pth):   # the download client is still seeding this very file: an edit would change the torrent's data. Plex's own choice (do_plex_select) still applies
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), SHARED_NOTE)); shared += 1; continue
-        ap, sp, why = plan; planned += 1
+        ap, sp, why = plan
+        if mode != "dryrun" and auto_no_change(conn, "fixdefaults", pth, why): same += 1; continue   # #49: set on this very file before, and the flags read the same afterwards
+        planned += 1
         if mode == "dryrun": record_action(conn, "dryrun", "fixdefaults", it["app"], it["fid"], it["label"], why, "would set flags"); done += 1; continue
         pr = it.get("probe") or {}; na = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "audio"); ns = sum(1 for st in pr.get("streams", []) if st.get("codec_type") == "subtitle")
         ok, msg = apply_defaults(pth, ap, sp, na, ns)
@@ -2309,13 +2440,14 @@ def do_track_prefs(conn, items):
         if ok:
             try: mt = os.stat(pth).st_mtime
             except OSError: mt = it.get("mtime")
-            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, mt, time.time(), why)); conn.execute("DELETE FROM probe WHERE path=?", (pth,)); queue_plex(pth); done += 1; fix_ok(conn, "fixdefaults", pth); note_changed(conn, pth, "fixdefaults")
+            conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, mt, time.time(), why)); conn.execute("DELETE FROM probe WHERE path=?", (pth,)); queue_plex(pth); done += 1; fix_ok(conn, "fixdefaults", pth); note_changed(conn, pth, "fixdefaults"); auto_tried(conn, "fixdefaults", pth, why)
             record_action(conn, "on", "fixdefaults", it["app"], it["fid"], it["label"], why, "mkvpropedit ok")
         else:
             record_action(conn, "on", "fixdefaults", it["app"], it["fid"], it["label"], why, f"ERROR {msg}")
             conn.execute("INSERT OR REPLACE INTO trackprefs VALUES(?,?,?,?)", (pth, it.get("mtime"), time.time(), f"failed: {msg[-120:]}")); fix_failed(conn, "fixdefaults", pth, msg, it.get("mtime"))
     conn.commit()
     if done or planned: log(f"track prefs: {done} files' default flags set ({planned} needed it)")
+    if same: log(f"track prefs: {same} file(s) left alone: the default flags were set on the very same file before and read the same afterwards (tried again when the file changes)")
     if shared: log(f"track prefs: {shared} file(s) left alone: shared with a download that is still seeding (Plex picks the tracks for them instead)")
     return done, planned
 def do_plex_select(conn, items):
@@ -2632,7 +2764,7 @@ def run_once():
     if gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off" and quiet_reason():   # F21: a remux reads and writes a whole file; the next night tries again
         log(f"auto fixheader: waits for the next night - {quiet_reason()}")
     elif gate(setting("AUTO_FIXHEADER"), "AUTO_FIXHEADER") != "off":
-        picked = [r_ for r_ in conn.execute("SELECT id, path FROM finding WHERE resolved_at IS NULL AND check_code='BAD_DURATION_HEADER' ORDER BY first_seen").fetchall() if not fix_wait(conn, "fixheader", r_[1] or "")][:10]   # a file that keeps failing waits, so it never blocks the rest
+        picked = night_fixheader_picks(conn)
         for fid_, fpath_ in picked:
             if setting("AUTO_FIXHEADER") == "dryrun": record_action(conn, "dryrun", "fixheader", "nightly", fid_, finding_row(conn, fid_)["label"], "would repair the container header", "dryrun"); continue
             try:
@@ -2832,6 +2964,7 @@ def upsert_finding(conn, fidh, app, fid, code, sev, label, path, detail, started
     row = conn.execute("SELECT first_seen, resolved_at FROM finding WHERE id=?", (fidh,)).fetchone()
     if row and row[1] is not None and float(row[1]) >= float(started) - 1: return "skipped"
     detail, sev = with_verdict(conn, fidh, code, sev, path, detail)   # H4: the fresh detail would drop the content check's verdict; it is put back while the file is the same
+    fix_looked_again(conn, code, path, detail, started)   # #49: the first look after a fix button
     if row is None or row[1] is not None:
         conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,0,1,0)", (fidh, app, fid, code, sev, label, path, detail, started, started)); return "new"
     conn.execute(f"UPDATE finding SET last_seen=?, detail=?, severity=?, label=?, path=?{', seen_runs=seen_runs+1' if count_run else ''} WHERE id=?", (started, detail, sev, label, path, fidh)); return "kept"
@@ -2839,7 +2972,7 @@ def resolve_finding(conn, fid, note=None):
     conn.execute("UPDATE finding SET resolved_at=? WHERE id=?", (time.time(), fid)); conn.commit()
 def add_ignore_rule(line):
     line = line.strip(); cut = line.find(" #"); key = (line[:cut] if cut >= 0 else line).strip()   # comment after the rule; plain split, no regex on user text
-    if os.path.exists(IGNORE_FILE) and any(re.split(r"(?:^|\s+)#", l.strip(), 1)[0].strip() == key for l in open(IGNORE_FILE)): return   # already there
+    if os.path.exists(IGNORE_FILE) and any(re.split(r"(?:^|\s+)#", l.strip(), maxsplit=1)[0].strip() == key for l in open(IGNORE_FILE)): return   # already there
     lead = "\n" if os.path.exists(IGNORE_FILE) and os.path.getsize(IGNORE_FILE) and open(IGNORE_FILE, "rb").read()[-1:] not in (b"\n", b"\r") else ""   # a file saved without a last newline: the rule must not glue onto its last line
     with open(IGNORE_FILE, "a") as f: f.write(lead + line.rstrip() + "\n")
 def ui_ignore(conn, body, actor):
@@ -2954,7 +3087,7 @@ def _probe(url, headers=None, timeout=8):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read(); ct = r.headers.get("Content-Type") or ""
         return json.loads(raw) if "json" in ct or raw[:1] in b"{[" else raw.decode("utf-8", "replace")
-SERVICE_NAMES = {"sonarr": "Sonarr", "radarr": "Radarr", "whisparr": "Whisparr", "sportarr": "Sportarr", "bazarr": "Bazarr", "plex": "Plex"}
+SERVICE_NAMES = {"sonarr": "Sonarr", "radarr": "Radarr", "whisparr": "Whisparr", "sportarr": "Sportarr", "bazarr": "Bazarr", "plex": "Plex", "prowlarr": "Prowlarr"}
 KEY_PLACE = {"plex": "Plex Web → open any item → ⋯ → Get info → View XML; the X-Plex-Token is at the end of that page's address.", "bazarr": "Bazarr → Settings → General → Security → API Key."}
 def plain_error(kind, e):
     """U15: turn an exception from talking to a service into (what happened, what to do), in plain words."""
@@ -2976,7 +3109,7 @@ def plain_error(kind, e):
     return f"Unexpected answer from {name}.", repr(e)[:120]
 def discover_services(extra=None):
     """U14 setup auto-discovery: look for Sonarr, Radarr, Whisparr, Bazarr and Plex on the Docker network and the LAN, and say whether a key was found in mounted config files."""
-    ports = {"sonarr": 8989, "radarr": 7878, "whisparr": 6969, "sportarr": 1867, "bazarr": 6767, "plex": 32400}
+    ports = {"sonarr": 8989, "radarr": 7878, "whisparr": 6969, "sportarr": 1867, "bazarr": 6767, "plex": 32400, "prowlarr": 9696}
     hosts = []
     if HOST_IP: hosts.append(HOST_IP)
     try:   # the container's default gateway is the Docker host on a bridge network
@@ -3010,7 +3143,7 @@ def discover_services(extra=None):
             st, body = fetch(f"{base}/ping")
             if '"status"' not in body.lower() and "ok" not in body.lower() and "pong" not in body.lower(): return None   # Sportarr answers "pong"
             st2, html = fetch(f"{base}/")
-            m = re.search(r"<title>\s*(Sonarr|Radarr|Whisparr|Sportarr)", html, re.I); found = (m.group(1).lower() if m else None)
+            m = re.search(r"<title>\s*(Sonarr|Radarr|Whisparr|Sportarr|Prowlarr)", html, re.I); found = (m.group(1).lower() if m else None)
             if found == "sonarr":   # #25: Sportarr is a Sonarr build; a copy whose page still says Sonarr names itself in its instance name (the key in that answer is never kept)
                 try:
                     _s, ij = fetch(f"{base}/initialize.json", "application/json")
@@ -3027,13 +3160,14 @@ def discover_services(extra=None):
     for kind, r in found.items():
         if kind in ARR_KINDS: key = bool(conn_value(f"{kind.upper()}_APIKEY")) or (os.path.exists(os.path.join(ARR_DIR, f"{kind}.xml")) and bool(read_key(os.path.join(ARR_DIR, f"{kind}.xml"))))
         elif kind == "bazarr": key = bool(bazarr_conf()[1])
+        elif kind == "prowlarr": key = bool(conn_value("PROWLARR_APIKEY")) or (os.path.exists(os.path.join(ARR_DIR, "prowlarr.xml")) and bool(read_key(os.path.join(ARR_DIR, "prowlarr.xml"))))
         else: key = bool(plex_token())
         out.append(dict(kind=kind, name=SERVICE_NAMES[kind], url=r["url"], key_found=bool(key)))
     return dict(found=out, scanned=len(cands), hosts=list(dict.fromkeys(hosts)))
 def test_connection(kind, url, key):
     """One real request to a service with the given address and key. Returns what a person needs to know: reachable?, version, root folders and whether this container can see them, and on failure what happened and what to do."""
     url = (url or "").rstrip("/"); out = {"kind": kind, "ok": False}
-    if not url: out["error"] = "No address yet."; out["fix"] = f"Type the address you open {SERVICE_NAMES.get(kind, kind)} at in your browser, for example http://192.168.1.10:{ {'sonarr': 8989, 'radarr': 7878, 'whisparr': 6969, 'bazarr': 6767, 'plex': 32400}[kind] if kind in SERVICE_NAMES else 80}."; return out
+    if not url: out["error"] = "No address yet."; out["fix"] = f"Type the address you open {SERVICE_NAMES.get(kind, kind)} at in your browser, for example http://192.168.1.10:{ {'sonarr': 8989, 'radarr': 7878, 'whisparr': 6969, 'bazarr': 6767, 'plex': 32400}.get(kind, 9696) if kind in SERVICE_NAMES else 80}."; return out
     try:
         if kind in ARR_KINDS:
             if not key: out["error"] = "No API key yet."; out["fix"] = f"Copy it from {KEY_PLACE.get(kind, SERVICE_NAMES[kind] + ' → Settings → General → Security → API Key.')}"; return out
@@ -3044,6 +3178,9 @@ def test_connection(kind, url, key):
             if not key: out["error"] = "No API key yet."; out["fix"] = f"Copy it from {KEY_PLACE['bazarr']}"; return out
             st = _probe(f"{url}/api/system/status", {"X-API-KEY": key}); d = st.get("data", st) if isinstance(st, dict) else {}
             out.update(ok=True, version=d.get("bazarr_version") or d.get("version"), name="Bazarr")
+        elif kind == "prowlarr":
+            if not key: out["error"] = "No API key yet."; out["fix"] = "Copy it from Prowlarr → Settings → General → Security → API Key."; return out
+            st = _probe(f"{url}/api/v1/system/status", {"X-Api-Key": key}); out.update(ok=True, version=st.get("version"), name="Prowlarr")
         elif kind == "plex":
             if not key: out["error"] = "No token yet."; out["fix"] = KEY_PLACE["plex"]; return out
             idn = _probe(f"{url}/identity?X-Plex-Token={key}", {"Accept": "application/json"}); mc = idn.get("MediaContainer", {}) if isinstance(idn, dict) else {}
@@ -3058,13 +3195,14 @@ def test_connection(kind, url, key):
 def ui_setup(conn):
     """What the setup page shows: per service where its details come from and whether it answers, which media folders are visible, and whether a first run happened."""
     apps = arr_apps(); bz_url, bz_key = bazarr_conf(); services = []
-    for kind in ARR_KINDS + ("bazarr", "plex"):
+    for kind in ARR_KINDS + ("bazarr", "plex", "prowlarr"):
         if kind == "bazarr": url, key = bz_url, bz_key
+        elif kind == "prowlarr": url, key = prowlarr_conf(); url = url or conn_value("PROWLARR_URL") or ""
         elif kind == "plex": url, key = PLEX_URL, plex_token()
         else: url, key = (apps.get(kind) or (None, None, None))[:2]
         src = "saved in the setup page" if SETTINGS.get(f"{kind.upper()}_URL") or SETTINGS.get(f"{kind.upper()}_APIKEY" if kind != "plex" else "PLEX_TOKEN") else ("container env" if E(f"{kind.upper()}_URL") or E(f"{kind.upper()}_APIKEY") or E("PLEX_TOKEN") else ("mounted config file" if key else "not configured"))
-        t = test_connection(kind, url, key) if key else {"kind": kind, "ok": False, "error": "not configured" if kind not in OPTIONAL_ARRS else "optional, not configured"}
-        t.update(url=url or "", has_key=bool(key), source=src, optional=kind in OPTIONAL_ARRS); services.append(t)
+        t = test_connection(kind, url, key) if key else {"kind": kind, "ok": False, "error": "not configured" if kind not in OPTIONAL_ARRS and kind != "prowlarr" else "optional, not configured"}
+        t.update(url=url or "", has_key=bool(key), source=src, optional=kind in OPTIONAL_ARRS or kind == "prowlarr"); services.append(t)
     runs = conn.execute("SELECT count(*) FROM run WHERE finished IS NOT NULL").fetchone()[0]
     required_ok = all(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr")) and any(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr"))
     roots = [r for x in services for r in x.get("roots", [])]
@@ -3417,7 +3555,10 @@ def ui_act(conn, body, actor):
         if body.get("action") in ACT_WORDS:   # a press that changes the file: Dedupearr must not move the same file meanwhile, and the other way round
             f = finding_row(conn, fid) if fid else None
             if f and f.get("path"): tok = lock_take(f["path"], ACT_WORDS[body["action"]])
+        why = fix_retired(conn, f).get(body.get("action")) if f else None
+        if why: return 409, {"error": why}   # #49: tried on this very file, and its check said the same afterwards (a group press, or a page loaded before)
         code, obj = _ui_act(conn, body, actor)
+        if code == 200 and f and not obj.get("already_gone") and not obj.get("queued"): fix_tried(conn, body.get("action"), f); conn.commit()
         if code == 200 and body.get("action") in CHANGED_WORDS and f and f.get("path") and not obj.get("already_gone") and not obj.get("queued"):
             note_changed(conn, f["path"], body["action"]); conn.commit()
         return code, obj
@@ -5015,6 +5156,9 @@ def ui_state(conn):
     aim = ai_made_map(conn)   # #53: the page offers 'Make AI subtitles' once, then 'again in pieces' once, then neither
     for f_ in latest.get("findings") or []:
         if f_.get("check") in SUB_CODES: f_["ai"] = aim.get(f_.get("title") or f_.get("label") or "", "")
+    retired_ = {p_ for (p_,) in conn.execute("SELECT path FROM fixtry WHERE after=before")}   # #49
+    for f_ in latest.get("findings") or []:
+        if f_.get("path") in retired_: f_["tried"] = fix_retired(conn, f_)
     latest["jobs"] = {"active": act, "recent": recent, "held": len(HELD), "quiet": (sorted(set(HELD.values())) or [""])[0]}; latest["whisper_live"] = whisper_live(); latest["whisper_engine"] = _WL.get("engine", {}); latest["tests"] = tests_status()
     latest["devices"] = {"available": {k: v[0] for k, v in DEVICE_PROFILES.items()}, "chosen": devices_chosen()}; latest["names"] = CHECK_NAMES; latest["switches"] = CHECK_SWITCH; latest["sev_names"] = SEV_NAMES; latest["auth"] = {"enabled": bool(auth_conf(conn)), "user": (auth_conf(conn) or {}).get("user"), "viewer": ((auth_conf(conn) or {}).get("viewer") or {}).get("user"), "local_no_login": local_no_login(conn), "local_no_login_env": LOCAL_NO_LOGIN_ENV in ("0", "1")}
     latest["sandbox"] = SANDBOX; latest["orphan_skip"] = orphan_skip_info(conn)
@@ -5268,12 +5412,13 @@ def about_info(fetch=False, refresh=False, conn=None):
     if cur and new and new > cur: msgs.append(dict(level="warn", text=f"A new version is available: {lr['tag']} (you run {APP_VERSION})", link=lr["url"]))
     for d in h.get("degraded") or []: msgs.append(dict(level="error", text=f"{d} could not be reached during the last run", link=""))
     if h.get("status") == "stale": msgs.append(dict(level="warn", text="The last audit is older than expected - the nightly run may not be happening", link=""))
-    if not (h.get("tests") or {}).get("ok", True): msgs.append(dict(level="warn", text="The built-in self-test did not pass last time (History tab)", link=""))
-    dm = ((h.get("tests") or {}).get("demo") or {}).get("demos") or {}
+    ts_ = tests_status(); bk_ = ts_.get("backup") or {}   # #44: each line reads the result it talks about (tests.ok is also False when only the public demo failed, and health_info() carries no demo results)
+    if not ts_["bots_ok"] or (bk_ and not bk_.get("ok")): msgs.append(dict(level="warn", text="The built-in self-test did not pass last time (History tab)", link=""))
+    dm = (ts_.get("demo") or {}).get("demos") or {}
     if dm:
         bad = {k: v for k, v in dm.items() if v.get("failed") or not v.get("total")}
         if bad: msgs.append(dict(level="warn", text="The public demo did not pass last night's check: " + "; ".join(f"{k} {v.get('passed', 0)}/{v.get('total', 0)} ({', '.join(v.get('failed') or [])[:160]})" for k, v in bad.items()) + " - visitors may be seeing a broken page (DNS, tunnel, proxy or the container)."))
-        else: msgs.append(dict(level="ok", text="Public demos checked through their public addresses at " + str(h["tests"]["demo"].get("ts", ""))[:16].replace("T", " ") + ": " + ", ".join(f"{k} {v['passed']}/{v['total']}" for k, v in dm.items()) + "."))
+        else: msgs.append(dict(level="ok", text="Public demos checked through their public addresses at " + str(ts_["demo"].get("ts", ""))[:16].replace("T", " ") + ": " + ", ".join(f"{k} {v['passed']}/{v['total']}" for k, v in dm.items()) + "."))
     if (h.get("tests") or {}).get("uibot_drift"): msgs.append(dict(level="warn", text=f"The nightly page check used a UI bot from another build ({h['tests']['uibot_drift']}) - pull both images together so the check matches this version", link=""))
     errs = errors_recent()
     if errs: msgs.append(dict(level="warn", text=f"{max(h.get('errors_24h', 0), len(errs))} error(s) in the last 24 hours - see Recent errors below", link=""))
@@ -5321,7 +5466,7 @@ def tests_status():
     hist = []
     try: hist = [json.loads(l) for l in open(os.path.join(REPORT_DIR, "selftest-history.jsonl")).read().splitlines()[-30:] if l.strip()]
     except Exception: pass
-    out["history"] = hist; out["ok"] = all(not v.get("failed") and v.get("total") for v in (out["selftest"], out["uibot"]) if v) or (not out["selftest"] and not out["uibot"])
+    out["history"] = hist; out["ok"] = out["bots_ok"] = all(not v.get("failed") and v.get("total") for v in (out["selftest"], out["uibot"]) if v) or (not out["selftest"] and not out["uibot"])
     br, pr_ = str((out["uibot"] or {}).get("revision") or ""), str((out["uibot"] or {}).get("page_revision") or APP_REVISION or "")   # Q27: the bot and the page it tested must be the same build
     out["uibot_drift"] = f"bot build {br[:7]} checked page build {pr_[:7]}" if br and pr_ and br[:7] != pr_[:7] else ""
     try: out["demo"] = json.load(open(os.path.join(REPORT_DIR, "demo-canary.json")))   # Q40: the public demos, checked nightly through their public addresses
@@ -5612,11 +5757,11 @@ class Handler(SimpleHTTPRequestHandler):
                     except ValueError as e: code, obj = 400, {"error": str(e)}
             elif p == "/api/test_connection":
                 from urllib.parse import urlparse as _up
-                known = {_up(u).netloc for u in [conn_value(f"{k}_URL") or "" for k in ("SONARR", "RADARR", "WHISPARR", "BAZARR")] + [PLEX_URL or ""] if u}
+                known = {_up(u).netloc for u in [conn_value(f"{k}_URL") or "" for k in ("SONARR", "RADARR", "WHISPARR", "BAZARR", "PROWLARR")] + [PLEX_URL or ""] if u}
                 k_ = str(body.get("kind") or ""); key_ = body.get("key") or ""
                 if SANDBOX and _up(str(body.get("url") or "")).netloc not in known: code, obj = 403, SANDBOX_NOTE   # the playground tests only its own fake hosts
                 else:
-                    if str(key_).startswith("••••") or not key_: key_ = conn_value(f"{k_.upper()}_APIKEY" if k_ != "plex" else "PLEX_TOKEN") or ((arr_apps().get(k_) or (None, None))[1] if k_ in ARR_KINDS else bazarr_conf()[1] if k_ == "bazarr" else plex_token())
+                    if str(key_).startswith("••••") or not key_: key_ = conn_value(f"{k_.upper()}_APIKEY" if k_ != "plex" else "PLEX_TOKEN") or ((arr_apps().get(k_) or (None, None))[1] if k_ in ARR_KINDS else bazarr_conf()[1] if k_ == "bazarr" else prowlarr_conf()[1] if k_ == "prowlarr" else plex_token())
                     code, obj = 200, test_connection(k_, body.get("url") or "", key_)
             elif p == "/api/archive":
                 try: code, obj = ui_archive(conn, body, actor)

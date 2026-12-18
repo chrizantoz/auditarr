@@ -2773,12 +2773,12 @@
 "original_exists": false
 },
 {
-"dest": "/data/media/.media-audit-trash/regrab/2026-11-10/media/movies/Show 528 (2012) {tmdb-49051}/Show 528 (2012) {tmdb-49051} - {edition-Extended Edition} [Bluray-1080p][DTS 5.1][x264]-DON.mkv",
+"dest": "/data/media/.media-audit-trash/regrab/2026-11-10/media/movies/Show 528 (2012) {tmdb-99002}/Show 528 (2012) {tmdb-99002} - {edition-Extended Edition} [Bluray-1080p][DTS 5.1][x264]-DON.mkv",
 "kind": "regrab",
 "day": "2026-11-10",
-"name": "Show 528 (2012) {tmdb-49051} - {edition-Extended Edition} [Bluray-1080p][DTS 5.1][x264]-DON.mkv",
+"name": "Show 528 (2012) {tmdb-99002} - {edition-Extended Edition} [Bluray-1080p][DTS 5.1][x264]-DON.mkv",
 "size": 18766119638,
-"original": "/data/media/movies/Show 528 (2012) {tmdb-49051}/Show 528 (2012) {tmdb-49051} - {edition-Extended Edition} [Bluray-1080p][DTS 5.1][x264]-DON.mkv",
+"original": "/data/media/movies/Show 528 (2012) {tmdb-99002}/Show 528 (2012) {tmdb-99002} - {edition-Extended Edition} [Bluray-1080p][DTS 5.1][x264]-DON.mkv",
 "why": "ui regrab HI10P by lan:10.0.0.1",
 "quarantined": "2026-11-10T13:16:37",
 "purge_on": "2026-11-24",
@@ -2857,12 +2857,12 @@
 "original_exists": false
 },
 {
-"dest": "/data/media/.media-audit-trash/regrab/2026-11-10/media/movies/Show 1005 (2016) {tmdb-269149}/Show 1005 (2016) {tmdb-269149} - [Bluray-1080p][AC3 5.1][x264]-DON.mkv",
+"dest": "/data/media/.media-audit-trash/regrab/2026-11-10/media/movies/Show 1005 (2016) {tmdb-990004}/Show 1005 (2016) {tmdb-990004} - [Bluray-1080p][AC3 5.1][x264]-DON.mkv",
 "kind": "regrab",
 "day": "2026-11-10",
-"name": "Show 1005 (2016) {tmdb-269149} - [Bluray-1080p][AC3 5.1][x264]-DON.mkv",
+"name": "Show 1005 (2016) {tmdb-990004} - [Bluray-1080p][AC3 5.1][x264]-DON.mkv",
 "size": 8366320005,
-"original": "/data/media/movies/Show 1005 (2016) {tmdb-269149}/Show 1005 (2016) {tmdb-269149} - [Bluray-1080p][AC3 5.1][x264]-DON.mkv",
+"original": "/data/media/movies/Show 1005 (2016) {tmdb-990004}/Show 1005 (2016) {tmdb-990004} - [Bluray-1080p][AC3 5.1][x264]-DON.mkv",
 "why": "ui regrab HI10P by lan:10.0.0.1",
 "quarantined": "2026-11-10T13:16:49",
 "purge_on": "2026-11-24",

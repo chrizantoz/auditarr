@@ -159,5 +159,55 @@ code, obj = audit.ui_act(conn, {"id": "stuck4", "action": "unqueue"}, "test")
 check("a row that does not name its download is refused, nothing sent", code == 400, (code, obj))
 src = open(os.path.join(ROOT, "audit.py")).read()
 check("nothing in Auditarr ever asks an app to delete from the download client or to blocklist", "removeFromClient=true" not in src and "blocklist=true" not in src)
+# ---- #134: Prowlarr's own view of its indexers. An arr lists a failing indexer only while it is backed off, so a night can fall between two
+# back-offs; Prowlarr is asked too (read-only), and an indexer whose most recent search failed counts although nothing is backed off right now.
+PR = audit.prowlarr_rows; t0 = now
+ixs = [dict(id=1, name="Alpha Indexer", enable=True, protocol="torrent"), dict(id=2, name="Beta Indexer", enable=True, protocol="usenet"), dict(id=3, name="Off Indexer", enable=False)]
+hev = lambda i, h, ok, kind="indexerQuery": dict(indexerId=i, date=iso(h / 24), successful=ok, eventType=kind)
+r_ = PR(ixs, [dict(indexerId=1, disabledTill=iso(-0.2), mostRecentFailure=iso(0.1), initialFailure=iso(2.2)), dict(indexerId=3, disabledTill=iso(-0.2), initialFailure=iso(2))], [], t0)
+check("#134: an indexer Prowlarr has backed off is one row named after it, with why and since when; a switched-off one is not",
+      [(x[1], x[2], x[3]) for x in r_] == [("INDEXER_DOWN", "medium", "Alpha Indexer")] and "stopped using it until" in r_[0][5] and "failing since" in r_[0][5] and "(2 days)" in r_[0][5], r_)
+check("#134: a back-off that already ended, with no failed search since, is no row", PR(ixs, [dict(indexerId=1, disabledTill=iso(0.1), initialFailure=iso(2))], [], t0) == [])
+r_ = PR(ixs, [], [hev(2, 20, True), hev(2, 6, False), hev(2, 3, False, "indexerRss"), hev(1, 9, False), hev(1, 2, True), hev(1, 1, False, "releaseGrabbed")], t0)
+check("#134: the missed night: not backed off, but the most recent search failed after the last one that worked -> a row, since the first failure after that success",
+      [x[3] for x in r_] == ["Beta Indexer"] and "its last 2 searches failed" in r_[0][5] and "(6 hours)" in r_[0][5], r_)
+check("#134: a failure followed by a success is no row, and one failed grab is about a release, not the indexer", not any(x[3] == "Alpha Indexer" for x in r_), r_)
+check("#134: no success at all in the window says so", "no success in the last 24 hours" in PR(ixs, [], [hev(2, 6, False)], t0)[0][5])
+check("#134: an indexer an arr's own warning already names gives no second row", PR(ixs, [], [hev(2, 6, False)], t0, {"beta indexer"}) == []
+      and audit.arr_named_indexers([dict(source="IndexerLongTermStatusCheck", message="Indexers unavailable due to failures for more than 6 hours: Beta Indexer (Prowlarr), Other One"), dict(source="UpdateCheck", message="x: Alpha Indexer")]) == {"beta indexer", "other one"})
+check("#134: answers of the wrong shape make no row and no crash", PR([None, 3, {"name": "x"}], [None, "x"], [None, {"indexerId": 1}, {"date": "nonsense", "indexerId": 1}], t0) == [] and PR(None, None, None, t0) == [])
+check("#134: the plain sentence names Prowlarr, how long, and what to do; no code words", (lambda s_: "Prowlarr" in s_ and "6 hours" in s_ and "Test" in s_ and "_" not in s_ and "ProwlarrIndexer" not in s_)(audit.plain_sentence("INDEXER_DOWN", "medium", "Beta Indexer", r_[0][5], "prowlarr")), audit.plain_sentence("INDEXER_DOWN", "medium", "Beta Indexer", r_[0][5], "prowlarr"))
+# the fake stack: Sonarr warns about 'Test Indexer' (stuck_world); Prowlarr is not set up yet
+mock_stack.prowlarr_world(W); asked_p = []; real_answers = audit.prowlarr_answers
+audit.prowlarr_answers = lambda *a: (asked_p.append(a[0]), real_answers(*a))[1]
+before = night()
+check("#134: without Prowlarr set up nothing changes: the same rows as before, and Prowlarr is never asked", not asked_p and [r[0] for r in before] == ["sonarr"] and audit.prowlarr_conf() == ("", None), (asked_p, before))
+os.environ.update(PROWLARR_URL=f"{M}/prowlarr", PROWLARR_APIKEY="test"); srv.calls.clear()
+rows_p = night(); by_app = {}
+for r in rows_p: by_app.setdefault(r[0], []).append(r[3])
+check("#134: with Prowlarr set up, its backed-off indexer and its missed-night indexer are rows with the app shown as Prowlarr", sorted(by_app.get("prowlarr", [])) == ["Backed Off Indexer", "Gap Indexer"], by_app)
+check("#134: the indexer Sonarr and Prowlarr both report is one row (Sonarr's), not two", by_app.get("sonarr") == ["Sonarr indexers"] and sum("Test Indexer" in r[4] or r[3] == "Test Indexer" for r in rows_p) == 1, rows_p)
+check("#134: Prowlarr was only read: no write was sent to it", asked_p and not [c for c in srv.calls if c["app"] == "prowlarr"], srv.calls)
+lk = dict(((a, f), ar) for a, f, p, ar in conn.execute("SELECT app, fid, plex, arr FROM links"))
+check("#134: each Prowlarr row links to Prowlarr", all(lk.get((r[0], r[1])) == f"{M}/prowlarr" for r in rows_p if r[0] == "prowlarr"), [lk.get((r[0], r[1])) for r in rows_p])
+W["health"]["sonarr"] = []; alone = night()
+check("#134: once Sonarr stops warning, that indexer is Prowlarr's row", sorted(r[3] for r in alone) == ["Backed Off Indexer", "Gap Indexer", "Test Indexer"] and {r[0] for r in alone} == {"prowlarr"}, alone)
+gap = next(r for r in alone if r[3] == "Gap Indexer"); gid = fid_hash("prowlarr", gap[1], "INDEXER_DOWN"); plant("prowlarr", gap[1], "INDEXER_DOWN", gap[3], gap[4], gid)
+code, obj = audit.ui_ignore(conn, {"id": gid}, "test")
+check("#134: Ignore on one Prowlarr row hides that indexer the next night and no other", code == 200 and sorted(r[3] for r in night()) == ["Backed Off Indexer", "Test Indexer"], (code, obj, night()))
+asked_p.clear(); audit.ui_settings_post(conn, {"set": {"INDEXER_CHECK": "off"}}, "test"); got_off = []; a_off = audit.stuck_pass(conn, apps, lambda *a: got_off.append(a))
+check("#134: with the indexer check switched off Prowlarr is not asked and makes no row; rows from before may close", not asked_p and not [a for a in got_off if a[2] == "INDEXER_DOWN"] and ("prowlarr", "health") in a_off, (asked_p, got_off))
+audit.ui_settings_post(conn, {"reset": ["INDEXER_CHECK"]}, "test")
+W["down"] = ["prowlarr"]; got_dn = []; a_dn = audit.stuck_pass(conn, apps, lambda *a: got_dn.append(a)); W["down"] = []
+check("#134: a Prowlarr that does not answer costs nothing else: the apps are still asked, its own rows are kept open (not asked), and it shows as unreachable",
+      ("prowlarr", "health") not in a_dn and ("radarr", "queue") in a_dn and not [a for a in got_dn if a[0] == "prowlarr"] and "prowlarr" in audit.degraded(), (a_dn, audit.degraded()))
+audit.stuck_pass(conn, apps, lambda *a: None); check("…and it counts as reachable again on the next answer", "prowlarr" not in audit.degraded(), audit.degraded())
+su = {x["kind"]: x for x in audit.ui_setup(conn)["services"]}.get("prowlarr") or {}
+check("#134: Setup shows Prowlarr as an optional app, connected, with its version", su.get("ok") and su.get("optional") and su.get("version") and su.get("url") == f"{M}/prowlarr" and su.get("has_key"), su)
+tc = audit.test_connection("prowlarr", f"{M}/prowlarr", "wrong")
+check("#134: Test with a wrong key says the key was rejected, in plain words", not tc["ok"] and "Prowlarr rejected the key" in tc.get("error", ""), tc)
+os.environ.update(DISCOVER_EXTRA=f"{M}/prowlarr"); audit_E = audit.E("DISCOVER_EXTRA"); found = {x["kind"]: x for x in audit.discover_services()["found"]} if audit_E else {}
+check("#134: Find my apps finds Prowlarr", found.get("prowlarr", {}).get("url") == f"{M}/prowlarr" and found["prowlarr"]["name"] == "Prowlarr" and found["prowlarr"]["key_found"], found)
+os.environ.update(PROWLARR_URL="", PROWLARR_APIKEY="", DISCOVER_EXTRA=""); audit.prowlarr_answers = real_answers
 srv.shutdown()
 bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed"); sys.exit(1 if bad else 0)

@@ -35,6 +35,7 @@ A one-person project that moves other people's files has to be paranoid. This is
 | shared lock | while Auditarr or Dedupearr changes a file, the other leaves it alone; the marker format is a contract, checked here and by Dedupearr's own tests | `tests/lock.py` |
 | quiet hours | AI subtitles and speech checks wait inside `QUIET_HOURS` and while Plex is playing; a press on the page, a retry and subtitles for what someone is watching never wait; a held job runs by itself once the reason is gone | `tests/quiet_hours.py` |
 | content check budget | a speech-to-text engine that never answers and an ffmpeg that hangs: the check ends within its budget, leaves nothing behind and says it took too long; a job that waits is shown as waiting, never as running | `tests/verify_budget.py` |
+| status sentences | every status line on Today and About is in a table with the field it is derived from; each field is put in its other state and the line must show there and nowhere else, a new line in `audit.py` without a row fails, and the page's two all-clear sentences cannot show while something they speak about is wrong | `tests/status_sentences.py` |
 | content check once per file | a file's content check runs once: every audit after that puts the verdict back on the row, the night does not queue it again and Tonight's plan agrees; a changed file is checked again, and a check that ran out of time waits 1, 3, then 7 days | `tests/verify_once.py` |
 | deploy script | `rollback` finds the previous image, and `update` promotes the image that passed staging even when `:latest` moved meanwhile; both run the script's own lines against a fake docker | `tests/deploy_rollback.py`, `tests/deploy_promote.py` |
 | detector fuzzing | thousands of random but plausible ffprobe results and arr records: no exception, only known check codes and severities, a plain sentence for every finding; one fixed seed and a new one every run | `tests/fuzz_detectors.py` |
@@ -52,6 +53,7 @@ Also on every push:
 - `uibot/lint_checks.py`: a bot check that compares a count with a fixed number fails CI unless the line says `// fixed:` and why; the `tidy` fixture (a clean library) runs the full check suite so nothing assumes mess.
 - `tests/hardsub.py`: painted-subtitle detection on synthetic clips (lettering, nothing, a corner logo), verdict, cache and budget.
 - `tests/fix_during_run.py`: a finding resolved while an audit runs stays resolved when the audit writes back (the self-test false alarm of 2026-11-11).
+- `tests/fix_tries.py`: a fix button whose own check says the same afterwards is retired for that file only, the row says when it was tried and what to try next, and a changed file brings the button back (#49, the lesson of #48).
 - `tests/sandbox_mode.py`: the playground locks (connections, hooks, update, passwords refused; Test only for the fake hosts; per-visitor write budget; the page is told it is a playground).
 - `tests/lang_rule.py`: the default-track rule under both audio choices, other languages than English, and the per-title tag.
 - `tests/settings_types.py`: every setting saved as text (as the UI does) must not break a planner, selector or summary; numeric settings may only be read through int()/float().
@@ -59,6 +61,7 @@ Also on every push:
 - `tests/shapes/` + `tests/shapes_check.py`: sanitised real answers (recorded with `scripts/record_shapes.py` inside a running container: `docker exec -i auditarr python3 - /config/shapes < scripts/record_shapes.py`, then copied into the repo). The fake arr objects are laid over these samples, so CI sees real field sets; the test fails if a recording carries an address, host, name or key, or if the fake loses a real field.
 - `tests/subsync.py`: subtitle timing maths (cue parsing, offset estimate, verdict, file shift, which subtitle gets checked); the stack test runs a fake Whisper and a 3 s-late subtitle file through detection and Re-time.
 - `tests/errors_log.py`: a crash inside a job keeps its traceback (errors.log, About → Recent errors, health count); the stack test fails if errors.log is not empty at the end.
+- `tests/probe_lock.py`: while the audit reads files with ffprobe, the rest of the app can still write to the database; what was read before a stop is kept.
 - `tests/log_kinds.py`: every run counts its own error and warning lines by kind (the same error on 40 files is one kind); About lists last night's kinds with the new ones marked, the morning message gets one line only for a new kind, and a crash inside the counting never reaches the run.
 - `tests/watch_priority.py`: what someone is watching in Plex gets its subtitles first (Bazarr now, AI later, both at the head of the queue).
 

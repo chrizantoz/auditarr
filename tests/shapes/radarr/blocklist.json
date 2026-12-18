@@ -89,9 +89,9 @@
      "folderName": "/data/movies/Movie 35 (2026)",
      "runtime": 127,
      "cleanTitle": "matchboxmovie",
-     "imdbId": "tt28498219",
-     "tmdbId": 1148365,
-     "titleSlug": "1148365",
+     "imdbId": "tt99000003",
+     "tmdbId": 9900002,
+     "titleSlug": "9900002",
      "certification": "PG-13",
      "genres": [
       "Action",
@@ -212,9 +212,9 @@
      "folderName": "/data/movies/Movie 36 (2012)",
      "runtime": 169,
      "cleanTitle": "cleanTitle 3",
-     "imdbId": "tt0903624",
-     "tmdbId": 49051,
-     "titleSlug": "49051",
+     "imdbId": "tt9900001",
+     "tmdbId": 99002,
+     "titleSlug": "99002",
      "certification": "PG-13",
      "genres": [
       "Adventure",
@@ -266,7 +266,7 @@
      },
      "collection": {
       "title": "title 33",
-      "tmdbId": 121938
+      "tmdbId": 990001
      },
      "popularity": 18.7274,
      "lastSearchTime": "2026-11-10T23:49:27Z",
@@ -354,9 +354,9 @@
      "folderName": "/data/movies/Movie 36 (2012)",
      "runtime": 169,
      "cleanTitle": "cleanTitle 3",
-     "imdbId": "tt0903624",
-     "tmdbId": 49051,
-     "titleSlug": "49051",
+     "imdbId": "tt9900001",
+     "tmdbId": 99002,
+     "titleSlug": "99002",
      "certification": "PG-13",
      "genres": [
       "Adventure",
@@ -408,7 +408,7 @@
      },
      "collection": {
       "title": "title 33",
-      "tmdbId": 121938
+      "tmdbId": 990001
      },
      "popularity": 18.7274,
      "lastSearchTime": "2026-11-10T23:49:27Z",

@@ -408,7 +408,28 @@ _NAME_MAP = {"REMEDIATE_MIN_AGE_HOURS": "REMEDIATE_MIN_AGE_H", "REMEDIATE_FILE_M
 SETTINGS = {}   # UI-saved overrides (kv 'settings')
 OVR = {}        # per-run overrides, set by /run?KEY=VAL, cleared after the run
 CHECK_SWITCH = {"INDEXER_DOWN": "INDEXER_CHECK"}   # H5: checks about an app, not a title -> the setting that switches them off. 'Ignore everywhere' turns that setting off (shown on Settings, one click to undo)
+NUMBER_RANGE = {"STALE_HOURS": (1, 87600), "AUTO_ACCEPTLANG_MIN_FILES": (1, 100000)}   # QA r4 M7: the settings whose lowest/highest value is not the one their name gives (number_range)
+def number_range(name):
+    """M7: (lowest, highest) value of a number setting. Days up to ten years, hours the same, minutes up to a week, counts up to 100000; never below 0."""
+    return NUMBER_RANGE.get(name) or ((0, 3650) if "DAYS" in name else (0, 87600) if "HOURS" in name else (0, 10080) if "MINUTES" in name else (0, 100000))
+_NUMBER_SAID = set()
+def usable_number(name, raw):
+    """M7: a number setting as it is used. A value outside its range (saved by an older build, typed into the container's settings, or sent with /run)
+    must not stop the nightly audit: it is pulled to the nearest end of the range - or, when it is no number at all (nan, text), to the container's value or the default -
+    and the log says so once, in one line."""
+    kind, default = SETTABLE[name][:2]; lo, hi = number_range(name); txt = str(raw).strip()
+    def num(t):
+        try: return int(t) if kind == "int" else float(t)
+        except (ValueError, OverflowError, TypeError): return None
+    n = num(txt); env = (E(name) or "").strip()
+    if n is not None and lo <= n <= hi: return txt
+    use = (env if num(env) is not None and lo <= num(env) <= hi else default) if n is None or n != n else str(lo if n < lo else hi)
+    if (name, txt) not in _NUMBER_SAID: _NUMBER_SAID.add((name, txt)); log(f"setting {name}: the saved value {txt[:40]!r} cannot be used (it must be between {lo} and {hi}) - using {use} until it is changed in Settings")
+    return use
 def setting(name):
+    """Effective string value of a settable knob; a number setting always within its range (M7)."""
+    v = saved_setting(name); return usable_number(name, v) if SETTABLE[name][0] in ("int", "num") else v
+def saved_setting(name):
     """Effective raw string value of a settable knob."""
     if name in OVR: return str(OVR[name])
     if name in CHECK_SWITCH.values() and name in ignore_switched_off(): return "off"   # H5: an earlier 'Ignore everywhere' line in ignore.txt is that check's setting being off, until Settings turns it on
@@ -419,11 +440,14 @@ def validate_setting(name, value):
     if kind == "mode" and value not in ("off", "dryrun", "on"): raise ValueError(f"{name}: must be off, dryrun or on")
     if kind == "onoff" and value not in ("off", "on"): raise ValueError(f"{name}: must be on or off")
     if kind == "sev" and value not in SEV_RANK: raise ValueError(f"{name}: must be low, medium, high or critical")
-    if kind == "int":
-        if not re.fullmatch(r"\d+", value): raise ValueError(f"{name}: must be a whole number")
-    if kind == "num":
-        try: float(value)
-        except ValueError: raise ValueError(f"{name}: must be a number")
+    if kind in ("int", "num"):   # QA r4 M7: a number has a lowest and a highest value; nan and inf are no numbers here
+        if kind == "int" and not re.fullmatch(r"-?\d+", value): raise ValueError(f"{name}: must be a whole number")
+        try: n = int(value) if kind == "int" else float(value)
+        except ValueError: n = None
+        if kind == "num" and n is None: raise ValueError(f"{name}: must be a number")
+        lo, hi = number_range(name)
+        if n is None or not lo <= n <= hi: raise ValueError(f"{name}: must be between {lo} and {hi}")   # n None: more digits than a number can have; nan compares false
+        if kind == "int": value = str(n)
     if kind == "csv": value = ",".join(p.strip() for p in value.split(",") if p.strip()) or SETTABLE[name][1]
     if name == "HOOK_URL":
         value = value.rstrip("/")

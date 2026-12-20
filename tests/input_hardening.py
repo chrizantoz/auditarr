@@ -112,5 +112,37 @@ check("M3: no traceback in the log for any of them, one plain line each", "Trace
 code, ans = post("/api/act", {"id": row, "action": "search"})
 check("M3: when Sonarr is back the same press works", code == 200, (code, ans))
 
+# ---- M7: number settings have a lowest and a highest value
+def save(name, value): return post("/api/settings", {"set": {name: value}})
+bad = []
+for name, value, want in (("TRASH_DAYS", "100000000", "TRASH_DAYS: must be between 0 and 3650"), ("TRASH_DAYS", "9" * 30, "TRASH_DAYS: must be between 0 and 3650"), ("TRASH_DAYS", "9" * 5000, "TRASH_DAYS: must be between 0 and 3650"),
+                          ("TRASH_DAYS", "-1", "TRASH_DAYS: must be between 0 and 3650"), ("TRASH_DAYS", "abc", "TRASH_DAYS: must be a whole number"), ("TRASH_DAYS", "3.5", "TRASH_DAYS: must be a whole number"),
+                          ("STUCK_DOWNLOAD_DAYS", "nan", "STUCK_DOWNLOAD_DAYS: must be between 0 and 3650"), ("STUCK_DOWNLOAD_DAYS", "inf", "STUCK_DOWNLOAD_DAYS: must be between 0 and 3650"),
+                          ("STUCK_DOWNLOAD_DAYS", "-inf", "STUCK_DOWNLOAD_DAYS: must be between 0 and 3650"), ("STUCK_DOWNLOAD_DAYS", "1e999", "STUCK_DOWNLOAD_DAYS: must be between 0 and 3650"),
+                          ("STUCK_DOWNLOAD_DAYS", "-1", "STUCK_DOWNLOAD_DAYS: must be between 0 and 3650"), ("STUCK_IMPORT_HOURS", "-0.5", "STUCK_IMPORT_HOURS: must be between 0 and 87600"),
+                          ("STUCK_IMPORT_HOURS", "soon", "STUCK_IMPORT_HOURS: must be a number"), ("STALE_HOURS", "0", "STALE_HOURS: must be between 1 and 87600"), ("AUTO_VERIFY_MAX", "100001", "AUTO_VERIFY_MAX: must be between 0 and 100000"),
+                          ("WATCH_PRIORITY_MINUTES", "10081", "WATCH_PRIORITY_MINUTES: must be between 0 and 10080"), ("MISSING_MIN_DAYS", -5, "MISSING_MIN_DAYS: must be between 0 and 3650")):
+    code, ans = save(name, value)
+    if code != 400 or ans.get("error") != want: bad.append((name, str(value)[:30], code, ans))
+check("M7: a number setting outside its range, or nan/inf, is refused with 'must be between X and Y'", not bad, bad[:4])
+check("M7: nothing of that was saved", audit.SETTINGS == {} and not db_rows("SELECT 1 FROM kv WHERE k='settings' AND v != '{}'"), (audit.SETTINGS, db_rows("SELECT v FROM kv WHERE k='settings'")))
+ok_ = [save("TRASH_DAYS", "3650"), save("TRASH_DAYS", "0"), save("STUCK_DOWNLOAD_DAYS", "2.5"), save("STUCK_DOWNLOAD_DAYS", 0), save("TRASH_DAYS", "007"), save("AUTO_VERIFY_MAX", 12)]
+check("M7: both ends of the range and ordinary values are saved (007 as 7)", all(c == 200 for c, _ in ok_) and audit.SETTINGS.get("TRASH_DAYS") == "7" and audit.TRASH_DAYS == 7 and audit.AUTO_VERIFY_MAX == 12, (ok_, audit.SETTINGS))
+# a bad value that is already in the database (saved by an older build): the night still runs
+c = audit.db(); c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('settings', ?)", (json.dumps({"TRASH_DAYS": "100000000", "TRASH_DAYS_ARCHIVE": "9" * 30, "STUCK_DOWNLOAD_DAYS": "nan", "STUCK_IMPORT_HOURS": "-1", "REGRAB_WAIT_DAYS": "inf", "MISSING_MIN_DAYS": "many"}),)); c.commit(); c.close()
+runs0 = len(db_rows("SELECT 1 FROM run WHERE finished IS NOT NULL")); out = io.StringIO(); err = io.StringIO(); failed = None
+with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    try: audit.run_once(); audit.run_once()
+    except Exception as e: failed = repr(e)
+said = (out.getvalue() + err.getvalue()).splitlines()
+check("M7: with such values already saved, the nightly audit still runs to its end (twice)", failed is None and len(db_rows("SELECT 1 FROM run WHERE finished IS NOT NULL")) == runs0 + 2, (failed, said[-3:]))
+check("M7: each is used as the nearest end of its range, or - when it is no number - as the container's own value (here 0 and 7)", (audit.TRASH_DAYS, audit.TRASH_DAYS_ARCHIVE, audit.setting("STUCK_DOWNLOAD_DAYS"), audit.setting("STUCK_IMPORT_HOURS"), audit.REGRAB_WAIT_DAYS, audit.setting("MISSING_MIN_DAYS"))
+      == (3650, 3650, "0", "0", 3650.0, "7"), (audit.TRASH_DAYS, audit.TRASH_DAYS_ARCHIVE, audit.setting("STUCK_DOWNLOAD_DAYS"), audit.setting("STUCK_IMPORT_HOURS"), audit.REGRAB_WAIT_DAYS, audit.setting("MISSING_MIN_DAYS")))
+lines = [l for l in said if "setting TRASH_DAYS:" in l]
+check("M7: the log says so once per setting, in one plain line", len(lines) == 1 and lines[0].endswith("setting TRASH_DAYS: the saved value '100000000' cannot be used (it must be between 0 and 3650) - using 3650 until it is changed in Settings")
+      and len([l for l in said if "setting STUCK_DOWNLOAD_DAYS:" in l]) == 1 and "Traceback" not in "".join(said), lines or said[:5])
+code, ans = post("/api/settings", {"reset": "all"})
+check("M7: 'reset all' clears them", code == 200 and audit.SETTINGS == {} and audit.TRASH_DAYS == 14, (code, ans))
+
 web.shutdown(); srv.shutdown(); shutil.rmtree(T, ignore_errors=True)
 bad = results.count(False); print(f"\n{len(results) - bad}/{len(results)} passed"); sys.exit(1 if bad else 0)

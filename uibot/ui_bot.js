@@ -256,12 +256,13 @@ async function edgeChecks(S) {
 }
 // U11 the guided first visit. Every other check in this file runs on a page that has seen the tour already (the storage line above); this persona opens fresh pages of its own:
 // a first open, the walk through the steps pointing at real elements, Skip on every step, never again on the next load, Show the tour again, Escape, and the cases where it must stay away.
-async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false, slow = 0, full = false } = {}) {   // slow: the state answers that late; full: about/hooks/setup answered from the fixtures too
-  const errs = []; const vc2 = new VirtualConsole(); vc2.on("jsdomError", e => errs.push(String(e.message || e))); vc2.on("error", m => errs.push(String(m)));
+async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false, slow = 0, full = false, setup = null } = {}) {   // slow: the state answers that late; full: about/hooks/setup answered from the fixtures too
+  const errs = [], sent = []; const vc2 = new VirtualConsole(); vc2.on("jsdomError", e => errs.push(String(e.message || e))); vc2.on("error", m => errs.push(String(m)));
   const dm = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true, url: "http://auditarr.test/" + hash, virtualConsole: vc2, beforeParse(pw) {
     pw.fetch = async (url, opts) => {
       const u = String(url); const body = (t) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(t), text: async () => t });
-      if (opts && opts.method === "POST") return body("{}");
+      if (opts && opts.method === "POST") { sent.push({ url: u, body: opts.body }); return body(u.includes("api/tryone") ? JSON.stringify({ ok: true, title: "Harbour Lights", files: 18 }) : "{}"); }
+      if (setup && u.includes("api/setup")) return body(JSON.stringify(setup));   // a world that brings its own Setup answer
       if (u.includes("api/state")) { if (slow) await sleep(slow); return body(state); } if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
       for (const n of full ? ["about", "hooks", "setup"] : []) if (u.includes("api/" + n)) return body(fixture(n));
       if (u.includes("api/setup")) return body(JSON.stringify({ services: [], first_run_done: true, runs: 1, complete: true, roots: [] }));
@@ -274,8 +275,45 @@ async function openPage({ state = data.state, seen = null, storage = true, hash 
   } });
   const pw = dm.window, pd = pw.document; for (let i = 0; i < 100 && !pd.querySelector("#f-count").textContent; i++) await sleep(50);   // a 2,000-row world takes a moment to draw
   await sleep(250);
-  return { w: pw, d: pd, q: sel => pd.querySelector(sel), errs, on: () => !!pd.querySelector("#tour"), step: () => (pd.querySelector("#tour") || { dataset: {} }).dataset.step || "", n: () => (pd.querySelector("#tour-n") || {}).textContent || "",
+  return { w: pw, d: pd, q: sel => pd.querySelector(sel), errs, sent, on: () => !!pd.querySelector("#tour"), step: () => (pd.querySelector("#tour") || { dataset: {} }).dataset.step || "", n: () => (pd.querySelector("#tour-n") || {}).textContent || "",
     press: async sel => { pd.querySelector(sel).click(); await sleep(40); }, stored: () => { try { return pw.localStorage.getItem("auditarr.tour"); } catch (e) { return null; } }, close: () => pw.close() };
+}
+async function tryOnePersona() {   // #19: one show before the whole library, and progress in words on the first page
+  const world = f => { const o = JSON.parse(data.state); f(o); return JSON.stringify(o); };
+  const idle = { phase: "idle", detail: "", done: 0, total: 0, recent: [], actions: [], say: "", trial: null };
+  const ahead = o => { o.setup = { arrs: ["sonarr"], bazarr: false, plex: false, first_run_done: false, degraded: [] }; o.progress = idle; };   // connected, the first audit not started yet
+  const setupAhead = { services: [], first_run_done: false, runs: 0, complete: true, roots: [], trial: null };
+  const txt = (p, sel) => (p.q(sel) || { textContent: "" }).textContent;
+  let p = await openPage({ hash: "#setup", state: world(ahead), setup: setupAhead }); await sleep(200);
+  check("try one show: Setup offers it under the first-audit button, with a box for the title and how long it takes", !!p.q("#tryone") && !p.q("#tryone").disabled && !!p.q("#tryone-show") && !!p.q("#runnow2") && /Try it on one show first/.test(txt(p, "#setup")) && /about two minutes/.test(txt(p, "#setup")) && /Nothing in your library is changed/.test(txt(p, "#setup")), txt(p, "#setup").slice(-300));
+  check("try one show: the 'no audit yet' banner mentions it too", /Try it on one show first/.test(txt(p, "#setup-banner")), txt(p, "#setup-banner").slice(0, 200));
+  check("try one show: nothing is shown as running before it is pressed", p.q("#today-run").classList.contains("hidden") && txt(p, "#today-run") === "");
+  if (p.q("#tryone-show")) p.q("#tryone-show").value = "  Harbour Lights "; if (p.q("#tryone")) { p.q("#tryone").focus(); await p.press("#tryone"); } await sleep(200);
+  const went = p.sent.find(x => x.url.includes("api/tryone")); let wb = null; try { wb = JSON.parse(went.body); } catch (e) {}
+  check("try one show: the press posts the typed title to /api/tryone, and nothing starts a whole audit", !!wb && wb.show === "Harbour Lights" && !p.sent.some(x => /api\/run/.test(x.url)), JSON.stringify(p.sent).slice(0, 200));
+  check("try one show: the toast names the show that is being tried", /Trying it on Harbour Lights/.test(txt(p, "#toast")), txt(p, "#toast"));
+  check("try one show: no JavaScript error on the way", p.errs.length === 0, p.errs.slice(0, 2).join(" | ")); p.close();
+  p = await openPage({ hash: "#setup", state: world(ahead), setup: { ...setupAhead, complete: false } }); await sleep(200);
+  check("try one show: the button waits, like the first-audit button, until an app is connected", !!p.q("#tryone") && p.q("#tryone").disabled && p.q("#runnow2").disabled); p.close();
+  const trying = o => { ahead(o); o.progress = { ...idle, phase: "ffprobe", done: 4, total: 18, detail: "Harbour Lights (2019) - S01E04.mkv", say: "opened 4 of 18 · less than a minute left", trial: { title: "Harbour Lights", state: "running" } }; };
+  p = await openPage({ hash: "#setup", state: world(trying), setup: setupAhead }); await sleep(200);
+  check("try one show: while it runs Setup names the show, shows the count in words, and offers no second start", /Trying it on Harbour Lights:/.test(txt(p, "#setup")) && /opened 4 of 18 · less than a minute left/.test(txt(p, "#setup")) && /one show takes a couple of minutes/.test(txt(p, "#setup")) && !p.q("#tryone") && !p.q("#runnow2"), txt(p, "#setup").slice(-300));
+  check("try one show: Today says which show is being tried and how far it is", !p.q("#today-run").classList.contains("hidden") && /Trying it on Harbour Lights\./.test(txt(p, "#today-run")) && txt(p, "#today-say") === "opened 4 of 18 · less than a minute left", txt(p, "#today-run")); p.close();
+  const tried = { title: "Harbour Lights", app: "sonarr", files: 18, findings: 3, seconds: 95, state: "done" };
+  p = await openPage({ hash: "#setup", state: world(o => { ahead(o); o.progress = { ...idle, phase: "done", trial: tried }; }), setup: { ...setupAhead, trial: tried } }); await sleep(200);
+  check("try one show: afterwards Setup says what was tried and what came of it, and still offers the first audit", /Tried on Harbour Lights: 18 files checked, 3 things found/.test(txt(p, "#tryone-result")) && !!p.q("#tryone-result button[data-tab=findings]") && !!p.q("#runnow2") && /Try another show/.test(txt(p, "#tryone")), txt(p, "#tryone-result"));
+  check("try one show: afterwards the banner says the try is done and the whole library is still ahead", /The try on Harbour Lights is done/.test(txt(p, "#setup-banner")) && /first audit/.test(txt(p, "#setup-banner")), txt(p, "#setup-banner").slice(0, 200));
+  check("try one show: nothing is shown as running once it is done", p.q("#today-run").classList.contains("hidden"));
+  await p.press("#tryone-result button[data-tab=findings]"); check("try one show: 'Show the findings' opens the Findings tab", !p.q("#tab-findings").classList.contains("hidden") && p.errs.length === 0, p.errs.slice(0, 2).join(" | ")); p.close();
+  p = await openPage({ hash: "#setup", state: world(ahead), setup: { ...setupAhead, trial: { ...tried, findings: 0, files: 1 } } }); await sleep(200);
+  check("try one show: a clean show says so, and one file is 'file' not 'files'", /Tried on Harbour Lights: 1 file checked, nothing wrong found/.test(txt(p, "#tryone-result")), txt(p, "#tryone-result")); p.close();
+  p = await openPage({ state: world(o => { o.progress = { ...idle, phase: "checking", done: 1200, total: 14000, detail: "running checks", say: "checked 1,200 of 14,000 · about 18 minutes left" }; }) });
+  check("progress: Today says how far a running audit is, in words, without opening the Live tab", !p.q("#today-run").classList.contains("hidden") && /An audit is running\./.test(txt(p, "#today-run")) && /Running the checks on every file/.test(txt(p, "#today-run")) && txt(p, "#today-say") === "checked 1,200 of 14,000 · about 18 minutes left" && p.q("#tab-live").classList.contains("hidden"), txt(p, "#today-run")); p.close();
+  p = await openPage({ state: world(o => { o.progress = { ...idle, phase: "listing", detail: "asking for every file" }; }) });
+  check("progress: a step with nothing to count shows the step alone, never an empty count", !p.q("#today-run").classList.contains("hidden") && /Asking Sonarr/.test(txt(p, "#today-run")) && !p.q("#today-say") && !/ of |undefined|NaN/.test(txt(p, "#today-run")), txt(p, "#today-run")); p.close();
+  p = await openPage({ state: world(o => { o.progress = { ...idle, phase: "checking", done: 5, total: 10, say: "<img src=x onerror=alert(1)>", trial: { title: "<b>Bold & Brash</b>", state: "running" } }; }) });
+  check("progress: a title or sentence with markup in it is shown as text", !p.q("#today-run img") && !p.q("#today-run b b") && /<b>Bold & Brash<\/b>/.test(txt(p, "#today-run")) && p.errs.length === 0, p.q("#today-run").innerHTML.slice(0, 200)); p.close();
+  p = await openPage(); check("progress: with nothing running Today has no such line", p.q("#today-run").classList.contains("hidden") && txt(p, "#today-run") === ""); p.close();
 }
 async function tourPersona() {
   const S0 = JSON.parse(data.state), st = S0.setup || {}, viewer = !!(S0.auth && S0.auth.role === "viewer");
@@ -329,6 +367,7 @@ async function tourPersona() {
 (async () => {
   await sleep(400);
   await tourPersona();
+  if (!EDGE) await tryOnePersona();
   const S = JSON.parse(data.state), F = S.findings;
   const FL = F.filter(f => !(f.busy || /^\[working: .+? \d\d:\d\d\]/.test(f.detail || "")));   // rows in the list: being-fixed rows sit in their own box (2026-11-13: 8 AI-subtitle redos running made the live check fail)
   if (EDGE && !["tidy", "livebusy", "agreed"].includes(EDGE)) return edgeChecks(S);   // tidy = a clean library, livebusy = every row of some kinds being fixed (seen live 2026-11-13), agreed = a re-grab hidden because two releases agree (seen live 2026-11-24): all must pass the full suite
@@ -414,7 +453,7 @@ async function tourPersona() {
   const rg = $("#findings button[data-act=regrab]"); if (rg) { rg.click(); await sleep(30); $(".confirm button.primary").click(); await sleep(150); check("file moves offer Undo in the toast", /Undo/.test($("#toast").textContent) && !!$("#toast button"), $("#toast").textContent.slice(0, 80)); }
   // Q32: press every button once. The Save-connections bug lived in a button no test ever pressed. Confirm boxes are accepted; nothing may throw.
   const HOOKS = ["data-act", "data-bulk", "data-archive", "data-restore", "data-jump", "data-hook", "data-test", "data-use", "data-retry", "data-searchshow", "data-igncheck", "data-ignshow", "data-ign", "data-purge"];
-  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "save-setup", "save-settings", "adv-toggle", "hook-save"];
+  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "tryone", "save-setup", "save-settings", "adv-toggle", "hook-save"];
   const NAVIGATES = new Set(["logout", "update-now"]);   // these leave or reload the page, which jsdom cannot do; covered by tests/authz.py and the deploy drill
   const errorsBefore = errors.length; const pressedHooks = new Set(), pressedIdSet = new Set(); let pressedTotal = 0;
   for (const tab of ["findings", "trash", "actions", "space", "history", "settings", "setup", "about"]) {

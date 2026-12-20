@@ -3,9 +3,9 @@ with the old path and when it was last there, not a low "may simply not exist on
 folder. The row stays that kind on the nights after, closes when the file is back, and its search asks the app for every title it speaks for.
 Two whole audits against the fake stack (tests/mock_stack.py), in-process; ffprobe is not needed (the files are stand-ins).
 Run: python tests/file_gone.py   Exit 1 on failure."""
-import os, shutil, sys, tempfile, time
+import os, shutil, sys, tempfile, time, urllib.error
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-T = tempfile.mkdtemp(prefix="auditarr-gone-"); os.environ.update(CONFIG_DIR=T, REPORT_DIR=T, ARR_CONFIG_DIR=os.path.join(T, "none"), HOST_IP="", WHISPARR_APIKEY="", SPORTARR_APIKEY="", BAZARR_APIKEY="", PLEX_TOKEN="")
+T = tempfile.mkdtemp(prefix="auditarr-gone-"); os.environ.update(CONFIG_DIR=T, REPORT_DIR=T, ARR_CONFIG_DIR=os.path.join(T, "none"), HOST_IP="", WHISPARR_APIKEY="", SPORTARR_APIKEY="", BAZARR_APIKEY="", PLEX_TOKEN="", TRASH_DIR=os.path.join(T, "trash"))
 import mock_stack  # noqa: E402
 iso = mock_stack.iso; W = mock_stack.default_world(os.path.join(T, "tv"), os.path.join(T, "movies"))
 # a second show whose whole second season sits in one folder; it aired over a year ago (the old words for it: "may simply not exist on your indexers")
@@ -116,9 +116,97 @@ check("night 4: with two of the season left, the folder row is closed and each h
 
 # ---- a file Auditarr's own re-download took away is not "something removed it"
 c = audit.db(); f3 = lose(13)["path"]; os.remove(f3)
-c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time(), "sonarr", "series", 1, 13, "[103]", "Alpha Show S01E03", f3, "done")); c.commit(); c.close()
+c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time(), "sonarr", "series", 1, 13, "[103]", "Alpha Show S01E03", f3, "pending")); c.commit(); c.close()
 audit.run_once(); r5 = rows()
 check("a file that Auditarr's own re-download replaced is never a 'file gone' row", not [r for r in of(r5, "FILE_GONE") if r["label"] == "Alpha Show S01E03"] and [r for r in of(r5, "MISSING_EPISODE") if r["label"] == "Alpha Show S01E03"], r5)
+
+# ---- QA r4 M4: Sonarr answers for the first show and fails for the second. That is "skipped this run" for all of Sonarr, not "the second show has nothing".
+def open_rows(app):
+    c_ = audit.db()
+    try: return {(r[0], r[1], r[2]) for r in c_.execute("SELECT id, check_code, first_seen FROM finding WHERE resolved_at IS NULL AND app=?", (app,))}
+    finally: c_.close()
+s_before = open_rows("sonarr"); m_before = open_rows("radarr"); real_api = audit.api
+def half(base, key, path, *a, **kw):
+    if path == "episode?seriesId=2": raise urllib.error.HTTPError(f"{base}/api/v3/{path}", 500, "Internal Server Error", {}, None)
+    return real_api(base, key, path, *a, **kw)
+time.sleep(1.2); audit.api = half; audit.run_once(); audit.api = real_api   # (nights are told apart by more than a second)
+check("an app that fails partway: none of its open rows is closed (the show it did not reach, and the one it did)", open_rows("sonarr") == s_before and len(s_before) >= 4, (sorted(s_before), sorted(open_rows("sonarr"))))
+check("...the other app's rows are untouched, and the page says Sonarr was not heard", open_rows("radarr") == m_before and "sonarr" in audit.degraded(), (audit.degraded(), sorted(open_rows("radarr"))))
+again = lose(71)["path"]; os.remove(again)   # the next day one more episode of the show Sonarr had not reached loses its file
+time.sleep(1.2)   # a row closed within the last second is left alone (a button pressed mid-run); these nights are that close together
+audit.run_once(); r6 = rows(); f6 = [r for r in of(r6, "FILE_GONE") if r["path"] == season2]; f6 = [r for r in of(r6, "FILE_GONE") if r["path"] == season2]
+check("...and a file that goes the day after is still a 'file gone' row: the night Sonarr was skipped is not counted as its last run", len(f6) == 1 and f6[0]["detail"].startswith("3 files gone") and "S02E01" in f6[0]["detail"]
+      and not [r for r in of(r6, "MISSING_EPISODE") if r["label"] == "Harbour Lights S02E01"], r6)
+check("...the rows from before that night are the same rows, not new ones", {(i, f) for i, c_, f in s_before if c_ == "MISSING_EPISODE"} == {(i, f) for i, c_, f in open_rows("sonarr") if c_ == "MISSING_EPISODE"}, sorted(open_rows("sonarr")))
+
+# ---- QA r4 M5: "had a file on the last run, none now" is read from the app's own list - not from the 'missing' check, with its air dates and its monitoring
+QUAL = {"quality": {"name": "Unknown", "resolution": 0}}
+def show(sid, title, year, monitored, eps):
+    """eps: [(episode id, file id, season, number, aired days ago, monitored)] -> {episode id: path}; every file is made on disk."""
+    folder = os.path.join(T, "tv", f"{title} ({year})"); out = {}
+    W["series"].append(mock_stack.templated("sonarr/series", dict(id=sid, title=title, titleSlug=title.lower().replace(" ", "-"), path=folder, runtime=1, monitored=monitored, seriesType="standard", tags=[],
+                                                                   originalLanguage={"id": 1, "name": "English"}, statistics={"episodeFileCount": len(eps)})))
+    for eid, fid, sn, en, days, mon in eps:
+        pth = os.path.join(folder, f"Season {sn:02d}", f"{title} ({year}) - S{sn:02d}E{en:02d} [WEBDL-1080p]-grp.mkv"); os.makedirs(os.path.dirname(pth), exist_ok=True); open(pth, "wb").write(b"stand-in " * 64); out[eid] = pth
+        W["files"].append(mock_stack.templated("sonarr/episodefile", dict(id=fid, seriesId=sid, path=pth, size=os.path.getsize(pth), dateAdded=iso(1), quality=QUAL, mediaInfo={}, languages=[])))
+        W["episodes"].append(mock_stack.templated("sonarr/episode", dict(id=eid, seriesId=sid, seasonNumber=sn, episodeNumber=en, title=f"Part {en}", hasFile=True, episodeFileId=fid, monitored=mon, airDateUtc=iso(days))))
+    return out
+coast = show(3, "Quiet Coast", 2026, True, [(301, 81, 1, 1, 1, True), (302, 82, 1, 2, 100, False), (303, 83, 0, 1, 100, True), (304, 84, 1, 3, 100, True), (305, 85, 1, 4, 100, True)])
+kites = show(4, "Paper Kites", 2015, False, [(401, 91, 1, 1, 900, False), (402, 92, 1, 2, 900, False)])
+lantern = show(5, "Lantern Road", 2018, True, [(501, 95, 1, 1, 900, True)])
+ddir = os.path.join(T, "movies", "Delta Film (2026)"); dfile = os.path.join(ddir, "Delta Film (2026) [WEBDL-1080p]-grp.mkv"); os.makedirs(ddir); open(dfile, "wb").write(b"stand-in " * 64)
+W["movies"].append(mock_stack.templated("radarr/movie", dict(id=2, title="Delta Film", year=2026, titleSlug="delta-film", path=ddir, runtime=1, monitored=False, hasFile=True, isAvailable=False, tags=[], originalLanguage={"id": 1, "name": "English"}, movieFile={"id": 22})))
+W["mfiles"].append(mock_stack.templated("radarr/moviefile", dict(id=22, movieId=2, path=dfile, size=os.path.getsize(dfile), dateAdded=iso(1), quality=QUAL, mediaInfo={}, languages=[])))
+time.sleep(1.2); audit.run_once(); r7 = rows()
+check("the new shows and the new movie are all there: no row about them", not [r for r in r7 if r["label"].startswith(("Quiet Coast", "Paper Kites", "Lantern Road", "Delta Film"))], r7)
+# the day between
+for fid in (81, 82, 83, 91, 92): os.remove(lose(fid)["path"])                    # aired yesterday; not monitored; a special; a whole show that is not monitored
+up = lose(84); os.remove(up["path"]); back(304, 94, up["path"].replace("WEBDL-1080p", "Bluray-1080p"))   # an upgrade: another file id, another name
+c = audit.db(); audit.quarantine(c, coast[305], "archive Quiet Coast S01 by test", "archive"); c.commit(); c.close(); lose(85); ep(305)["monitored"] = False   # Auditarr's own archive took this one (the archive also stops monitoring what it takes)
+shutil.rmtree(os.path.dirname(os.path.dirname(lantern[501])))                    # this show is deleted from Sonarr altogether, files and all
+W["series"][:] = [x for x in W["series"] if x["id"] != 5]; W["episodes"][:] = [x for x in W["episodes"] if x["seriesId"] != 5]; W["files"][:] = [x for x in W["files"] if x["seriesId"] != 5]
+W["mfiles"][:] = [x for x in W["mfiles"] if x["id"] != 22]; os.remove(dfile); W["movies"][-1].update(hasFile=False, movieFile=None)
+time.sleep(1.2); audit.run_once(); r8 = rows(); g8 = {r["label"]: r for r in of(r8, "FILE_GONE")}; m8 = [r["label"] for r in r8 if r["check"] != "FILE_GONE"]
+check("an episode that aired yesterday (too new for the 'missing' check) and lost its file is a 'file gone' row", "Quiet Coast S01E01" in g8 and g8["Quiet Coast S01E01"]["path"] == coast[301] and g8["Quiet Coast S01E01"]["fid"] == -301, sorted(g8))
+check("a special (season 0) that lost its file is a 'file gone' row", "Quiet Coast S00E01" in g8 and g8["Quiet Coast S00E01"]["path"] == coast[303], sorted(g8))
+check("an episode that is not monitored and lost its file is a 'file gone' row, and the row says the app will not fetch it on its own", "Quiet Coast S01E02" in g8
+      and "does not monitor it" in g8["Quiet Coast S01E02"]["detail"] and "does not monitor it" not in g8.get("Quiet Coast S01E01", {}).get("detail", "x"), g8.get("Quiet Coast S01E02"))
+check("a show that is not monitored and lost every file: its episodes are asked for after all, and each is a 'file gone' row", {"Paper Kites S01E01", "Paper Kites S01E02"} <= set(g8) and g8["Paper Kites S01E01"]["path"] == kites[401], sorted(g8))
+check("a movie that is not monitored and not out yet, whose file went: a 'file gone' row", "Delta Film (2026)" in g8 and g8["Delta Film (2026)"]["path"] == dfile and g8["Delta Film (2026)"]["app"] == "radarr", sorted(g8))
+check("none of these is also a 'missing' row", not [x for x in m8 if x.startswith(("Quiet Coast", "Paper Kites", "Delta Film"))], m8)
+check("an upgraded file (new id, new name) is not reported", "Quiet Coast S01E03" not in g8 and not [x for x in m8 if x == "Quiet Coast S01E03"], (sorted(g8), m8))
+check("a file Auditarr's own archive moved to the trash is not 'something removed it'", "Quiet Coast S01E04" not in g8, g8.get("Quiet Coast S01E04"))
+check("a show deleted from the app altogether is not reported", not [r for r in r8 if r["label"].startswith("Lantern Road")], [r for r in r8 if r["label"].startswith("Lantern Road")])
+sent = []; audit.api = spy; c = audit.db(); audit.load_settings(c); code, ans = audit.ui_act(c, {"id": g8.get("Quiet Coast S01E01", {}).get("id", ""), "action": "search"}, "test"); c.close(); audit.api = real_api
+check("'Search now' on such a row asks the app for that episode", code == 200 and sent == [{"name": "EpisodeSearch", "episodeIds": [301]}], (code, ans, sent))
+time.sleep(1.2); audit.run_once(); r9 = rows()
+check("the night after, they are the same rows", {(r["id"], r["first"]) for r in of(r9, "FILE_GONE")} == {(r["id"], r["first"]) for r in of(r8, "FILE_GONE")}, of(r9, "FILE_GONE"))
+# the 'missing' check switched off (MISSING_MIN_DAYS = 0) does not switch this off
+c = audit.db(); c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('settings', ?)", ('{"MISSING_MIN_DAYS": "0"}',)); c.commit(); c.close()
+time.sleep(1.2); audit.run_once(); os.remove(lose(11)["path"]); time.sleep(1.2)
+def no_kites(base, key, path, *a, **kw):   # on this night Sonarr also fails when asked for the episodes of the show that has no file left
+    if path == "episode?seriesId=4": raise urllib.error.HTTPError(f"{base}/api/v3/{path}", 500, "Internal Server Error", {}, None)
+    return real_api(base, key, path, *a, **kw)
+audit.api = no_kites; audit.run_once(); audit.api = real_api; r10 = rows()
+check("with the 'missing' check off, a file that goes is still a 'file gone' row", [r["path"] for r in of(r10, "FILE_GONE") if r["label"] == "Alpha Show S01E01"] == [os.path.join(os.path.dirname(single), "Alpha Show (2020) - S01E01 - Pilot [WEBDL-1080p]-grp.mkv")], of(r10, "FILE_GONE"))
+check("...and the earlier ones stay, also the show whose episodes Sonarr would not list that night", {"Quiet Coast S01E01", "Paper Kites S01E01", "Paper Kites S01E02", "Delta Film (2026)"} <= {r["label"] for r in of(r10, "FILE_GONE")}, sorted(r["label"] for r in of(r10, "FILE_GONE")))
+c = audit.db(); c.execute("DELETE FROM kv WHERE k='settings'"); c.commit(); c.close()
+
+# ---- QA r4 M6: only a re-download that is still pending explains a missing file. One that finished long ago (its replacement was imported under the
+# same name, which is what a fixed naming scheme gives) or whose original was put back does not: that path is an ordinary library file again.
+kept = next(f for f in W["files"] if f["id"] == 62)["path"]; kept2 = next(f for f in W["files"] if f["id"] == 72)["path"]; kept3 = next(f for f in W["files"] if f["id"] == 94)["path"]
+c = audit.db()
+def regrab_row(path_, st_, ago): c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time() - ago * 86400, "sonarr", "series", 1, 1, "[]", "an earlier re-download", path_, st_))
+for path_, st_, ago in ((kept, "imported", 30), (kept2, "restored", 2)): regrab_row(path_, st_, ago)
+c.commit(); c.close(); back(101, 63, os.path.join(os.path.dirname(single), "Alpha Show (2020) - S01E01 - Pilot [WEBDL-1080p]-grp.mkv"))   # one file stays: an audit of an empty library stops at once
+time.sleep(1.2); audit.run_once()
+for fid in (62, 72, 94): os.remove(lose(fid)["path"])
+c = audit.db(); regrab_row(kept3, "pending", 30); c.commit(); c.close()   # still marked pending, but from long before the app last listed the file: its replacement was that file
+time.sleep(1.2); audit.run_once(); g11 = {r["label"]: r["path"] for r in of(rows(), "FILE_GONE")}
+d11 = {r["label"]: r["detail"] for r in of(rows(), "FILE_GONE")}
+check("a file re-downloaded a month ago (finished, same name) that goes now is a 'file gone' row", g11.get("Alpha Show S01E02") == kept, g11)
+check("a file whose re-download ended with the original put back, and that goes now, is a 'file gone' row (the fourth of its folder)", d11.get("Harbour Lights - Season 02", "").startswith("4 files gone") and "S02E02" in d11.get("Harbour Lights - Season 02", ""), d11)
+check("a re-download still marked pending from before the app last listed the file does not hide it either (the third of its folder)", "S01E03" in d11.get("Quiet Coast - Season 01", ""), d11)
 
 srv.shutdown(); shutil.rmtree(T, ignore_errors=True)
 bad = results.count(False); print(f"\n{len(results) - bad}/{len(results)} passed"); sys.exit(1 if bad else 0)

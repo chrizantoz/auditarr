@@ -2,7 +2,19 @@
 
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
-## v0.13.0 — unreleased
+## v0.14.0 — unreleased
+- New (#19): **Try it on one show first.** Setup's first-audit step now has **Try one show** under **Start the first audit**: type a title, or leave the box empty and Auditarr picks a show of about twenty episodes. It checks only that show, in about two minutes, and changes nothing in your library or your apps. It counts as no audit: rows of other titles stay as they are, and the whole audit afterwards reuses the files the try already opened.
+- New (#19): progress you can read. While an audit or a try runs, Today and Setup say how far it is, for example "checked 1,200 of 14,000 · about 18 minutes left". The time left is for the running step and is left out for the first seconds.
+- Fix (#140): import checks wait in one line, and a season pack is one check. Every message from Sonarr or Radarr used to start its own check at once, so a season pack ran dozens together, each listing the whole show, and used up the container's memory. The files of one title that arrive together are now one check, a few seconds after the last one, and titles are checked one after the other (`IMPORT_CHECKS=2` to `4` on the container runs that many at a time). A waiting check shows as queued on Actions, and one that was waiting or running at a restart runs afterwards; one that was running at two restarts is left to the nightly run.
+- Fix: bad input answers a plain 400. A change request whose body is not a JSON object, or has a field of the wrong kind, gets one sentence saying what was expected, never a 500 or a Python error.
+- Fix: an app that does not answer says so. A press while Sonarr, Radarr, Bazarr, Plex or Prowlarr is down answers "<App> did not answer; try again when it is back", with one plain line in the log.
+- Fix: a half-answering app no longer closes rows. When an app's list breaks off partway, that app is skipped in full for the night: none of its open rows is closed, and a file that goes the day after still gets its "File gone" row.
+- Fix: **File gone since last night** also covers new, special and unmonitored episodes. It is now read from the app's own list, not from the 'missing' check, so an episode that aired yesterday, a special and a title that is not monitored get the row (for an unmonitored one the row adds that the app will not download it again on its own). A file Auditarr's own archive took is left out.
+- Fix: "File gone" no longer skips files once re-downloaded. Only a re-download that is still pending, from after the app last listed the file, explains a missing file.
+- Fix: number settings have limits. A value outside its range (or nan/inf) is refused with "must be between X and Y"; a bad value that is already saved is pulled into range when read, so the nightly audit still runs.
+- Tests: `tests/import_queue.py`, `tests/try_one_show.py` and `tests/input_hardening.py` are new; `tests/file_gone.py` grew from 23 to 44 checks; 13 new mutants.
+
+## v0.13.0 — 2026-12-20
 - New (#139): **File gone since last night** (`FILE_GONE`, medium). An episode or movie that had a file on the last run and has none now was reported like any other missing one: low, "may simply not exist on your indexers". It is now its own kind of row with the old path and when the file was last there. Three or more from one folder (a whole season) are one row about the folder. The explanation says where to look first (the app's History shows "missing from disk") and **Search now** brings it back, for the folder row every episode at once. The first night after updating only records what is there; the comparison starts the night after.
 
 ## v0.12.0 — 2026-12-18

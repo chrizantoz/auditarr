@@ -59,6 +59,10 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("the night sets the default flags again on the very same file (#49)", 'if mode != "dryrun" and auto_no_change(conn, "fixdefaults", pth, why): same += 1; continue', 'if False: same += 1; continue', "fix_tries.py"),
     ("a changed file is never given the night's fix again (#49)", 'if _size_mtime(path) != (r[1], r[2]): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", ("auto:" + kind, path)); return False', 'if False: return False', "fix_tries.py"),
     ("a retired fix button stays retired after the file changed (#49)", 'if after != check_said(f.get("detail")) or _size_mtime(f["path"]) != (size, mt): continue', 'if after != check_said(f.get("detail")): continue', "fix_tries.py"),
+    ("a file that was here last night is an ordinary 'missing' row (#139)", 'if mi_["app"] in SKIP_MISSING_APPS or (mi_["app"], mi_["id"]) in gone_ids: continue', 'if mi_["app"] in SKIP_MISSING_APPS: continue', "file_gone.py"),
+    ("a file last listed on an earlier run counts as gone since last night (#139)", "        if seen < latest[app] - 1: continue", "        if False: continue", "file_gone.py"),
+    ("a whole folder gone is one row per episode (#139)", "for grp_ in ([ms] if len(ms) >= FILE_GONE_GROUP else [[x] for x in ms]):", "for grp_ in [[x] for x in ms]:", "file_gone.py"),
+    ("a file Auditarr's own re-download took away is 'gone since last night' (#139)", "if os.path.normpath(path) not in listed and os.path.normpath(path) not in ours: cand.append", "if os.path.normpath(path) not in listed: cand.append", "file_gone.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))

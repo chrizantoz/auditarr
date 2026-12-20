@@ -284,7 +284,7 @@ function renderFindings(){
   const sb=fs.filter(f=>['sonarr','radarr'].includes(f.app)&&['NO_SUBS','UND_AUDIO_NO_SUBS'].includes(f.check)); if(sb.length>1)grpAct+=` <button class="b" data-bulk="subsearch" data-ids="${sb.map(f=>f.id).join(',')}">${BL('subsearch',' ×'+sb.length)}</button>`;
   const fx=fs.filter(f=>!TRIED(f,'fixsync')&&f.check==='AUDIO_OFFSET'&&/\.mkv$/i.test(f.path||'')&&!/intentional/.test(f.detail)); if(fx.length>1)grpAct+=` <button class="b danger" data-bulk="fixsync" data-ids="${fx.map(f=>f.id).join(',')}">${BL('fixsync',' ×'+fx.length)}</button>`;
   const tg=fs.filter(f=>!TRIED(f,'subtag')&&f.check==='NO_SUBS'&&/untagged text subtitle/.test(f.detail)&&/\.mkv$/i.test(f.path||'')); if(tg.length>1)grpAct+=` <button class="b primary" data-bulk="subtag" data-ids="${tg.map(f=>f.id).join(',')}">${BL('subtag',' ×'+tg.length)}</button>`;
-  const ms=fs.filter(f=>['MISSING_EPISODE','MISSING_MOVIE','MISSING_SCENE'].includes(f.check)); if(ms.length>1&&by!=='show')grpAct+=` <button class="b primary" data-bulk="search" data-ids="${ms.map(f=>f.id).join(',')}">${BL('search',' ×'+ms.length)}</button>`;
+  const ms=fs.filter(f=>['MISSING_EPISODE','MISSING_MOVIE','MISSING_SCENE','FILE_GONE'].includes(f.check)); if(ms.length>1&&by!=='show')grpAct+=` <button class="b primary" data-bulk="search" data-ids="${ms.map(f=>f.id).join(',')}">${BL('search',' ×'+ms.length)}</button>`;
   const vf=fs.filter(f=>['sonarr','whisparr','radarr','sportarr'].includes(f.app)&&['RUNTIME_LONG','RUNTIME_SHORT','TITLE_MISMATCH','SAMPLE_FILE'].includes(f.check)); if(vf.length>1)grpAct+=` <button class="b" data-bulk="verify" data-ids="${vf.map(f=>f.id).join(',')}">${BL('verify',' ×'+vf.length)}</button>`;
   const rm=fs.filter(f=>!TRIED(f,'remuxmkv')&&f.check==='MP4_IN_MKV'&&/\.mkv$/i.test(f.path||'')); if(rm.length>1)grpAct+=` <button class="b primary" data-bulk="remuxmkv" data-ids="${rm.map(f=>f.id).join(',')}" title="${esc(BTN.remuxmkv[1])}">Rewrap all ${rm.length} files</button>`;
   const fh=fs.filter(f=>!TRIED(f,'fixheader')&&f.check==='BAD_DURATION_HEADER'&&/\.mkv$/i.test(f.path||'')); if(fh.length>1)grpAct+=` <button class="b primary" data-bulk="fixheader" data-ids="${fh.map(f=>f.id).join(',')}">${BL('fixheader',' ×'+fh.length)}</button>`;
@@ -305,13 +305,13 @@ function row(f){const working=/^\[working:/.test(f.detail||''), agree=/^\[two re
  if(f.app==='disk'&&GAP(f))acts+=B('arrrescan','primary');
  if(f.app==='disk')acts+=B('quarantine','danger');
  if(SKIPPABLE(f))acts+=` <button class="b" data-skipdir="${esc(f.skip_dir)}" title="${esc(f.skip_dir)}: ${esc(BTN.orphanskip[1])}">${BTN.orphanskip[0]}</button>`;   /* #97 */
- if(isArr&&!['HI10P','AV1','INTERLACED','TRUEHD_ONLY','DV_PROFILE7','UND_AUDIO_NO_SUBS','WRONG_LANGUAGE','PLEX_MISSING','MISSING_EPISODE','MISSING_MOVIE','MISSING_SCENE','BAD_DURATION_HEADER','MP4_IN_MKV','CONTAINER_MISNAMED','DOWNLOAD_STUCK','IMPORT_STUCK','INDEXER_DOWN'].includes(f.check)&&!/quarantined by re-grab/.test(f.detail))acts+=B('regrab','danger');
+ if(isArr&&!['HI10P','AV1','INTERLACED','TRUEHD_ONLY','DV_PROFILE7','UND_AUDIO_NO_SUBS','WRONG_LANGUAGE','PLEX_MISSING','FILE_GONE','MISSING_EPISODE','MISSING_MOVIE','MISSING_SCENE','BAD_DURATION_HEADER','MP4_IN_MKV','CONTAINER_MISNAMED','DOWNLOAD_STUCK','IMPORT_STUCK','INDEXER_DOWN'].includes(f.check)&&!/quarantined by re-grab/.test(f.detail))acts+=B('regrab','danger');
  if(isArr&&f.check==='AV1')acts+=B('regrab','danger');
  if(isArr&&f.check==='HI10P'&&f.library!=='Anime')acts+=B('regrab','danger');
  if(isArr&&f.check==='WRONG_LANGUAGE'&&f.severity==='high')acts+=B('regrab','danger');
  if(['sonarr','radarr'].includes(f.app)&&['NO_SUBS','UND_AUDIO_NO_SUBS'].includes(f.check))acts+=B('subsearch',f.ai?'primary':'')+(f.ai?'':B('whisper','primary'));
  if(f.check==='NO_SUBS'&&/untagged text subtitle/.test(f.detail)&&mkv)acts+=B('subtag','primary');
- if(['MISSING_EPISODE','MISSING_MOVIE','MISSING_SCENE'].includes(f.check))acts+=B('search','primary');
+ if(['MISSING_EPISODE','MISSING_MOVIE','MISSING_SCENE','FILE_GONE'].includes(f.check))acts+=B('search','primary');
  if(isArr&&['DOWNLOAD_STUCK','IMPORT_STUCK'].includes(f.check))acts+=B('unqueue','primary');   // F16: off the app's queue only; the download stays in the client (#20)
  if(isArr&&['RUNTIME_LONG','RUNTIME_SHORT','TITLE_MISMATCH','SAMPLE_FILE'].includes(f.check))acts+=B('verify','',/\[verified/.test(f.detail)?'Check again':f.app==='radarr'?'Check the movie':undefined);
  if(f.check==='BAD_DURATION_HEADER'&&mkv)acts+=B('fixheader','primary');

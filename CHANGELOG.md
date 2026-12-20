@@ -2,7 +2,10 @@
 
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
-## v0.12.0 — 2026-12-17
+## v0.13.0 — unreleased
+- New (#139): **File gone since last night** (`FILE_GONE`, medium). An episode or movie that had a file on the last run and has none now was reported like any other missing one: low, "may simply not exist on your indexers". It is now its own kind of row with the old path and when the file was last there. Three or more from one folder (a whole season) are one row about the folder. The explanation says where to look first (the app's History shows "missing from disk") and **Search now** brings it back, for the folder row every episode at once. The first night after updating only records what is there; the comparison starts the night after.
+
+## v0.12.0 — 2026-12-18
 - New (#49): a fix button that changed nothing goes away for that file. The row says "Tried on <date>, no change" and names the next option; the button comes back when the file or the check's answer changes. The nightly fixes follow the same rule.
 - New (#134): the indexer check can ask Prowlarr too (optional, Setup). An indexer whose last search failed shows even when Sonarr or Radarr no longer lists it; one that they already report gets no second row.
 - Fix: while the audit read files, it could keep the database locked for over a minute, and an import check or a button pressed meanwhile failed with "database is locked". Results are now written in short bursts, and a stopped audit keeps what it had read.

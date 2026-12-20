@@ -113,6 +113,7 @@ Every section has a **?** button that explains it in a few sentences and links h
 | DUB_ONLY | an anime with only the English dub, no Japanese track |
 | NO_SUBS | no subtitles anywhere, and Bazarr is still looking |
 | UND_AUDIO_NO_SUBS | the audio has no language label and there are no subtitles, so nothing can tell what it is |
+| FILE_GONE | it had a file on the last run and has none now. Something removed or hid it: the app's History says what ("missing from disk"), and **Search now** downloads it again. A whole folder gone is one row |
 | MISSING_EPISODE / MOVIE / SCENE | released a while ago, monitored, but no file yet. The detail shows what the arr has tried |
 | RUNTIME_SHORT / RUNTIME_LONG | much shorter or longer than TVDB says. Short usually means a truncated file, long is usually an extended cut or ads |
 | TITLE_MISMATCH | the title embedded in the file is a different episode's name |

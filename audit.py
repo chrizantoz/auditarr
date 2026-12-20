@@ -3438,9 +3438,11 @@ def watch_priority_pass(conn, targets=None, now=None, max_searches=10, max_whisp
     if hits: refresh_reports(conn)
     if searches or whispers: log(f"watch priority: {len(hits)} title(s) being watched or next up without subtitles - {searches} Bazarr search(es), {whispers} AI-subtitle job(s) queued first")
     return (searches, whispers)
-def audit_one(app, parent_id, path, reason):
-    """The import hook: list that one title, probe its new file, run the checks, store findings, push if something is seriously wrong."""
-    time.sleep(8)   # let the arr finish renaming / Plex start scanning
+def audit_one(app, parent_id, path, reason, job=None):
+    """The import hook: list that one title, probe its new file(s), run the checks, store findings, push if something is seriously wrong.
+    path: one file, a list of files of that title (#140: a season pack is one check), or None for every file of the title.
+    The few seconds the arr needs to finish renaming are waited in the line (import_settle), not here."""
+    paths = {os.path.normpath(p_) for p_ in ([path] if isinstance(path, str) else path or []) if p_}
     if RUN_LOCK.locked(): log(f"import hook: nightly run in progress, {app} {parent_id} will be covered by it"); return
     conn = db()
     try:
@@ -3451,7 +3453,7 @@ def audit_one(app, parent_id, path, reason):
         prev = dict(PROGRESS); probe_all(conn, items)
         for k_, v_ in prev.items(): PROGRESS[k_] = v_
         bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores(); load_hardsub(conn); profile = series_language_profile(items); rt_profile = season_runtime_profile(items); started = time.time(); out = []
-        targets = [it for it in items if not path or os.path.normpath(it.get("path") or "") == os.path.normpath(path)] or items
+        targets = [it for it in items if not paths or os.path.normpath(it.get("path") or "") in paths] or items
         for it in targets:
             for code, sev, detail in check(it, bz_eps, bz_movs, profile, rt_profile):
                 fidh = hashlib.sha1(f"{app}|{it['fid']}|{code}".encode()).hexdigest()[:16]
@@ -3464,6 +3466,7 @@ def audit_one(app, parent_id, path, reason):
             for old_id, old_code, old_path in conn.execute("SELECT id, check_code, path FROM finding WHERE resolved_at IS NULL AND app=? AND fid=?", (app, it["fid"])).fetchall():
                 if old_code not in still and sweep_may_close("import", old_code, old_path, it.get("path")): resolve_finding(conn, old_id, "cleared by the import re-check")
         conn.commit(); label = targets[0]["label"] if targets else str(parent_id)
+        if job is not None and len(targets) > 1: label = f"{targets[0].get('title') or job.get('label') or label} ({len(targets)} files)"   # #140: one line in Actions for the whole pack
         bad = [x for x in out if x[0] in ("high", "critical")]
         record_action(conn, "on", "import-check", app, parent_id, label, f"checked right after import ({reason})", (f"{len(out)} finding(s): " + ", ".join(sorted({check_name(c) for _, c, _, _ in out}))) if out else "clean")
         refresh_reports(conn)
@@ -3471,9 +3474,12 @@ def audit_one(app, parent_id, path, reason):
         log(f"import hook: {label} -> {len(out)} finding(s), {len(bad)} serious")
         mins = int(setting("AUTO_WHISPER_IMPORT_MINUTES") or 0)   # F14: give Bazarr a short head start, then make AI subtitles the same day
         if mins > 0 and gate(setting("AUTO_WHISPER"), "AUTO_WHISPER") == "on" and any(c in ("NO_SUBS", "UND_AUDIO_NO_SUBS") for _, c, _, _ in out):
-            it0 = targets[0]; t_ = threading.Timer(mins * 60, whisper_followup, (app, it0["fid"], it0["path"], it0["label"], mins, time.time())); t_.daemon = True; t_.start()
+            bare = {l for _, c, l, _ in out if c in ("NO_SUBS", "UND_AUDIO_NO_SUBS")}
+            for it0 in ([it for it in targets if it["label"] in bare] if job is not None else targets[:1]):   # #140: each file of a pack that has no subtitles, not only the first one listed
+                t_ = threading.Timer(mins * 60, whisper_followup, (app, it0["fid"], it0["path"], it0["label"], mins, time.time())); t_.daemon = True; t_.start()
             log(f"import hook: {label} has no subtitles - AI subtitles in {mins} min unless Bazarr finds some")
-    except Exception as e: note_error("import hook failed:", repr(e))
+        if job is not None: job["label"] = label; _job_save(job)   # the jobs table then names what was checked and finds its outcome
+    except Exception as e: note_error("import hook failed:", repr(e)); return "failed"
     finally: conn.close()
 def ui_search_show(conn, body, actor):
     """{show} -> one search command per arr covering every open missing episode/movie/scene of that title."""
@@ -3948,7 +3954,7 @@ def job_waits(job, now=None):
     if job.get("type") not in HEAVY_JOBS or job.get("pressed") or int(job.get("prio", 5)) <= 2: return ""
     return quiet_reason(now)
 HELD = {}   # job id -> why it is waiting (shown on the Actions tab)
-def _lane(job): return {"verify": VERIFY_Q, "whisper": WHISPER_Q, "subsync": VERIFY_Q, "langdetect": VERIFY_Q, "followup": FOLLOW_Q}.get(job.get("type"), SUB_Q)   # follow-ups wait on their own lane, so their pauses hold nothing else up   # three lanes: Bazarr searches never wait behind Whisper
+def _lane(job): return {"verify": VERIFY_Q, "whisper": WHISPER_Q, "subsync": VERIFY_Q, "langdetect": VERIFY_Q, "followup": FOLLOW_Q, "import-check": IMPORT_Q}.get(job.get("type"), SUB_Q)   # follow-ups wait on their own lane, so their pauses hold nothing else up   # three lanes: Bazarr searches never wait behind Whisper
 import itertools; _SEQ = itertools.count()
 _PUT_IDS = set()   # job ids already waiting in a lane in this process (2026-11-13: a startup repair queued 23 checks, then requeue_jobs queued them again)
 def _put(job):
@@ -4296,6 +4302,56 @@ def ui_whisper(conn, body, actor):
     for j in jobs: enqueue(j)
     record_action(conn, "on", "whisper", jobs[0]["app"], len(jobs), jobs[0]["label"].rsplit(" S", 1)[0] if jobs[0]["kind"] == "series" else jobs[0]["label"], f"queued by {actor}", f"{len(jobs)} episode(s)/movie(s) queued; ~12 min each on CPU"); refresh_reports(conn)
     return 200, {"ok": True, "queued": len(jobs), "note": f"{len(jobs)} queued" + (f" behind {ahead} other job(s)" if ahead else "") + "; results appear in Actions as 'whisper'"}
+# ---------- #140: import checks wait in one line ----------
+# A season pack is one Download message per episode within seconds. Each message used to start its own check at once: dozens of threads, each listing the
+# whole series, reading the same files, asking Bazarr and rebuilding the reports - enough to use up the container's memory. Now a message only adds its
+# file to the one waiting check of that title, and IMPORT_CHECKS checks run at a time. The line is the jobs table, so it survives a restart.
+IMPORT_JOB = "import-check"
+IMPORT_Q = queue.PriorityQueue()
+def _import_checks():
+    try: return max(1, min(4, int(E("IMPORT_CHECKS", "1") or 1)))
+    except ValueError: return 1
+IMPORT_CHECKS = _import_checks()   # how many import checks run at the same time (1 to 4)
+IMPORT_SETTLE_S = 8        # after the last message for a title: let the arr finish renaming / Plex start scanning
+IMPORT_SETTLE_MAX_S = 45   # ...but a title whose messages keep coming is checked at most this long after its first one
+IMPORT_RESTARTS_MAX = 2    # a check that was running at this many restarts is left to the nightly run (it may be what stops the app)
+_IMPORT_LOCK = threading.Lock(); _IMPORT_WAITING = {}   # (app, title id) -> its job that has not started yet
+def _import_key(job): return (str(job.get("app")), str(job.get("parent_id")))
+def _job_save(job):
+    """Write a job's changed details back to its row (an import check gains files while it waits)."""
+    jid = job.get("_id")
+    if jid is None: return
+    try:
+        c_ = db()
+        try: c_.execute("UPDATE jobs SET job=? WHERE id=?", (json.dumps({k: v for k, v in job.items() if k != "_id"}), jid)); c_.commit()
+        finally: c_.close()
+    except Exception as e: log(f"job {jid}: could not save its details: {e!r}")
+def queue_import_check(app, parent_id, path, reason, title=""):
+    """One import message. -> True when it started a new check in the line, False when it joined the check already waiting for that title."""
+    now = time.time(); p_ = os.path.normpath(path) if path else None
+    with _IMPORT_LOCK:
+        job = _IMPORT_WAITING.get((str(app), str(parent_id)))
+        if job is not None:   # the same title again before its check started: one more file for that check (the same file twice is one file)
+            if p_ is None: job["whole"] = True
+            elif p_ not in job["paths"]: job["paths"].append(p_)
+            if reason not in job["reasons"]: job["reasons"].append(reason)
+            job["events"] = int(job.get("events") or 1) + 1; job["last"] = now; _job_save(job); return False
+        job = dict(type=IMPORT_JOB, app=app, parent_id=parent_id, paths=[p_] if p_ else [], whole=p_ is None, reasons=[reason], events=1, first=now, last=now, label=title or f"{app} {parent_id}", actor="import hook")
+        _IMPORT_WAITING[_import_key(job)] = job
+        try: enqueue(job)
+        except Exception: _IMPORT_WAITING.pop(_import_key(job), None); raise
+    return True
+def import_settle(job, now=None):
+    """Seconds an import check still gives the arr before it starts (0 for every other job, and for a check from before a restart)."""
+    if job.get("type") != IMPORT_JOB: return 0
+    return max(0.0, min(float(job.get("last") or 0) + IMPORT_SETTLE_S, float(job.get("first") or 0) + IMPORT_SETTLE_MAX_S) - (now or time.time()))
+def _import_job(job):
+    with _IMPORT_LOCK:   # from here on a new message for this title starts a new check: this one has its list of files
+        if _IMPORT_WAITING.get(_import_key(job)) is job: _IMPORT_WAITING.pop(_import_key(job))
+        paths = None if job.get("whole") else list(job.get("paths") or [])
+    return audit_one(job["app"], job["parent_id"], paths, "+".join(job.get("reasons") or ["download"]), job=job)
+def start_import_workers():
+    for _ in range(IMPORT_CHECKS): threading.Thread(target=sub_worker, args=(IMPORT_Q,), daemon=True).start()
 def enqueue(job):
     if getattr(_REQ, "press", False): job.setdefault("pressed", True)   # F21: queued while answering a page request = a person pressed it
     if job.get("type") == "whisper" and job.get("path"):
@@ -4316,12 +4372,21 @@ def requeue_jobs():
     try:
         # #98: a job that was running when the process stopped did not finish: it waits its turn again. Left 'running' with its old start time,
         # the page counted every minute it then waited (behind other jobs, or while Plex played) as running time.
+        for jid, raw in conn.execute("SELECT id, job FROM jobs WHERE status='running' AND job LIKE ?", (f'%"type": "{IMPORT_JOB}"%',)).fetchall():
+            # #140: an import check that was running when the app stopped may be why it stopped. It gets one more try, then the nightly run covers the title.
+            j = _jload(raw); j["restarts"] = int(j.get("restarts") or 0) + 1; gave_up = j["restarts"] >= IMPORT_RESTARTS_MAX
+            conn.execute("UPDATE jobs SET job=?, status=?, done_at=? WHERE id=?", (json.dumps(j), "failed" if gave_up else "running", time.time() if gave_up else None, jid))
+            if gave_up: log(f"import hook: the check of {j.get('label')} was running at {j['restarts']} restarts - left to the nightly run")
         conn.execute("UPDATE jobs SET status='queued', started_at=NULL WHERE status='running'"); conn.commit()
         rows = conn.execute("SELECT id, job FROM jobs WHERE status='queued' ORDER BY id").fetchall()
     finally: conn.close()
     n = 0
     for jid, raw in rows:
-        try: j = json.loads(raw); j["_id"] = jid; n += 1 if _put(j) else 0
+        try:
+            j = json.loads(raw); j["_id"] = jid
+            if j.get("type") == IMPORT_JOB:
+                with _IMPORT_LOCK: _IMPORT_WAITING.setdefault(_import_key(j), j)   # messages after the restart join it
+            n += 1 if _put(j) else 0
         except Exception: pass
     if n: log(f"re-queued {n} subtitle job(s) from before the restart")
 # ---------- #98: a total time budget for the content check ----------
@@ -5108,6 +5173,9 @@ def sub_worker(q=None):
     q = q or SUB_Q; held_run = 0
     while True:
         item = q.get(); job = item[2] if isinstance(item, tuple) else item; jid = job.get("_id")
+        settle_ = import_settle(job)
+        if settle_ > 0:   # #140: an import check whose arr may still be renaming goes back in line (shown as queued, never as running)
+            q.task_done(); q.put((item[0], next(_SEQ), job) if isinstance(item, tuple) else item); time.sleep(min(settle_, 0.25)); continue
         try: why_ = job_waits(job) if E("JOBS", "on") != "off" else ""
         except Exception as e: log("quiet hours:", repr(e)); why_ = ""
         if why_:   # F21: back in line behind everything else waiting; pause only once every waiting job is on hold, then look again
@@ -5118,9 +5186,9 @@ def sub_worker(q=None):
         held_run = 0; HELD.pop(jid, None); RUNNING[jid] = time.time(); st = "failed"
         _job_status(jid, status="running", started_at=RUNNING[jid])
         try:
-            if E("JOBS", "on") == "off": st = "skipped"   # staging copy: record, never run (would hit the real Bazarr/Whisper)
+            if E("JOBS", "on") == "off" and job.get("type") != IMPORT_JOB: st = "skipped"   # staging copy: record, never run (would hit the real Bazarr/Whisper); an import check only reads, and ran there before it had a line
             else:
-                res = ({"whisper": _whisper_job, "verify": _verify_job, "subsync": _subsync_job, "bazarrsync": _bazarrsync_job, "langdetect": _langdetect_job, "followup": _followup_job}.get(job.get("type"), _subsearch))(job)
+                res = ({IMPORT_JOB: _import_job, "whisper": _whisper_job, "verify": _verify_job, "subsync": _subsync_job, "bazarrsync": _bazarrsync_job, "langdetect": _langdetect_job, "followup": _followup_job}.get(job.get("type"), _subsearch))(job)
                 st = "failed" if res == "failed" else "done"   # 'failed': the job ended on purpose without a result (a content check out of time)
         except Exception as e: note_error("sub worker:", repr(e)); st = "failed"
         finally:
@@ -5226,7 +5294,7 @@ def ui_state(conn):
     try: latest["space"] = space_view(conn)
     except Exception as e: latest["space"] = {"error": repr(e)}
     return latest
-JOB_WORDS = {"whisper": "AI subtitles", "subsearch": "Bazarr search", "verify": "content check", "subsync": "subtitle timing check", "bazarrsync": "Bazarr re-time"}
+JOB_WORDS = {IMPORT_JOB: "check after import", "whisper": "AI subtitles", "subsearch": "Bazarr search", "verify": "content check", "subsync": "subtitle timing check", "bazarrsync": "Bazarr re-time"}
 JOB_SERVICE = {"whisper": "Bazarr", "subsearch": "Bazarr", "bazarrsync": "Bazarr", "verify": "The speech-to-text service", "subsync": "The speech-to-text service", "langdetect": "The speech-to-text service"}
 def plain_failure(kind, err):
     """Q38 (2026-11-18): a failed job's reason in one plain sentence, never the Python error. `err` is the action result ('ERROR URLError(...)' or 'FAILED <sentence>')."""
@@ -5726,10 +5794,11 @@ class Handler(SimpleHTTPRequestHandler):
             app = p.split("/")[2] if len(p.split("/")) > 2 else "sonarr"; ev = body.get("eventType") or ""
             if ev == "Test": return self._json(200, {"ok": True, "hook": HOOK_MARK, "note": "Auditarr hears you"})   # the marker lets the Setup page tell Auditarr from a sign-in page
             if ev not in ("Download", "Upgrade"): return self._json(200, {"ok": True, "ignored": ev})
-            pid = (body.get("series") or body.get("movie") or {}).get("id"); path = (body.get("episodeFile") or body.get("movieFile") or {}).get("path")
+            ttl = body.get("series") or body.get("movie") or {}; pid = ttl.get("id"); path = (body.get("episodeFile") or body.get("movieFile") or {}).get("path")
             if not pid: return self._json(400, {"error": "no series/movie id in the payload"})
-            threading.Thread(target=audit_one, args=(app, pid, path, ev.lower()), daemon=True).start()
-            return self._json(202, {"ok": True, "note": "checking the new file in a few seconds"})
+            try: new_ = queue_import_check(app, pid, path, ev.lower(), str(ttl.get("title") or ""))   # #140: into the line, never a thread per message
+            except Exception as e: note_error("import hook: could not queue the check:", repr(e)); return self._json(503, {"error": "could not queue the check - the nightly run covers this file"})
+            return self._json(202, {"ok": True, "joined": not new_, "note": "checking the new file in a few seconds"})
         if cross_site(self.headers):   # #D: a hidden form or script on another website the browser visits, sending a change with this browser's sign-in or address
             log(f"refused {p} sent from another website ({self.headers.get('Origin') or self.headers.get('Referer') or self.headers.get('Sec-Fetch-Site')})"); return self._json(403, {"error": SAY_OTHER_SITE})
         if p not in ("/login", "/api/logout") and not sent_as_json(self.headers): return self._json(415, {"error": SAY_SEND_AS_PAGE})   # #D: the sign-in form is a form; Sign out has no body
@@ -5871,6 +5940,7 @@ def daemon():
         except Exception as e: log("wrong-track redo:", repr(e))
     if E("JOBS", "on") != "off": threading.Thread(target=_late_repairs, daemon=True).start()   # the staging copy never queues real work
     for q_ in (SUB_Q, VERIFY_Q, WHISPER_Q, FOLLOW_Q): threading.Thread(target=sub_worker, args=(q_,), daemon=True).start()
+    start_import_workers()
     threading.Thread(target=lambda: ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever(), daemon=True).start()
     try:
         c_ = db(); n_ = backfill_changed(c_); c_.close()

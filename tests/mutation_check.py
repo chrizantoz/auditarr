@@ -63,6 +63,9 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("a file last listed on an earlier run counts as gone since last night (#139)", "        if seen < latest[app] - 1: continue", "        if False: continue", "file_gone.py"),
     ("a whole folder gone is one row per episode (#139)", "for grp_ in ([ms] if len(ms) >= FILE_GONE_GROUP else [[x] for x in ms]):", "for grp_ in [[x] for x in ms]:", "file_gone.py"),
     ("a file Auditarr's own re-download took away is 'gone since last night' (#139)", "if os.path.normpath(path) not in listed and os.path.normpath(path) not in ours: cand.append", "if os.path.normpath(path) not in listed: cand.append", "file_gone.py"),
+    ("a season pack starts one import check per episode again (#140)", "        if job is not None:   # the same title again before its check started", "        if False:   # the same title again before its check started", "import_queue.py"),
+    ("every waiting import check starts at the same moment (#140)", "for _ in range(IMPORT_CHECKS): threading.Thread(target=sub_worker, args=(IMPORT_Q,)", "for _ in range(24): threading.Thread(target=sub_worker, args=(IMPORT_Q,)", "import_queue.py"),
+    ("an import check that stops the app is tried again at every restart (#140)", 'gave_up = j["restarts"] >= IMPORT_RESTARTS_MAX', "gave_up = False", "import_queue.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))

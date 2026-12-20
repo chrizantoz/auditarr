@@ -991,6 +991,8 @@ def intent_from_tags(tag_labels):
         elif t == "audit-noremediate": it["noremediate"] = True
     return it
 
+NOFILE = {}; NOFILE_ASK = {}   # QA r4 M5, filled by collect(): app -> {episode/movie id: (parent id, season, episode, monitored)} for every title the app lists with no file now, whatever its
+# air date or monitoring; and app -> {series id: monitored} whose episodes were not asked for (no file at all, nothing to look for) - file_gone_pass asks when one of them had a file on the last run
 MISSING = []   # filled by collect(): dicts(app, kind, id, parent_id, label, path(series/movie folder), released, days, last_search)
 MISSING_EV = {}   # app -> {"queue": {id: txt}, "grab": {id: date}, "fail": {id: date}, "block": {id: n}}
 LAST_SEARCH = {}  # app -> {episode/movie id: 'YYYY-MM-DD'}
@@ -1181,10 +1183,11 @@ def arr_status_line(app, ids):
 def collect(apps, only=None):
     """only={(app, parent_id)}: build items for those titles alone (import hook) without touching the run-wide MISSING/LAST_SEARCH state."""
     items = []; roots = {}; now = datetime.datetime.now(datetime.timezone.utc); min_days = 0 if only else int(setting("MISSING_MIN_DAYS") or 0)
-    if only is None: MISSING.clear(); MISSING_EV.clear(); LAST_SEARCH.clear(); ARR_FOLDERS.clear(); ARR_TITLES.clear()
+    if only is None: MISSING.clear(); MISSING_EV.clear(); LAST_SEARCH.clear(); ARR_FOLDERS.clear(); ARR_TITLES.clear(); NOFILE.clear(); NOFILE_ASK.clear()
     for app, (base, key, kind) in apps.items():
         try:
             tags = {t["id"]: t["label"] for t in api(base, key, "tag")}
+            nofile = NOFILE.setdefault(app, {}) if only is None else {}; keep_nofile = app not in SKIP_MISSING_APPS   # M5: in NOFILE = this app answered in full (M4 takes it out again)
             roots[app] = [r["path"] for r in api(base, key, "rootfolder")]
             if kind == "series":
                 for s in api(base, key, "series"):
@@ -1193,12 +1196,15 @@ def collect(apps, only=None):
                     ARR_TITLES.setdefault(app, {})[s["id"]] = (s.get("title") or "", s.get("path"))
                     intent = intent_from_tags(tags.get(t, "") for t in s.get("tags", []))
                     has_files = series_has_files(s)
-                    if not has_files and not (min_days and s.get("monitored")): continue
+                    if not has_files and not (min_days and s.get("monitored")):
+                        if only is None and keep_nofile and not intent["ignore"]: NOFILE_ASK.setdefault(app, {})[s["id"]] = bool(s.get("monitored"))
+                        continue
                     files = api(base, key, f"episodefile?seriesId={s['id']}") if has_files else []; eps_by_file = {}; season_last = {}
                     all_eps = api(base, key, f"episode?seriesId={s['id']}")
                     for e in all_eps:
                         sn = e.get("seasonNumber", 0); season_last[sn] = max(season_last.get(sn, 0), e.get("episodeNumber", 0))
                         if e.get("lastSearchTime"): LAST_SEARCH.setdefault(app, {})[e["id"]] = e["lastSearchTime"][:10]
+                        if keep_nofile and not e.get("hasFile") and not intent["ignore"]: nofile[e["id"]] = (s["id"], sn, e.get("episodeNumber"), bool(s.get("monitored") and e.get("monitored")))
                         if e.get("hasFile") and e.get("episodeFileId"): eps_by_file.setdefault(e["episodeFileId"], []).append(e)
                         elif min_days and s.get("monitored") and e.get("monitored") and not e.get("hasFile") and sn > 0 and (e.get("airDateUtc") or e.get("releaseDate")) and not intent["ignore"]:
                             try: aired = datetime.datetime.fromisoformat(e["airDateUtc"].replace("Z", "+00:00")) if e.get("airDateUtc") else datetime.datetime.fromisoformat(e["releaseDate"]).replace(tzinfo=datetime.timezone.utc); days = (now - aired).days
@@ -1226,6 +1232,7 @@ def collect(apps, only=None):
                     intent = intent_from_tags(tags.get(t, "") for t in m.get("tags", []))
                     if m.get("lastSearchTime"): LAST_SEARCH.setdefault(app, {})[m["id"]] = m["lastSearchTime"][:10]
                     if not m.get("hasFile"):
+                        if keep_nofile and not intent["ignore"]: nofile[m["id"]] = (m["id"], None, None, bool(m.get("monitored")))
                         if min_days and m.get("monitored") and m.get("isAvailable") and not intent["ignore"]:
                             rel = m.get("digitalRelease") or m.get("physicalRelease") or m.get("inCinemas")
                             try: rd = datetime.datetime.fromisoformat(rel.replace("Z", "+00:00")) if rel else None
@@ -1243,7 +1250,7 @@ def collect(apps, only=None):
         except Exception as e:
             log(f"{app}: API error {e!r} - skipped this run"); roots.pop(app, None); dep_status(app, False, repr(e))
             items[:] = [i for i in items if i["app"] != app]   # QA r4 M4: skipped means all of it. A list that broke off partway used to count as the app's whole answer,
-            if only is None: MISSING[:] = [m for m in MISSING if m["app"] != app]; LAST_SEARCH.pop(app, None)   # and the rows of every title it had not reached were closed, then announced as new the next night
+            if only is None: MISSING[:] = [m for m in MISSING if m["app"] != app]; LAST_SEARCH.pop(app, None); NOFILE.pop(app, None); NOFILE_ASK.pop(app, None)   # and the rows of every title it had not reached were closed, then announced as new the next night
     return items, roots
 
 # ---------- state ----------
@@ -1472,26 +1479,65 @@ def file_gone_fid(app, folder): return -(2_000_000_000 + int(hashlib.sha1(f"{app
 def file_gone_state(conn):
     try: return json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone'").fetchone() or ["{}"])[0]) or {}
     except ValueError: return {}
-def file_gone_pass(conn, items, missing, started):
-    """#139: which missing episodes/movies had a file on the last run. The probe table already has a row per file the arrs listed; each run stamps
-    those rows with the run's time and the episode/movie ids the file belongs to. A row that was stamped on the app's latest run, is not listed
-    now, and belongs to an id that is missing now, is a file that went away since. -> {"app|id": [old path, last seen]}, kept in kv for as long
-    as the title stays missing (so night two still says what happened). A file Auditarr's own re-download took away is not one of these."""
-    listed = {os.path.normpath(it["path"]) for it in items if it.get("path")}; answered = {it["app"] for it in items} | {m["app"] for m in missing}
-    want = {(m["app"], m["id"]) for m in missing}; latest = {}; cand = []
+def file_gone_pass(conn, items, missing, started, apps=None):
+    """#139: which episodes/movies had a file on the last run and have none now. The probe table already has a row per file the arrs listed; each
+    run stamps those rows with the run's time and the episode/movie ids the file belongs to. A row that was stamped on the app's latest run, is not
+    listed now, and belongs to an id the app still lists WITHOUT a file (NOFILE), is a file that went away since. -> {"app|id": [old path, last seen]},
+    kept in kv for as long as the title has no file (so night two still says what happened).
+    QA r4 M5: the app's own list decides, not the 'missing' check - so the air date, MISSING_MIN_DAYS, specials and monitoring play no part. A title
+    deleted from the app is in no list and is not reported; an upgraded or renamed file belongs to a title that has a file.
+    Not one of these: a file Auditarr itself took away since the app last listed it (the archive; a re-download)."""
+    listed = {os.path.normpath(it["path"]) for it in items if it.get("path")}; answered = set(NOFILE); latest = {}; cand = []; archived = {}
     ours = {os.path.normpath(r[0]) for r in conn.execute("SELECT orig_path FROM regrab") if r[0]}
+    for dest, e in trash_log().items():   # M5: the archive unmonitors a season and moves its files to the trash - that is not "something removed it"
+        if not os.path.normpath(dest).startswith(os.path.join(os.path.normpath(TRASH_DIR), "archive") + os.sep): continue
+        try: archived[os.path.normpath(e["orig"])] = datetime.datetime.fromisoformat(e["ts"]).timestamp()
+        except ValueError: pass
     for path, seen, owner in conn.execute("SELECT path, seen, owner FROM probe WHERE seen IS NOT NULL AND owner IS NOT NULL"):
-        app, _, ids = owner.partition("|"); latest[app] = max(latest.get(app, 0), seen)
-        if os.path.normpath(path) not in listed and os.path.normpath(path) not in ours: cand.append((app, path, seen, ids))
-    gone = {k: v for k, v in file_gone_state(conn).items() if (k.split("|")[0], int(k.split("|")[1])) in want or k.split("|")[0] not in answered}   # an app that did not answer keeps its entries
+        app, _, ids = owner.partition("|"); latest[app] = max(latest.get(app, 0), seen); n_ = os.path.normpath(path)
+        if n_ not in listed and n_ not in ours and archived.get(n_, 0) < seen - 1: cand.append((app, path, seen, ids))
+    cand = [c for c in cand if c[2] >= latest[c[0]] - 1]   # last listed on an earlier run: gone before last night, not since
+    try: carried = [tuple(c) for c in json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone_ask'").fetchone() or ["[]"])[0]) if os.path.normpath(c[1]) not in listed]   # see 'later' below
+    except (ValueError, TypeError, IndexError): carried = []
+    cand = list(dict.fromkeys(cand + carried)); later = []; state = file_gone_state(conn); unsure = set()
+    # a show with no file left whose episodes collect() did not ask for (not monitored, or the missing check is off): ask now, once per show -
+    # for a file that went since the last run, and for one already on the list (its row closes when the app says the file is back)
+    for (app, path, seen, ids), key in [(c, None) for c in cand] + [((k.split("|")[0], v[0], v[1], k.split("|")[1]), k) for k, v in state.items()]:
+        if app not in answered:
+            if key is None and (app, path, seen, ids) in carried: later.append((app, path, seen, ids))
+            continue
+        if all(int(i) in NOFILE[app] for i in ids.split(",") if i): continue
+        sid = next((i for i in NOFILE_ASK.get(app, {}) if (ARR_TITLES.get(app, {}).get(i) or ("", None))[1] and under(os.path.normpath(path), os.path.normpath(ARR_TITLES[app][i][1]))), None)
+        if (app, sid) in unsure and key: unsure.add(key)
+        if sid is None or (app, sid) in unsure or not apps or app not in apps: continue
+        try:
+            for e in api(apps[app][0], apps[app][1], f"episode?seriesId={sid}"):
+                if not e.get("hasFile"): NOFILE[app][e["id"]] = (sid, e.get("seasonNumber", 0), e.get("episodeNumber"), bool(NOFILE_ASK[app][sid] and e.get("monitored")))
+            NOFILE_ASK[app].pop(sid, None)
+        except Exception as e_:
+            log(f"file gone: {app} did not list the episodes of series {sid} ({e_!r}) - asked again on the next run"); unsure.add((app, sid)); unsure.add(key) if key else later.append((app, path, seen, ids))
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone_ask', ?)", (json.dumps(later),))   # tonight's stamp moves the app's "last run" on; these are looked at again all the same
+    gone = {k: v for k, v in state.items() if int(k.split("|")[1]) in NOFILE.get(k.split("|")[0], {}) or k.split("|")[0] not in answered or k in unsure}   # an app that did not answer keeps its entries
     for app, path, seen, ids in cand:
-        if seen < latest[app] - 1: continue   # last listed on an earlier run: gone before last night, not since
         for i in ids.split(","):
-            if i and (app, int(i)) in want: gone.setdefault(f"{app}|{i}", [path, seen])
+            if i and int(i) in NOFILE.get(app, {}): gone.setdefault(f"{app}|{i}", [path, seen])
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone),))
     stamp = [(started, f"{it['app']}|{','.join(str(i) for i in (it.get('ep_ids') or [])) if it['kind'] == 'series' else it['parent_id']}", it["path"]) for it in items if it.get("path")]
     for n in range(0, len(stamp), 2000): conn.executemany("UPDATE probe SET seen=?, owner=? WHERE path=?", stamp[n:n + 2000]); conn.commit()   # short bursts: a button pressed meanwhile gets through
     conn.commit(); return gone
+def file_gone_titles(gone, missing):
+    """M5: the titles the 'file gone' rows are about, shaped like MISSING's entries. One that the missing check also lists keeps that entry (same label);
+    the others (aired too recently for it, a special, not monitored, the check switched off) are built from the app's own list - and remembered with
+    the entry, for a night on which the app does not list that show's episodes."""
+    by = {(m["app"], m["id"]): m for m in missing}; out = []
+    for k, g in gone.items():
+        app, _, i = k.partition("|"); i = int(i); m = by.get((app, i)); nf = NOFILE.get(app, {}).get(i)
+        if nf:
+            pid, sn, en, mon = nf; title, folder = ARR_TITLES.get(app, {}).get(pid) or ("?", None)
+            g[2:] = [pid, title if sn is None else f"{title} S{sn:02d}E{en:02d}" if en is not None else f"{title} (season {sn})", folder, not mon]
+        if m is None and len(g) >= 6: m = dict(app=app, id=i, parent_id=g[2], label=g[3], path=g[4], unmonitored=g[5])
+        if m: out.append(m)
+    return sorted(out, key=lambda m: (m["app"], m["label"]))
 def file_gone_rows(gone, missing):
     """-> ([(app, fid, severity, label, path, detail)], {(app, id)} these rows speak for). FILE_GONE_GROUP or more from one folder are one row about the folder."""
     by = {}; rows = []; covered = set(); when = lambda ts: datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
@@ -1500,7 +1546,9 @@ def file_gone_rows(gone, missing):
         if g and m["app"] not in SKIP_MISSING_APPS: by.setdefault((m["app"], m["parent_id"], os.path.dirname(g[0])), []).append((m, g)); covered.add((m["app"], m["id"]))
     for (app, pid, folder), ms in by.items():
         tail = f"{app.capitalize()}'s History says what removed it (look for 'missing from disk'); a search brings it back"
+        own_tail = tail
         for grp_ in ([ms] if len(ms) >= FILE_GONE_GROUP else [[x] for x in ms]):
+            tail = own_tail + (f" ({app.capitalize()} does not monitor {'it' if len(grp_) == 1 else 'them'}, so it will not download {'it' if len(grp_) == 1 else 'them'} again on its own)" if all(m.get("unmonitored") for m, _ in grp_) else "")   # M5
             ids = [m["id"] for m, _ in grp_]; queued = all(MISSING_EV.get(app, {}).get("queue", {}).get(i) for i in ids); status = arr_status_line(app, ids)[:300]; seen = max(g[1] for _, g in grp_)
             if len(grp_) == 1: rows.append((app, -ids[0], "low" if queued else "medium", grp_[0][0]["label"], grp_[0][1][0], f"had a file until {when(seen)}, none now: {grp_[0][1][0]} | {status} - {tail}"))
             else:
@@ -2788,7 +2836,8 @@ def run_once():
         n_sd += conn.execute("UPDATE finding SET severity='low', detail=? || ' || ' || detail WHERE app=? AND label=? AND check_code=? AND resolved_at IS NULL AND detail NOT LIKE '[two releases agree%'",
                              (f"[two releases agree: the re-grabbed replacement has the same {code_} - probably not a defect; re-grab hidden, ignore it if you agree]", app_, label_, code_)).rowcount
     if n_sd: conn.commit(); log(f"same-defect: {n_sd} finding(s) downgraded to low (two releases agree)")
-    gone_rows, gone_ids = file_gone_rows(file_gone_pass(conn, items, MISSING, started), MISSING)   # #139: a file that was here on the last run is its own kind, not "may not exist on your indexers"
+    gone_ = file_gone_pass(conn, items, MISSING, started, apps); gone_rows, gone_ids = file_gone_rows(gone_, file_gone_titles(gone_, MISSING))
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone_),)); conn.commit()   # M5: with each title's name, as file_gone_titles left it   # #139: a file that was here on the last run is its own kind, not "may not exist on your indexers"
     for app_, fid_, sev_, label_, path_, detail_ in gone_rows: upsert(app_, fid_, "FILE_GONE", sev_, label_, path_, detail_)
     if gone_rows: log(f"file gone: {len(gone_ids)} title(s) had a file on the last run and have none now ({len(gone_rows)} row(s))")
     for mi_ in MISSING:

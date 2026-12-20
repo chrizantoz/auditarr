@@ -2326,6 +2326,9 @@ def gave_up(conn):
 # before the press; the first time that check looks at the fixed file again, its answer is noted too. The same answer on the very file the fix left
 # (same size and mtime) retires that button for that file: the row says when it was tried and what to try next. A changed file brings it back.
 # Whatever cannot be measured (no detail, a file that cannot be read, a fix that only queued a job) changes nothing: the button stays as before.
+# QA r4 L6, Re-time: "the very file" is the subtitle file the row names (its size and mtime), not the video - another subtitle file is another try -
+# and "the same answer" compares the lateness rounded to the nearest half second (3.1 s and 3.2 s are both 3.0 s; a quarter rounds up, 3.25 s is 3.5 s),
+# because two measurements of the same subtitles differ by a tenth. A track built into the video is still the video file.
 RETIRE_NEXT = {"subsync_fix": "'Find subtitles' gets a different file, or 'Make AI subtitles' makes one from the audio.", "fixsync": "'Download a better copy' gets a different release.",
                "subtag": "'Find subtitles' gets a separate subtitle file, or 'Make AI subtitles' makes one.", "fixheader": "", "remuxmkv": "", "fixtag": "",
                ("fixtag", "UND_AUDIO_NO_SUBS"): "'Detect the language' listens to the audio and labels what it hears."}
@@ -2333,26 +2336,35 @@ def check_said(detail):
     """What a check said, without what may differ between two looks at the same file: the row's verdict/working prefix, sample counts in brackets."""
     d = re.sub(r"^\[[^\]]*\] \|\| ", "", str(detail or "")); d = re.sub(r"\s*\([^)]*\)", "", d); d = re.sub(r";[^|;]*second look", "", d)
     return " ".join(d.split())
+def tried_file(kind, f):
+    """The file a fix button's try is about: the row's file; for Re-time the subtitle file the row names (L6)."""
+    m = re.search(r"src=sidecar:(.+?)(?: \||$)", str(f.get("detail") or "")) if kind == "subsync_fix" else None
+    if m: return m.group(1)   # L6: the subtitle file
+    return f["path"]
+def tried_said(kind, detail):
+    """check_said for a fix button's before/after. Re-time: the lateness to the nearest half second (L6; halves of a half round up)."""
+    d = check_said(detail)
+    return re.sub(r"(\d+(?:\.\d+)?)s (late|early)", lambda m: f"{int(float(m.group(1)) * 2 + 0.5) / 2:.1f}s {m.group(2)}", d) if kind == "subsync_fix" else d
 def _size_mtime(path):
     try: st = os.stat(path); return (st.st_size, st.st_mtime)
     except OSError: return None
 def fix_tried(conn, kind, f, now=None):
     """A fix button finished on this file: note what its check said before the press, and which file (size, mtime) the fix left behind."""
     if kind not in RETIRE_NEXT or not f or not f.get("path") or not check_said(f.get("detail")): return
-    sm = _size_mtime(f["path"])
-    if sm: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", (kind, f["path"], f.get("check"), check_said(f["detail"]), sm[0], sm[1], now or time.time()))
+    sm = _size_mtime(tried_file(kind, f))
+    if sm: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", (kind, f["path"], f.get("check"), tried_said(kind, f["detail"]), sm[0], sm[1], now or time.time()))
 def fix_looked_again(conn, code, path, detail, started):
     """A check wrote its finding. Its first look after a fix, at the very file the fix left, is the 'after'. A changed file drops the note."""
     for kind, size, mt, ts in conn.execute("SELECT kind, size, mtime, ts FROM fixtry WHERE path=? AND check_code=? AND after IS NULL", (path, code)).fetchall():
         if float(started) <= ts: continue   # this look began before the fix was done: it may have read the old file
-        if _size_mtime(path) != (size, mt): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", (kind, path)); continue
-        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (check_said(detail), kind, path))
+        if _size_mtime(tried_file(kind, dict(path=path, detail=detail))) != (size, mt): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", (kind, path)); continue
+        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (tried_said(kind, detail), kind, path))
 def fix_retired(conn, f):
     """{kind: sentence} for the fix buttons this row no longer offers: tried on this very file, and its check said the same afterwards. Reads only."""
     out = {}
     if not f or not f.get("path"): return out
     for kind, size, mt, ts, after in conn.execute("SELECT kind, size, mtime, ts, after FROM fixtry WHERE path=? AND check_code=? AND after IS NOT NULL AND after=before", (f["path"], f.get("check"))).fetchall():
-        if after != check_said(f.get("detail")) or _size_mtime(f["path"]) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
+        if after != tried_said(kind, f.get("detail")) or _size_mtime(tried_file(kind, f)) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
         nxt = RETIRE_NEXT.get((kind, f.get("check"))) or RETIRE_NEXT.get(kind)
         out[kind] = f"Tried on {time.strftime('%Y-%m-%d', time.localtime(ts))}, no change." + (f" Next: {nxt}" if nxt else "")
     return out

@@ -12,7 +12,7 @@ Auditarr opens your video files, so it must see them **at the same path your arr
 2. Set **TZ**, check the **Media** path (see above), leave everything else.
 3. Apply, then open the Web UI (port 3091).
 4. **Setup tab**: paste the address and API key of Sonarr, Radarr, Bazarr, Plex. Press **Test** on each; green means it works. **Save connections**.
-5. Step 3 on that page: **Start the first audit**. It opens every file once, about 25 minutes per 10,000 files. The page shows progress. From then on it runs every night at RUN_AT.
+5. Step 3 on that page: **Start the first audit**. It opens every file once, about 25 minutes per 10,000 files. Not sure yet? **Try one show** under that button checks a single show in about two minutes (type a title, or leave the box empty and Auditarr picks one) and changes nothing in your library. While either runs, **Today** says how far it is, for example "checked 1,200 of 14,000 · about 18 minutes left". From then on it runs every night at RUN_AT.
 
 Not in your Apps tab yet? The feed refreshes within a few hours. Meanwhile, add the template repository `https://github.com/chrizantoz/unraid-templates` by hand under Docker → Template Repositories. The template is also kept in this repository: `docs/unraid-template.xml`.
 

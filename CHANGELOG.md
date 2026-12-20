@@ -14,7 +14,7 @@ All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizan
 - Fix: number settings have limits. A value outside its range (or nan/inf) is refused with "must be between X and Y"; a bad value that is already saved is pulled into range when read, so the nightly audit still runs.
 - Tests: `tests/import_queue.py`, `tests/try_one_show.py` and `tests/input_hardening.py` are new; `tests/file_gone.py` grew from 23 to 44 checks; 13 new mutants.
 
-## v0.13.0 — unreleased
+## v0.13.0 — 2026-12-20
 - New (#139): **File gone since last night** (`FILE_GONE`, medium). An episode or movie that had a file on the last run and has none now was reported like any other missing one: low, "may simply not exist on your indexers". It is now its own kind of row with the old path and when the file was last there. Three or more from one folder (a whole season) are one row about the folder. The explanation says where to look first (the app's History shows "missing from disk") and **Search now** brings it back, for the folder row every episode at once. The first night after updating only records what is there; the comparison starts the night after.
 
 ## v0.12.0 — 2026-12-18

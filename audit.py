@@ -2735,9 +2735,9 @@ def space_view(conn):
     return out
 def ui_archive(conn, body, actor):
     """{id: 'app|parent|season'} -> unmonitor that season/movie in its arr and move its files to the trash (archive retention)."""
-    apps = arr_apps(); m_ = re.fullmatch(r"([^|]*)\|([0-9]{0,9})\|([0-9]{0,4})", body.get("id") or "||")
-    if not m_: return 400, {"error": "id must look like app|title number|season number, for example sonarr|12|3"}
-    app, pid, season = m_.groups(); pid = int(pid or 0); season = int(season) if season not in ("", None) else None
+    apps = arr_apps(); parts = (body.get("id") or "||").split("|")   # plain split and digit checks, no regex on what a request sends
+    if len(parts) != 3 or not all(len(x) <= 9 and (not x or (x.isascii() and x.isdigit())) for x in parts[1:]): return 400, {"error": "id must look like app|title number|season number, for example sonarr|12|3"}
+    app, pid, season = parts; pid = int(pid or 0); season = int(season) if season not in ("", None) else None
     if app not in apps: return 400, {"error": "unknown app"}
     base, key, kind = apps[app]; moved = 0; freed = 0
     if kind == "series" and season is None: return 400, {"error": "which season? The id of a series needs one, for example sonarr|12|3"}   # before anything is sent to the app

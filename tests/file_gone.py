@@ -3,7 +3,7 @@ with the old path and when it was last there, not a low "may simply not exist on
 folder. The row stays that kind on the nights after, closes when the file is back, and its search asks the app for every title it speaks for.
 Two whole audits against the fake stack (tests/mock_stack.py), in-process; ffprobe is not needed (the files are stand-ins).
 Run: python tests/file_gone.py   Exit 1 on failure."""
-import os, shutil, sys, tempfile, time
+import os, shutil, sys, tempfile, time, urllib.error
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 T = tempfile.mkdtemp(prefix="auditarr-gone-"); os.environ.update(CONFIG_DIR=T, REPORT_DIR=T, ARR_CONFIG_DIR=os.path.join(T, "none"), HOST_IP="", WHISPARR_APIKEY="", SPORTARR_APIKEY="", BAZARR_APIKEY="", PLEX_TOKEN="")
 import mock_stack  # noqa: E402
@@ -119,6 +119,25 @@ c = audit.db(); f3 = lose(13)["path"]; os.remove(f3)
 c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time(), "sonarr", "series", 1, 13, "[103]", "Alpha Show S01E03", f3, "done")); c.commit(); c.close()
 audit.run_once(); r5 = rows()
 check("a file that Auditarr's own re-download replaced is never a 'file gone' row", not [r for r in of(r5, "FILE_GONE") if r["label"] == "Alpha Show S01E03"] and [r for r in of(r5, "MISSING_EPISODE") if r["label"] == "Alpha Show S01E03"], r5)
+
+# ---- QA r4 M4: Sonarr answers for the first show and fails for the second. That is "skipped this run" for all of Sonarr, not "the second show has nothing".
+def open_rows(app):
+    c_ = audit.db()
+    try: return {(r[0], r[1], r[2]) for r in c_.execute("SELECT id, check_code, first_seen FROM finding WHERE resolved_at IS NULL AND app=?", (app,))}
+    finally: c_.close()
+s_before = open_rows("sonarr"); m_before = open_rows("radarr"); real_api = audit.api
+def half(base, key, path, *a, **kw):
+    if path == "episode?seriesId=2": raise urllib.error.HTTPError(f"{base}/api/v3/{path}", 500, "Internal Server Error", {}, None)
+    return real_api(base, key, path, *a, **kw)
+time.sleep(1.2); audit.api = half; audit.run_once(); audit.api = real_api   # (nights are told apart by more than a second)
+check("an app that fails partway: none of its open rows is closed (the show it did not reach, and the one it did)", open_rows("sonarr") == s_before and len(s_before) >= 4, (sorted(s_before), sorted(open_rows("sonarr"))))
+check("...the other app's rows are untouched, and the page says Sonarr was not heard", open_rows("radarr") == m_before and "sonarr" in audit.degraded(), (audit.degraded(), sorted(open_rows("radarr"))))
+again = lose(71)["path"]; os.remove(again)   # the next day one more episode of the show Sonarr had not reached loses its file
+time.sleep(1.2)   # a row closed within the last second is left alone (a button pressed mid-run); these nights are that close together
+audit.run_once(); r6 = rows(); f6 = [r for r in of(r6, "FILE_GONE") if r["path"] == season2]; f6 = [r for r in of(r6, "FILE_GONE") if r["path"] == season2]
+check("...and a file that goes the day after is still a 'file gone' row: the night Sonarr was skipped is not counted as its last run", len(f6) == 1 and f6[0]["detail"].startswith("3 files gone") and "S02E01" in f6[0]["detail"]
+      and not [r for r in of(r6, "MISSING_EPISODE") if r["label"] == "Harbour Lights S02E01"], r6)
+check("...the rows from before that night are the same rows, not new ones", {(i, f) for i, c_, f in s_before if c_ == "MISSING_EPISODE"} == {(i, f) for i, c_, f in open_rows("sonarr") if c_ == "MISSING_EPISODE"}, sorted(open_rows("sonarr")))
 
 srv.shutdown(); shutil.rmtree(T, ignore_errors=True)
 bad = results.count(False); print(f"\n{len(results) - bad}/{len(results)} passed"); sys.exit(1 if bad else 0)

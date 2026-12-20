@@ -1242,6 +1242,8 @@ def collect(apps, only=None):
             dep_status(app, True)
         except Exception as e:
             log(f"{app}: API error {e!r} - skipped this run"); roots.pop(app, None); dep_status(app, False, repr(e))
+            items[:] = [i for i in items if i["app"] != app]   # QA r4 M4: skipped means all of it. A list that broke off partway used to count as the app's whole answer,
+            if only is None: MISSING[:] = [m for m in MISSING if m["app"] != app]; LAST_SEARCH.pop(app, None)   # and the rows of every title it had not reached were closed, then announced as new the next night
     return items, roots
 
 # ---------- state ----------

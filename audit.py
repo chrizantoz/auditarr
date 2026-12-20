@@ -135,6 +135,26 @@ def sent_as_json(headers):
     """#D: the page sends every change as application/json. A plain form or text body is what another site can send without asking the
     browser first, so a change in any other form is refused."""
     return (headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json"
+BODY_SHAPE = {   # QA r4 M1/M2: what each change may carry. One check where the request comes in (body_shape), instead of one per button.
+    "/api/act": {"id": "text", "action": "text", "lang": "text"}, "/api/act_bulk": {"ids": "texts", "action": "text", "lang": "text"},
+    "/api/ignore": {"id": "text", "code": "text", "show": "text"}, "/api/restore": {"dest": "text"}, "/api/purge": {"kind": "text"},
+    "/api/settings": {"set": "values", "reset": "all-or-texts"}, "/api/orphan_skip": {"folder": "text"},
+    "/api/whisper": {"show": "text", "movie": "text", "season": "whole"}, "/api/subsync": {"show": "text", "movie": "text", "season": "whole"},
+    "/api/retry_job": {"id": "whole"}, "/api/search_show": {"show": "text"}, "/api/hook_setup": {"app": "text"},
+    "/api/test_connection": {"kind": "text", "url": "text", "key": "text"}, "/api/archive": {"id": "text"}, "/api/whisper_progress": {"lines": "list", "container": "text"}}
+SHAPE_WORDS = {"text": "text", "whole": "a whole number", "texts": "a list of texts", "values": "a group of settings, each with one text or number as its value", "all-or-texts": 'a list of setting names, or "all"', "list": "a list"}
+def body_shape(path, body):
+    """-> None when the body of a change is usable, else one plain sentence for a 400. An object is required everywhere; the fields named in
+    BODY_SHAPE must have their kind when they are sent at all (a missing or empty one is each button's own business)."""
+    if not isinstance(body, dict): return 'Send one JSON object, for example {"id": "..."}. This was ' + ("nothing" if body is None else "a list" if isinstance(body, list) else "a single value") + "."
+    text = lambda v: isinstance(v, str) and "\x00" not in v
+    ok = {"text": text, "whole": lambda v: (isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2 ** 31) or (isinstance(v, str) and re.fullmatch(r"[0-9]{0,9}", v) is not None),
+          "texts": lambda v: isinstance(v, list) and all(text(x) for x in v), "list": lambda v: isinstance(v, list),
+          "values": lambda v: isinstance(v, dict) and all(isinstance(x, (str, int, float)) for x in v.values()),
+          "all-or-texts": lambda v: v == "all" or (isinstance(v, list) and all(text(x) for x in v))}
+    for field, kind in BODY_SHAPE.get(path, {}).items():
+        if body.get(field) is not None and not ok[kind](body[field]): return f'"{field}" must be {SHAPE_WORDS[kind]}.'
+    return None
 HOME_NETS = ("10.0.0.0/8", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128")   # #E: may change things with no password set (plus the docker host, GATEWAY_IP).
 # 172.16.0.0/12 is left out on purpose: in Docker that is where other containers come from, a reverse proxy that forwards outside visitors included.
 PROXY_NETS = HOME_NETS + ("172.16.0.0/12", "fc00::/7")   # #E: private and loopback addresses, where a reverse proxy can sit: the only places a Remote-User header is believed from
@@ -2620,9 +2640,12 @@ def space_view(conn):
     return out
 def ui_archive(conn, body, actor):
     """{id: 'app|parent|season'} -> unmonitor that season/movie in its arr and move its files to the trash (archive retention)."""
-    apps = arr_apps(); app, pid, season = (body.get("id") or "||").split("|"); pid = int(pid or 0); season = int(season) if season not in ("", None) else None
+    apps = arr_apps(); m_ = re.fullmatch(r"([^|]*)\|([0-9]{0,9})\|([0-9]{0,4})", body.get("id") or "||")
+    if not m_: return 400, {"error": "id must look like app|title number|season number, for example sonarr|12|3"}
+    app, pid, season = m_.groups(); pid = int(pid or 0); season = int(season) if season not in ("", None) else None
     if app not in apps: return 400, {"error": "unknown app"}
     base, key, kind = apps[app]; moved = 0; freed = 0
+    if kind == "series" and season is None: return 400, {"error": "which season? The id of a series needs one, for example sonarr|12|3"}   # before anything is sent to the app
     if kind == "series":
         srs = api(base, key, f"series/{pid}")
         for se in srs.get("seasons", []):
@@ -3156,7 +3179,8 @@ def plain_error(kind, e):
         if "no route" in rs or "unreachable" in rs: return "No route to that address.", "Is it on another VLAN or a Docker network Auditarr is not part of?"
         return "Cannot connect to that address.", "Check the address, and that the service is running."
     if isinstance(e, TimeoutError) or type(e).__name__ == "timeout": return "That address did not answer in time.", "A firewall, a VLAN, or the wrong port."
-    return f"Unexpected answer from {name}.", repr(e)[:120]
+    if isinstance(e, ValueError) and not isinstance(e, json.JSONDecodeError): return "That address or key cannot be used as typed.", "Write the address like http://192.168.1.10:8989, and paste the key as one line with nothing around it."
+    return f"Unexpected answer from {name}.", f"Open {name} in your browser at that address. If it works there, check the port and the key, then press Test again."
 def discover_services(extra=None):
     """U14 setup auto-discovery: look for Sonarr, Radarr, Whisparr, Bazarr and Plex on the Docker network and the LAN, and say whether a key was found in mounted config files."""
     ports = {"sonarr": 8989, "radarr": 7878, "whisparr": 6969, "sportarr": 1867, "bazarr": 6767, "plex": 32400, "prowlarr": 9696}
@@ -5753,6 +5777,8 @@ class Handler(SimpleHTTPRequestHandler):
         if SANDBOX and not sandbox_rate_ok(self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()): return self._json(429, {"error": "slow down - the playground allows 120 changes a minute per visitor"})
         try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except Exception: return self._json(400, {"error": "bad json"})
+        shape_ = body_shape(p, body)   # QA r4 M1/M2: a list, a number, or a field of the wrong kind is a plain 400 here, never a Python error further down
+        if shape_: return self._json(400, {"error": shape_})
         if p == "/run" or p == "/api/run": return self._run(role_, actor)
         conn = db()
         try:

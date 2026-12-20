@@ -786,9 +786,11 @@ def log_kinds_line(kinds):
     if not new: return ""
     return f"{len(new)} new kind{'s' if len(new) != 1 else ''} of error last night: " + "; ".join(f"{k['label']} ({k['n']} time{'s' if k['n'] != 1 else ''})" for k in new[:3]) + (f"; and {len(new) - 3} more (About)" if len(new) > 3 else "")
 
-PROGRESS = {"phase": "idle", "detail": "", "done": 0, "total": 0, "started": None, "updated": None, "recent": [], "actions": []}
+PROGRESS = {"phase": "idle", "detail": "", "done": 0, "total": 0, "started": None, "updated": None, "recent": [], "actions": [], "phase_started": None, "trial": None}
 def progress(phase=None, detail=None, done=None, total=None, recent=None, action=None):
-    if phase is not None: PROGRESS["phase"] = phase
+    if phase is not None:
+        if phase != PROGRESS["phase"]: PROGRESS["phase_started"] = time.time()   # #19: the time left is worked out per step
+        PROGRESS["phase"] = phase
     if detail is not None: PROGRESS["detail"] = detail
     if done is not None: PROGRESS["done"] = done
     if total is not None: PROGRESS["total"] = total
@@ -801,6 +803,27 @@ def progress(phase=None, detail=None, done=None, total=None, recent=None, action
     except Exception: pass
 
 # ---------- arr clients ----------
+PHASE_COUNT = {"ffprobe": "opened", "checking": "checked"}
+def left_say(secs):
+    """Seconds still to go -> 'about 18 minutes left', rounded the way a person would say it."""
+    m = max(0, secs) / 60
+    if m < 1: return "less than a minute left"
+    if m < 1.5: return "about 1 minute left"
+    if round(m) < 60: return f"about {round(m)} minutes left"
+    h, r = divmod(int(round(m / 5) * 5), 60)
+    return f"about {h} hour{'s' if h > 1 else ''}" + (f" {r} minutes" if r else "") + " left"
+def progress_say(p, now=None):
+    """#19: the running step in words anyone can read: 'checked 1,200 of 14,000 · about 18 minutes left'. The time left is this step's own
+    pace so far (time since it began, per file done) times the files still to go; it is left out until there is a pace to go by.
+    '' when nothing is running or the step has nothing to count."""
+    try: done, total = int(p.get("done") or 0), int(p.get("total") or 0)
+    except (TypeError, ValueError): return ""
+    phase = p.get("phase")
+    if phase in (None, "", "idle", "done", "failed") or total <= 0: return ""
+    done = max(0, min(done, total)); s = f"{PHASE_COUNT.get(phase, 'checked')} {done:,} of {total:,}"
+    t0 = p.get("phase_started"); spent = ((now if now is not None else time.time()) - t0) if t0 else 0
+    if done <= 0 or done >= total or spent < 5: return s
+    return f"{s} · {left_say(spent * (total - done) / done)}"
 def read_key(path):
     m = re.search(r"<ApiKey>([^<]+)</ApiKey>", open(path).read()); return m.group(1) if m else None
 def conn_value(name):
@@ -1490,7 +1513,7 @@ def probe_all(conn, items):
             for it, ok, data in ex.map(work, todo):
                 buf.append((it["path"], it["disk_size"], it["mtime"], time.time(), int(ok), json.dumps(data), PROBE_VERSION)); done += 1
                 if len(buf) >= 200 or time.time() - flushed > 10: flush(); flushed = time.time()
-                if done % 25 == 0: progress(done=done, detail=os.path.basename(it["path"]))
+                if done % 25 == 0 or len(todo) <= 100: progress(done=done, detail=os.path.basename(it["path"]))   # #19: a short list (one show) counts every file
                 if done % 200 == 0: log(f"  probed {done}/{len(todo)}")
     finally: flush()
     rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT path,ok,data FROM probe")}
@@ -2824,7 +2847,7 @@ def run_once():
     started = time.time(); os.makedirs(CONFIG_DIR, exist_ok=True); conn = db(); load_settings(conn)
     log_kinds_begin(conn, started)   # #61: this run's error/warning lines are counted by kind from here
     log(f"run start (ARR_RESCAN={cfg('ARR_RESCAN',ARR_RESCAN)} DEDUPE={cfg('DEDUPE',DEDUPE)} REMEDIATE={cfg('REMEDIATE',REMEDIATE)} PAPERCLIP={cfg('PAPERCLIP',PAPERCLIP)} PLEX={setting('PLEX_CHECK')}/{setting('PLEX_REFRESH')} overrides={OVR} saved={SETTINGS})")
-    PROGRESS["actions"] = []; PROGRESS["recent"] = []; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
+    PROGRESS["actions"] = []; PROGRESS["recent"] = []; PROGRESS["trial"] = None; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
     apps = arr_apps(); items, roots = collect(apps); remember_roots(conn, apps, roots)   # #97: Setup and Settings say when a skipped folder lies outside them
     if not items: log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
     if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
@@ -3376,7 +3399,7 @@ def ui_setup(conn):
     runs = conn.execute("SELECT count(*) FROM run WHERE finished IS NOT NULL").fetchone()[0]
     required_ok = all(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr")) and any(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr"))
     roots = [r for x in services for r in x.get("roots", [])]
-    return dict(services=services, first_run_done=runs > 0, runs=runs, complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok, orphan_skip=orphan_skip_info(conn),
+    return dict(services=services, first_run_done=runs > 0, runs=runs, trial=trial_last(conn), complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok, orphan_skip=orphan_skip_info(conn),
                 media_visible=all(r["visible"] for r in roots) if roots else None, roots=roots, data_dir="/data", hint="Mount the folder that holds your media at the same path the arrs use (e.g. -v /mnt/user/media:/data/media), or the audit cannot open the files.")
 def hook_token(conn):
     r = conn.execute("SELECT v FROM kv WHERE k='webhook_token'").fetchone()
@@ -3601,6 +3624,74 @@ def audit_one(app, parent_id, path, reason, job=None):
         if job is not None: job["label"] = label; _job_save(job)   # the jobs table then names what was checked and finds its outcome
     except Exception as e: note_error("import hook failed:", repr(e)); return "failed"
     finally: conn.close()
+# ---------- #19: try it on one show first ----------
+# Before the first whole audit (about 25 minutes per 10,000 files) a new user can have ONE show checked: the same listing, file opening and checks,
+# for that show only, done in a couple of minutes. It stores the findings and nothing else: no run is recorded (the first audit is still ahead),
+# no finding of another title is closed, nothing on disk or in the arrs is touched, no push is sent.
+TRIAL_IDEAL = 20   # episodes: long enough to show something, short enough to be done in about two minutes
+def pick_trial_show(shows, want=""):
+    """shows = [(app, id, title, files)] -> the one to try, or None. A typed title wins: the exact title, else one that starts with it, else one
+    that contains it (case and extra spaces ignored; the shortest such title). With nothing typed: the show closest to TRIAL_IDEAL files."""
+    have = [s for s in shows if s[3] and s[3] > 0]; norm = lambda t: " ".join(str(t or "").lower().split()); w = norm(want)
+    if not w: return min(have, key=lambda s: (abs(s[3] - TRIAL_IDEAL), norm(s[2]), s[0], s[1]), default=None)
+    for test in (lambda t: t == w, lambda t: t.startswith(w), lambda t: w in t):
+        hit = sorted((s for s in have if test(norm(s[2]))), key=lambda s: (len(norm(s[2])), norm(s[2]), s[0], s[1]))
+        if hit: return hit[0]
+    return None
+def trial_shows(apps):
+    """Every show the series apps list -> [(app, id, title, files)]. Sonarr and friends first; Whisparr only when it is the only one."""
+    kinds = [a for a, v in apps.items() if v[2] == "series"]; kinds = [a for a in kinds if a != "whisparr"] or kinds; out = []
+    for app in sorted(kinds):
+        base, key, _ = apps[app]
+        out += [(app, s["id"], s.get("title") or "", int((s.get("statistics") or {}).get("episodeFileCount") or 0)) for s in api(base, key, "series")]
+    return out
+def try_one_show(app, sid, title, actor):
+    """List that one show, open its files, run the checks, store what they find. Progress is reported like a whole audit's."""
+    started = time.time(); conn = db()
+    try:
+        PROGRESS["actions"] = []; PROGRESS["recent"] = []; PROGRESS["trial"] = dict(title=title, state="running")
+        progress("listing", f"asking {app.capitalize()} for the files of {title}", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
+        apps = arr_apps(); items, _ = collect({app: apps[app]}, only={(app, int(sid))}) if app in apps else ([], {})
+        if not items: PROGRESS["trial"] = dict(title=title, state="failed"); progress("failed", f"{app.capitalize()} listed no files for {title}"); return
+        probe_all(conn, items)
+        bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores(); load_hardsub(conn); profile = series_language_profile(items); rt_profile = season_runtime_profile(items); out = []
+        progress("checking", f"running the checks on {title}", 0, len(items))
+        for n_it, it in enumerate(items):
+            for code, sev, detail in check(it, bz_eps, bz_movs, profile, rt_profile):
+                fidh = hashlib.sha1(f"{app}|{it['fid']}|{code}".encode()).hexdigest()[:16]
+                if ignored(rules, code, it["label"], fidh): continue
+                upsert_finding(conn, fidh, app, it["fid"], code, sev, it["label"], it["path"], detail, started); out.append(code)
+                progress(recent=[f"[{sev}] {code}: {it['label']} - {detail}"])
+            progress(done=n_it + 1)
+        flush_hardsub(conn); conn.commit()
+        res = dict(title=title, app=app, files=len(items), findings=len(out), seconds=round(time.time() - started), at=datetime.datetime.now().isoformat(timespec="minutes"), state="done")
+        conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('trial_run', ?)", (json.dumps(res),)); conn.commit()
+        record_action(conn, "on", "try-one", app, sid, title, f"one show checked before the whole library, started by {actor}", f"{len(items)} file(s) checked, {len(out)} finding(s)" if out else f"{len(items)} file(s) checked, clean")
+        refresh_reports(conn); log(f"try on one show: {title} -> {len(items)} file(s), {len(out)} finding(s) in {res['seconds']}s")
+        PROGRESS["trial"] = res; progress("done", f"tried on {title}: {len(items)} file(s) checked, {len(out)} finding(s)", len(items), len(items))
+    finally: conn.close()
+def guarded_try(app, sid, title, actor):
+    if not RUN_LOCK.acquire(blocking=False): log("try on one show: an audit is already running"); return
+    try: try_one_show(app, sid, title, actor)
+    except Exception as e:
+        note_error("try on one show failed:", repr(e)); PROGRESS["trial"] = dict(title=title, state="failed"); progress("failed", repr(e))
+    finally: RUN_LOCK.release()
+def trial_last(conn):
+    try: return json.loads((conn.execute("SELECT v FROM kv WHERE k='trial_run'").fetchone() or ["null"])[0])
+    except Exception: return None
+def ui_try_one(conn, body, actor):
+    """{show: title or ''} -> starts the one-show check in the background. 202 with the show it picked."""
+    want = str(body.get("show") or "").strip()[:200]
+    if RUN_LOCK.locked(): return 409, {"error": "An audit is already running. It finishes by itself; Today shows how far it is."}
+    try: shows = trial_shows(arr_apps())
+    except Exception as e: return 502, {"error": f"Sonarr did not answer when asked for its shows ({str(e)[:120]}). Test the connection on the Setup page, then try again."}
+    pick = pick_trial_show(shows, want)
+    if not pick:
+        return 404, {"error": (f"No show called '{want}' with files was found. Check the spelling (as Sonarr writes it), or leave the box empty and Auditarr picks one." if want
+                               else "No show with files was found, so there is nothing to try on. Start the first audit instead.")}
+    app, sid, title, files = pick; log(f"try on one show: {title} ({app} {sid}, {files} file(s)) requested by {actor}")
+    threading.Thread(target=guarded_try, args=(app, sid, title, actor), daemon=True).start()
+    return 202, {"ok": True, "title": title, "files": files}
 def ui_search_show(conn, body, actor):
     """{show} -> one search command per arr covering every open missing episode/movie/scene of that title."""
     show = (body.get("show") or "").strip(); apps = arr_apps()
@@ -5372,7 +5463,7 @@ def ui_state(conn):
     try: latest = json.load(open(os.path.join(REPORT_DIR, "latest.json")))
     except Exception: latest = {"findings": [], "actions": [], "counts": {}, "by_severity": {}, "run": {}}
     n, tot = trash_stats(); latest["trash"] = dict(files=n, gb=round(tot / 1e9, 1), keep=TRASH_KEEP, dir=TRASH_DIR)
-    latest["progress"] = PROGRESS; latest["gates"] = dict(ARR_RESCAN=ARR_RESCAN, DEDUPE=DEDUPE, REMEDIATE=REMEDIATE, PAPERCLIP=PAPERCLIP, PLEX_CHECK=PLEX_CHECK, PLEX_REFRESH=PLEX_REFRESH)
+    latest["progress"] = dict(PROGRESS, say=progress_say(PROGRESS)); latest["gates"] = dict(ARR_RESCAN=ARR_RESCAN, DEDUPE=DEDUPE, REMEDIATE=REMEDIATE, PAPERCLIP=PAPERCLIP, PLEX_CHECK=PLEX_CHECK, PLEX_REFRESH=PLEX_REFRESH)
     latest["ignore_rules"] = open(IGNORE_FILE).read() if os.path.exists(IGNORE_FILE) else ""
     latest["regrabs"] = [dict(ts=datetime.datetime.fromtimestamp(r[0]).isoformat(timespec="minutes"), app=r[1], label=r[2], code=r[3], status=r[4], note=r[5], actor=r[6],
                               checked=datetime.datetime.fromtimestamp(r[7]).isoformat(timespec="minutes") if r[7] else "", orig=r[8], wait_days=float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)))
@@ -5951,6 +6042,7 @@ class Handler(SimpleHTTPRequestHandler):
             INFLIGHT["n"] += 1
             if p == "/api/ignore": code, obj = ui_ignore(conn, body, actor)
             elif p == "/api/act": code, obj = ui_act(conn, body, actor)
+            elif p == "/api/tryone": code, obj = ui_try_one(conn, body, actor)
             elif p == "/api/act_bulk":
                 ids = body.get("ids") or []; ok = 0; errs = []
                 if len(ids) > 500: code, obj = 400, {"error": "max 500 per call"}

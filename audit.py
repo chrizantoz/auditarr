@@ -3596,7 +3596,8 @@ def audit_one(app, parent_id, path, reason, job=None):
         prev = dict(PROGRESS); probe_all(conn, items)
         for k_, v_ in prev.items(): PROGRESS[k_] = v_
         bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores(); load_hardsub(conn); profile = series_language_profile(items); rt_profile = season_runtime_profile(items); started = time.time(); out = []
-        targets = [it for it in items if not paths or os.path.normpath(it.get("path") or "") in paths] or items
+        named = [it for it in items if paths and os.path.normpath(it.get("path") or "") in paths]   # the files the messages named, as the arr lists them now
+        targets = named or items
         for it in targets:
             for code, sev, detail in check(it, bz_eps, bz_movs, profile, rt_profile):
                 fidh = hashlib.sha1(f"{app}|{it['fid']}|{code}".encode()).hexdigest()[:16]
@@ -3618,9 +3619,13 @@ def audit_one(app, parent_id, path, reason, job=None):
         mins = int(setting("AUTO_WHISPER_IMPORT_MINUTES") or 0)   # F14: give Bazarr a short head start, then make AI subtitles the same day
         if mins > 0 and gate(setting("AUTO_WHISPER"), "AUTO_WHISPER") == "on" and any(c in ("NO_SUBS", "UND_AUDIO_NO_SUBS") for _, c, _, _ in out):
             bare = {l for _, c, l, _ in out if c in ("NO_SUBS", "UND_AUDIO_NO_SUBS")}
-            for it0 in ([it for it in targets if it["label"] in bare] if job is not None else targets[:1]):   # #140: each file of a pack that has no subtitles, not only the first one listed
+            # #140: each file of a pack that has no subtitles, not only the first one listed. Only files a message named: when none of them is listed
+            # (the arr still renaming) the check falls back to every file of the title, and a follow-up for each would queue AI subtitles for the whole show.
+            later = [it for it in (named if paths else targets[:1]) if it["label"] in bare] if job is not None else targets[:1]
+            for it0 in later:
                 t_ = threading.Timer(mins * 60, whisper_followup, (app, it0["fid"], it0["path"], it0["label"], mins, time.time())); t_.daemon = True; t_.start()
-            log(f"import hook: {label} has no subtitles - AI subtitles in {mins} min unless Bazarr finds some")
+            if later: log(f"import hook: {label} has no subtitles - AI subtitles in {mins} min unless Bazarr finds some")
+            else: log(f"import hook: {label} - the imported file is not listed yet, so no AI subtitles are queued from here; the nightly run covers it")
         if job is not None: job["label"] = label; _job_save(job)   # the jobs table then names what was checked and finds its outcome
     except Exception as e: note_error("import hook failed:", repr(e)); return "failed"
     finally: conn.close()

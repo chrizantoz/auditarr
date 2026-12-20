@@ -75,6 +75,7 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("a bad number that is already saved stops the nightly audit (QA r4 M7)", '    v = saved_setting(name); return usable_number(name, v) if SETTABLE[name][0] in ("int", "num") else v', "    v = saved_setting(name); return v", "input_hardening.py"),
     ("a season pack starts one import check per episode again (#140)", "        if job is not None:   # the same title again before its check started", "        if False:   # the same title again before its check started", "import_queue.py"),
     ("every waiting import check starts at the same moment (#140)", "for _ in range(IMPORT_CHECKS): threading.Thread(target=sub_worker, args=(IMPORT_Q,)", "for _ in range(24): threading.Thread(target=sub_worker, args=(IMPORT_Q,)", "import_queue.py"),
+    ("an import whose file is not listed yet queues AI subtitles for every file of the show", "later = [it for it in (named if paths else targets[:1]) if it[\"label\"] in bare]", "later = [it for it in targets if it[\"label\"] in bare]", "import_queue.py"),
     ("an import check that stops the app is tried again at every restart (#140)", 'gave_up = j["restarts"] >= IMPORT_RESTARTS_MAX', "gave_up = False", "import_queue.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
 ]

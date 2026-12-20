@@ -196,11 +196,12 @@ c = audit.db(); c.execute("DELETE FROM kv WHERE k='settings'"); c.commit(); c.cl
 # same name, which is what a fixed naming scheme gives) or whose original was put back does not: that path is an ordinary library file again.
 kept = next(f for f in W["files"] if f["id"] == 62)["path"]; kept2 = next(f for f in W["files"] if f["id"] == 72)["path"]; kept3 = next(f for f in W["files"] if f["id"] == 94)["path"]
 c = audit.db()
-for path_, st_, ago in ((kept, "imported", 30), (kept2, "restored", 2), (kept3, "pending", 30)):   # the last: a pending one from before the app last listed the file (the replacement is in, the nightly check has not closed it yet)
-    c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time() - ago * 86400, "sonarr", "series", 1, 1, "[]", "an earlier re-download", path_, st_))
+def regrab_row(path_, st_, ago): c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time() - ago * 86400, "sonarr", "series", 1, 1, "[]", "an earlier re-download", path_, st_))
+for path_, st_, ago in ((kept, "imported", 30), (kept2, "restored", 2)): regrab_row(path_, st_, ago)
 c.commit(); c.close(); back(101, 63, os.path.join(os.path.dirname(single), "Alpha Show (2020) - S01E01 - Pilot [WEBDL-1080p]-grp.mkv"))   # one file stays: an audit of an empty library stops at once
 time.sleep(1.2); audit.run_once()
 for fid in (62, 72, 94): os.remove(lose(fid)["path"])
+c = audit.db(); regrab_row(kept3, "pending", 30); c.commit(); c.close()   # still marked pending, but from long before the app last listed the file: its replacement was that file
 time.sleep(1.2); audit.run_once(); g11 = {r["label"]: r["path"] for r in of(rows(), "FILE_GONE")}
 d11 = {r["label"]: r["detail"] for r in of(rows(), "FILE_GONE")}
 check("a file re-downloaded a month ago (finished, same name) that goes now is a 'file gone' row", g11.get("Alpha Show S01E02") == kept, g11)

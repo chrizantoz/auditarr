@@ -1560,7 +1560,7 @@ def file_gone_titles(gone, missing):
         if nf:
             pid, sn, en, mon = nf; title, folder = ARR_TITLES.get(app, {}).get(pid) or ("?", None)
             g[2:] = [pid, title if sn is None else f"{title} S{sn:02d}E{en:02d}" if en is not None else f"{title} (season {sn})", folder, not mon]
-        if m is None and len(g) >= 6: m = dict(app=app, id=i, parent_id=g[2], label=g[3], path=g[4], unmonitored=g[5])
+        if m is None and len(g) >= 6 and app in NOFILE: m = dict(app=app, id=i, parent_id=g[2], label=g[3], path=g[4], unmonitored=g[5])
         if m: out.append(m)
     return sorted(out, key=lambda m: (m["app"], m["label"]))
 def file_gone_rows(gone, missing):
@@ -5874,7 +5874,7 @@ class Handler(SimpleHTTPRequestHandler):
         if SANDBOX and not sandbox_rate_ok(self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()): return self._json(429, {"error": "slow down - the playground allows 120 changes a minute per visitor"})
         try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except Exception: return self._json(400, {"error": "bad json"})
-        shape_ = body_shape(p, body)   # QA r4 M1/M2: a list, a number, or a field of the wrong kind is a plain 400 here, never a Python error further down
+        shape_ = body_shape(p, body)   # QA r4 M1/M2 - a list, a number, or a field of the wrong kind is a plain 400 here, never a Python error further down
         if shape_: return self._json(400, {"error": shape_})
         if p == "/run" or p == "/api/run": return self._run(role_, actor)
         conn = db()

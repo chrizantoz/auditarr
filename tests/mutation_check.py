@@ -73,6 +73,9 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("a re-download from before the app last listed the file hides its loss (QA r4 M6)", "if n_ not in listed and max(ours.get(n_, 0), archived.get(n_, 0)) < seen - 1: cand.append", "if n_ not in listed and n_ not in ours and archived.get(n_, 0) < seen - 1: cand.append", "file_gone.py"),
     ("a number setting far outside its range is saved (QA r4 M7)", '        if n is None or not lo <= n <= hi: raise ValueError(f"{name}: must be between {lo} and {hi}")', "        if False: raise ValueError(name)", "input_hardening.py"),
     ("a bad number that is already saved stops the nightly audit (QA r4 M7)", '    v = saved_setting(name); return usable_number(name, v) if SETTABLE[name][0] in ("int", "num") else v', "    v = saved_setting(name); return v", "input_hardening.py"),
+    ("a season pack starts one import check per episode again (#140)", "        if job is not None:   # the same title again before its check started", "        if False:   # the same title again before its check started", "import_queue.py"),
+    ("every waiting import check starts at the same moment (#140)", "for _ in range(IMPORT_CHECKS): threading.Thread(target=sub_worker, args=(IMPORT_Q,)", "for _ in range(24): threading.Thread(target=sub_worker, args=(IMPORT_Q,)", "import_queue.py"),
+    ("an import check that stops the app is tried again at every restart (#140)", 'gave_up = j["restarts"] >= IMPORT_RESTARTS_MAX', "gave_up = False", "import_queue.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))

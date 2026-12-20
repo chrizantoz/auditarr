@@ -9,6 +9,8 @@ sys.path.insert(0, ROOT)
 import audit  # noqa: E402
 results = []
 def check(name, cond, info=""): results.append((name, bool(cond))); print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"  [{str(info)[:200]}]"))
+def regrabs_answered(*a):   # QA r4 L11: on these audits the app answered in full and lists no file for the title
+    audit.NOFILE.setdefault("sonarr", {}); return audit.check_regrabs(*a)
 
 # 2026-11-10: Bazarr's history 'timestamp' is prose ("7 minutes ago"); comparing it to a float raised TypeError and Whisper jobs never completed
 def bazarr_ts(row):
@@ -405,7 +407,7 @@ try:
                          (f"old57{n}{code}"[:16], "sonarr", old, code, "medium", f"Show S01E0{n}", orig, "d", ts - 9e5, ts, res))
         audit.record_regrab(conn, "sonarr", "series", 7, old, [70 + n], f"Show S01E0{n}", orig, dest, "DUB_ONLY", "test"); conn.execute("UPDATE regrab SET ts=? WHERE orig_path=?", (ts, orig)); conn.commit()
         audit.api = lambda base, key, path, *a, **k: ([{"id": 900 + n, "path": orig}] if listed and path.startswith("episodefile") else {"id": 1} if path == "command" else [])
-        started = time.time(); out = audit.check_regrabs(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, started)
+        started = time.time(); out = regrabs_answered(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, started)
         rows = conn.execute("SELECT fid, check_code FROM finding WHERE path=? AND resolved_at IS NULL ORDER BY check_code", (orig,)).fetchall()
         return orig, out, rows
     orig, out, rows = case57(1, True)
@@ -571,7 +573,7 @@ try:
     d2, m2 = audit.quarantine(conn, p, "ui regrab WRONG_LANGUAGE by test", "regrab"); audit.record_regrab(conn, "sonarr", "series", 7, 702, [70], "Show S01E02", p, d2, "WRONG_LANGUAGE", "test")
     check("A: each re-grab keeps its own file and subtitles in the trash", d1 != d2 and m1 == m2 == ["Show - S01E02.mkv", "Show - S01E02.en.srt"] and open(d1).read() == "TRUE ORIGINAL" and open(d2).read() == "REPLACEMENT", (d1, d2, m1, m2))
     conn.execute("UPDATE regrab SET ts=ts-5*86400"); conn.commit()
-    out_ = audit.check_regrabs(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, time.time())
+    out_ = regrabs_answered(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, time.time())
     st_ = conn.execute("SELECT trash_dest, status, note FROM regrab ORDER BY id").fetchall()
     check("A: nothing imported: the true original comes back, not the replacement", open(p).read() == "TRUE ORIGINAL" and open(s_).read() == "ORIGINAL SUBS", (open(p).read(), open(s_).read(), out_))
     check("A: the later re-grab says the earlier original was put back, and its copy stays in the trash", [x[1] for x in st_] == ["restored", "restored"] and "first re-download was put back" in st_[1][2]
@@ -632,7 +634,7 @@ try:
     audit.TRASH_KEEP["regrab"] = -1   # today's folder is past its retention
     n_ = audit.purge_trash(conn)
     check("F: the nightly purge keeps the original and subtitles a waiting re-download needs, and purges the rest", n_ == 1 and os.path.exists(d1) and len(rows16("Show - S01E03.en.srt")) == 1 and not os.path.exists(do_), (n_, os.path.exists(d1), os.path.exists(do_)))
-    out_ = audit.check_regrabs(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, time.time())
+    out_ = regrabs_answered(conn, {"sonarr": ("http://x", "k", "series")}, [], {}, time.time())
     check("F: nothing imported after the wait: the original comes back instead of being 'lost'", open(p).read() == "ORIGINAL 3" and open(s_).read() == "SUBS 3" and out_ and ": restored - " in out_[0], out_)
     p4 = put16(f"{sdir}/Show - S01E04.mkv", "ORIGINAL 4"); put16(f"{sdir}/Show - S01E04.en.srt", "SUBS 4")
     d4, _ = audit.quarantine(conn, p4, "ui regrab by test", "regrab"); audit.record_regrab(conn, "sonarr", "series", 7, 704, [74], "Show S01E04", p4, d4, "WRONG_LANGUAGE", "test")
@@ -646,6 +648,51 @@ try:
     back()
 except Exception as e:
     import traceback; traceback.print_exc(); check("F: purge case runs", False, repr(e))
+
+# QA r4 L11: when the wait was over and the app listed nothing for the title on that audit - because it was down, or its list broke off partway -
+# the original was put back from the trash although nobody could ask the app. A new copy imported under another name then sat next to it.
+# Now: no answer, nothing done that night; the re-download says "waiting on <App>" where pending ones are shown; put back only when the app answered.
+try:
+    back = trash16(); audit.REGRAB_WAIT_DAYS = 4.0; sdir = "media/tv/Harbor Tales/Season 01"; apps11 = {"sonarr": ("http://x", "k", "series")}; audit.NOFILE.clear()   # Sonarr is down: it is in no list
+    p = put16(f"{sdir}/Harbor Tales - S01E05.mkv", "ORIGINAL 5"); d5, _ = audit.quarantine(conn, p, "regrab WRONG_LANGUAGE sonarr:Harbor Tales S01E05", "regrab")
+    audit.record_regrab(conn, "sonarr", "series", 8, 805, [85], "Harbor Tales S01E05", p, d5, "WRONG_LANGUAGE", "nightly")
+    p6 = put16(f"{sdir}/Harbor Tales - S01E06.mkv", "ORIGINAL 6"); d6, _ = audit.quarantine(conn, p6, "regrab WRONG_LANGUAGE sonarr:Harbor Tales S01E06", "regrab")
+    audit.record_regrab(conn, "sonarr", "series", 8, 806, [86], "Harbor Tales S01E06", p6, d6, "WRONG_LANGUAGE", "nightly")
+    conn.execute("UPDATE regrab SET ts=ts-5*86400"); conn.commit(); said = audit.SAY_REGRAB_WAITING.format(app="Sonarr")
+    out_ = audit.check_regrabs(conn, apps11, [], {}, time.time()); st_ = conn.execute("SELECT status, note FROM regrab ORDER BY id").fetchall()
+    check("L11: the wait is over but the app did not answer: nothing is put back, the re-download stays pending", not os.path.exists(p) and not os.path.exists(p6) and os.path.exists(d5) and [x[0] for x in st_] == ["pending", "pending"] and out_ == [], (out_, st_))
+    check("L11: its note says it is waiting on the app", [x[1] for x in st_] == [said, said] and said.startswith("waiting on Sonarr: "), st_)
+    audit.TRASH_KEEP["regrab"] = -1; n_ = audit.purge_trash(conn); c_, o_ = audit.ui_purge(conn, {"kind": "all"}, "test")
+    check("L11: while it waits on the app, neither the nightly purge nor 'Delete all now' takes the original, however long the app stays away", n_ == 0 and c_ == 200 and o_["kept"] == 2 and o_["deleted"] == 0 and os.path.exists(d5) and os.path.exists(d6), (n_, o_))
+    st11 = [r for r in audit.ui_state(conn)["regrabs"] if r["label"] == "Harbor Tales S01E05"]; need11 = [n for n in audit.today_summary(conn)["needs"] if n.get("kind") == "regrab" and n["title"] == "Harbor Tales S01E05"]
+    check("L11: the page's list of re-downloads says which app it waits on", len(st11) == 1 and st11[0]["waiting_on"] == "Sonarr" and st11[0]["status"] == "pending" and st11[0]["note"] == said, st11)
+    check("L11: ...and so does Today's 'Needs you', instead of 'comes back within a day'", len(need11) == 1 and need11[0]["why"] == "W" + said[1:], need11)
+    ui11 = open(os.path.join(ROOT, "ui.html"), encoding="utf-8").read()
+    check("L11: the page shows 'waiting on <App>' beside the status, and no 'auto-restore after' promise on such a row", "waiting on ${esc(str(x.waiting_on))}" in ui11 and "x.status==='pending'&&!x.waiting_on?` · auto-restore after" in ui11)
+    audit.check_regrabs(conn, apps11, [], {}, time.time())
+    check("L11: a second night without an answer: still waiting, and Actions says so once, not every night", [x[0] for x in conn.execute("SELECT status FROM regrab ORDER BY id")] == ["pending", "pending"] and os.path.exists(d5)
+          and conn.execute("SELECT COUNT(*) FROM action WHERE label='Harbor Tales S01E05' AND result=?", (said,)).fetchone()[0] == 1, conn.execute("SELECT kind, result FROM action WHERE label='Harbor Tales S01E05'").fetchall())
+    # the app is back. For episode 6 it lists a new copy under another name; for episode 5 it lists no file.
+    new6 = put16(f"{sdir}/Harbor Tales - S01E06 - Low Tide.mkv", "NEW COPY 6"); audit.NOFILE["sonarr"] = {85: (8, 1, 5, True)}
+    out_ = audit.check_regrabs(conn, apps11, [dict(app="sonarr", parent_id=8, fid=906, ep_ids=[86], path=new6, mtime=time.time(), disk_size=os.path.getsize(new6), label="Harbor Tales S01E06")], {}, time.time())
+    st_ = conn.execute("SELECT status, note FROM regrab ORDER BY id").fetchall()
+    check("L11: the app answers and lists a new copy under another name: that is the outcome, the original is not put back beside it", st_[1][0] == "imported" and not os.path.exists(p6) and os.path.exists(d6), st_)
+    check("L11: the app answers and lists no file: now the original comes back", st_[0][0] == "restored" and open(p).read() == "ORIGINAL 5" and not os.path.exists(d5), st_)
+    check("L11: nothing says 'waiting on' any more", not [r for r in audit.ui_state(conn)["regrabs"] if r.get("waiting_on")], [r.get("waiting_on") for r in audit.ui_state(conn)["regrabs"]])
+    # the app was away on one night only and the wait is not over after all (the setting was raised): an ordinary wait again
+    p7 = put16(f"{sdir}/Harbor Tales - S01E07.mkv", "ORIGINAL 7"); d7, _ = audit.quarantine(conn, p7, "regrab WRONG_LANGUAGE sonarr:Harbor Tales S01E07", "regrab")
+    audit.record_regrab(conn, "sonarr", "series", 8, 807, [87], "Harbor Tales S01E07", p7, d7, "WRONG_LANGUAGE", "nightly"); conn.execute("UPDATE regrab SET ts=ts-5*86400 WHERE trash_dest=?", (d7,)); conn.commit()
+    audit.NOFILE.clear(); audit.check_regrabs(conn, apps11, [], {}, time.time()); audit.REGRAB_WAIT_DAYS = 9.0; audit.NOFILE["sonarr"] = {}; audit.check_regrabs(conn, apps11, [], {}, time.time())
+    check("L11: once the app answers and there is still time, the row is an ordinary wait again", conn.execute("SELECT status, note FROM regrab WHERE trash_dest=?", (d7,)).fetchone() == ("pending", audit.REGRAB_PENDING) and os.path.exists(d7))
+    # every app is down, so the audit stops before it looks at anything: the row still says whom it waits on
+    conn.execute("UPDATE regrab SET ts=ts-9*86400 WHERE trash_dest=?", (d7,)); conn.commit(); real_apps = audit.arr_apps; audit.arr_apps = lambda: apps11; deps11 = dict(audit.DEPS)
+    def down(*a, **k): raise OSError("connection refused")
+    audit.api = down; audit.run_once(); audit.arr_apps = real_apps; audit.DEPS.clear(); audit.DEPS.update(deps11)
+    check("L11: an audit that stops because no app answered still marks the re-download as waiting on its app, and touches nothing", conn.execute("SELECT status, note FROM regrab WHERE trash_dest=?", (d7,)).fetchone() == ("pending", said) and os.path.exists(d7) and not os.path.exists(p7),
+          conn.execute("SELECT status, note FROM regrab WHERE trash_dest=?", (d7,)).fetchone())
+    back(); audit.NOFILE.clear()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("L11: waiting-on-the-app case runs", False, repr(e))
 
 # H: the nightly duplicate clean-up trusted the list read at the start of the run: when the managed copy had gone (or broke) since, the
 # duplicate - by then the only copy - still went to the trash.

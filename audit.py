@@ -1348,9 +1348,14 @@ def db():
     c.execute("""CREATE TABLE IF NOT EXISTS regrab(id INTEGER PRIMARY KEY, ts REAL, app TEXT, kind TEXT, parent_id INTEGER, fid INTEGER, ep_ids TEXT, label TEXT,
         orig_path TEXT, trash_dest TEXT, code TEXT, status TEXT, note TEXT, checked_at REAL, actor TEXT)""")
     c.commit(); return c
+REGRAB_PENDING = "waiting for the arr to import a replacement"
+# QA r4 L11: the wait is over, but the app did not answer on this audit - nobody could ask it whether a new copy arrived. The re-download stays pending
+# (so its original stays in the trash, see regrab_keeps) with this as its note, and the page shows "waiting on <App>" until the app answers.
+SAY_REGRAB_WAITING = "waiting on {app}: it did not answer on the last audit, so nobody could ask whether a new copy arrived. The original stays safe in the trash, and the next audit asks again."
+def regrab_waiting_on(app, status, note): return app.capitalize() if status == "pending" and note == SAY_REGRAB_WAITING.format(app=app.capitalize()) else ""
 def record_regrab(conn, app, kind, parent_id, fid, ep_ids, label, orig_path, dest, code, actor):
-    conn.execute("INSERT INTO regrab(ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,status,note,actor) VALUES(?,?,?,?,?,?,?,?,?,?,'pending','waiting for the arr to import a replacement',?)",
-                 (time.time(), app, kind, parent_id, fid, json.dumps(ep_ids or []), label, orig_path, dest, code, actor)); conn.commit()
+    conn.execute("INSERT INTO regrab(ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,status,note,actor) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
+                 (time.time(), app, kind, parent_id, fid, json.dumps(ep_ids or []), label, orig_path, dest, code, REGRAB_PENDING, actor)); conn.commit()
 def sample_hash(path, chunk=4 << 20):
     """Cheap fingerprint of a large media file: size + sha256 of the first, middle and last 4 MB (the MP4 index lives at one end)."""
     h = hashlib.sha256(); size = os.path.getsize(path); h.update(str(size).encode())
@@ -1437,16 +1442,28 @@ def reopen_restored(conn, apps, app, kind, pid, old_fid, orig, ts, started):
     for code, sev, label, detail in old:
         upsert_finding(conn, hashlib.sha1(f"{app}|{fid}|{code}".encode()).hexdigest()[:16], app, fid, code, sev, label, orig, detail, started)
     conn.commit(); return len(old)
+def regrab_waits(conn, rid, app, fid, label, code, note0, started):
+    """L11: this pending re-download's wait is over and its app did not answer. Say so on the row (once in Actions, one log line a night); it stays pending."""
+    waiting = SAY_REGRAB_WAITING.format(app=app.capitalize())
+    if note0 != waiting:
+        conn.execute("UPDATE regrab SET note=?, checked_at=? WHERE id=?", (waiting, started, rid)); record_action(conn, "on", "regrab-check", app, fid, label, f"{code} re-grab outcome", waiting)
+    log(f"re-download of {label}: the wait is over, but {app} did not answer - nothing is put back tonight, asked again on the next audit")
+def regrabs_unasked(conn, started):
+    """L11, for an audit that stops because no app listed anything (check_regrabs never runs then): the re-downloads whose wait is over still say whom they wait on."""
+    wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
+    for rid, ts, app, fid, label, code, note0 in conn.execute("SELECT id,ts,app,fid,label,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall():
+        if (started - ts) > wait * 86400 and app not in NOFILE: regrab_waits(conn, rid, app, fid, label, code, note0, started)
+    conn.commit()
 def check_regrabs(conn, apps, items, found, started):
     """Close the loop on every pending re-grab: did the arr import a replacement, and is it actually better?
     found = {(app, fid): set(check codes)} from this run. Returns human lines for the notification."""
-    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
+    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
     if not rows: return []
     by_parent = {}
     for it in items: by_parent.setdefault((it["app"], it["parent_id"]), []).append(it)
     out = []; wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
-    for rid, ts, app, kind, pid, fid, ep_ids, label, orig, dest, code in rows:
-        eps = set(json.loads(ep_ids or "[]")); cur = None
+    for rid, ts, app, kind, pid, fid, ep_ids, label, orig, dest, code, note0 in rows:
+        eps = set(json.loads(ep_ids or "[]")); cur = None; waiting = SAY_REGRAB_WAITING.format(app=app.capitalize())
         for it in by_parent.get((app, pid), []):
             if kind == "movie" or (eps & set(it["ep_ids"])): cur = it; break
         status = note = None; norm = os.path.normpath(orig or "")
@@ -1464,6 +1481,11 @@ def check_regrabs(conn, apps, items, found, started):
                 if code in codes: status, note = "same_defect", f"replacement {os.path.basename(cur['path'])} still has {code}{same_rel}; original stays in the trash until purge"
                 else: status, note = "imported", f"replacement {os.path.basename(cur['path'])} passes {code}" + (f" (other findings: {', '.join(sorted(codes))})" if codes else " - clean")
             elif same_path and os.path.exists(cur["path"]): status, note = "restored", "original is back in place (restored by hand or via the UI)"
+        if status is None and (started - ts) > wait * 86400 and cur is None and app not in NOFILE:   # QA r4 L11: the app did not answer for this title
+            # (it is down, or its list broke off partway: M4). "It lists no file" was not said by anyone, so nothing is put back tonight: a new copy
+            # imported under another name would end up next to the restored original. The next audit asks again.
+            regrab_waits(conn, rid, app, fid, label, code, note0, started); continue
+        if status is None and note0 == waiting: conn.execute("UPDATE regrab SET note=? WHERE id=?", (REGRAB_PENDING, rid))   # the app answers again and there is still time: an ordinary wait
         if status is None and (started - ts) > wait * 86400:
             if dest and os.path.isfile(dest) and not os.path.exists(orig):
                 try:
@@ -2876,7 +2898,7 @@ def run_once():
     log(f"run start (ARR_RESCAN={cfg('ARR_RESCAN',ARR_RESCAN)} DEDUPE={cfg('DEDUPE',DEDUPE)} REMEDIATE={cfg('REMEDIATE',REMEDIATE)} PAPERCLIP={cfg('PAPERCLIP',PAPERCLIP)} PLEX={setting('PLEX_CHECK')}/{setting('PLEX_REFRESH')} overrides={OVR} saved={SETTINGS})")
     PROGRESS["actions"] = []; PROGRESS["recent"] = []; PROGRESS["trial"] = None; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
     apps = arr_apps(); items, roots = collect(apps); remember_roots(conn, apps, roots)   # #97: Setup and Settings say when a skipped folder lies outside them
-    if not items: log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
+    if not items: regrabs_unasked(conn, started); log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
     if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
@@ -5516,7 +5538,7 @@ def ui_state(conn):
     n, tot = trash_stats(); latest["trash"] = dict(files=n, gb=round(tot / 1e9, 1), keep=TRASH_KEEP, dir=TRASH_DIR)
     latest["progress"] = dict(PROGRESS, say=progress_say(PROGRESS)); latest["gates"] = dict(ARR_RESCAN=ARR_RESCAN, DEDUPE=DEDUPE, REMEDIATE=REMEDIATE, PAPERCLIP=PAPERCLIP, PLEX_CHECK=PLEX_CHECK, PLEX_REFRESH=PLEX_REFRESH)
     latest["ignore_rules"] = open(IGNORE_FILE).read() if os.path.exists(IGNORE_FILE) else ""
-    latest["regrabs"] = [dict(ts=datetime.datetime.fromtimestamp(r[0]).isoformat(timespec="minutes"), app=r[1], label=r[2], code=r[3], status=r[4], note=r[5], actor=r[6],
+    latest["regrabs"] = [dict(ts=datetime.datetime.fromtimestamp(r[0]).isoformat(timespec="minutes"), app=r[1], label=r[2], code=r[3], status=r[4], note=r[5], actor=r[6], waiting_on=regrab_waiting_on(r[1], r[4], r[5]),
                               checked=datetime.datetime.fromtimestamp(r[7]).isoformat(timespec="minutes") if r[7] else "", orig=r[8], wait_days=float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)))
                          for r in conn.execute("SELECT ts,app,label,code,status,note,actor,checked_at,orig_path FROM regrab ORDER BY ts DESC LIMIT 100")]
     latest["health"] = health_info(); latest["sub_queue"] = SUB_Q.qsize()
@@ -5612,8 +5634,8 @@ def today_summary(conn, since=None):
             if (app_, afid_) in up and len([n for n in needs if n.get("upcoming")]) < 8: needs.append(dict(kind="finding", sev=sev, check=code, name=check_name(code), title=label, why="Up next in Plex. " + plain_sentence(code, sev, label, detail), id=fid, upcoming=True)); seen_ids.add(fid)
     for sev, code, label, detail, fid in conn.execute("SELECT severity, check_code, label, detail, id FROM finding WHERE resolved_at IS NULL AND severity IN ('high','critical') AND detail NOT LIKE '[working:%' ORDER BY first_seen DESC LIMIT 20"):
         if fid not in seen_ids: needs.append(dict(kind="finding", sev=sev, check=code, name=check_name(code), title=label, why=plain_sentence(code, sev, label, detail), id=fid))
-    for label, code, note in conn.execute("SELECT label, code, note FROM regrab WHERE status='pending' AND ts < ?", (now - (float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)) - 1) * 86400,)):
-        needs.append(dict(kind="regrab", sev="medium", check=code, title=label, why="re-grab has not produced a file; the original comes back automatically within a day"))
+    for label, code, note, app_ in conn.execute("SELECT label, code, note, app FROM regrab WHERE status='pending' AND ts < ?", (now - (float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)) - 1) * 86400,)):
+        needs.append(dict(kind="regrab", sev="medium", check=code, title=label, why=(note[0].upper() + note[1:]) if regrab_waiting_on(app_, "pending", note) else "re-grab has not produced a file; the original comes back automatically within a day"))   # L11: a dead app must not leave the original in the trash silently
     uf = {}
     for (l,) in conn.execute("SELECT label FROM finding WHERE resolved_at IS NULL AND check_code IN ('MISSING_EPISODE','MISSING_MOVIE') AND severity='medium' AND first_seen < ?", (now - 14 * 86400,)):
         s_ = l.rsplit(" S", 1)[0]; uf[s_] = uf.get(s_, 0) + 1

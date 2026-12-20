@@ -86,6 +86,7 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("a frame is asked of a folder (QA r4 L10)", "or not os.path.isfile(row[0]) or os.path.splitext(row[0])[1].lower() not in VIDEO_EXT: return self._json(404", "or not os.path.exists(row[0]): return self._json(404", "input_hardening.py"),
     ("a file that goes later from a folder whose row was ignored lands on the ignored row (QA r4 L5)", """os.path.dirname(g[0]), nights.get(f"{m['app']}|{m['id']}")), [])""", "os.path.dirname(g[0]), None), [])", "file_gone.py"),
     ("Re-time is retired by the video file, so another subtitle file with the same lateness stays 'tried' (QA r4 L6)", "    if m: return m.group(1)   # L6: the subtitle file", "    if False: return m.group(1)   # L6: the subtitle file", "fix_tries.py"),
+    ("a re-download whose app did not answer gets its original put back all the same (QA r4 L11)", "and cur is None and app not in NOFILE:   # QA r4 L11", "and False:   # QA r4 L11", "regressions.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))

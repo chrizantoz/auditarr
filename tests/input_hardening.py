@@ -93,5 +93,24 @@ check("...and the page's own shapes still work: a group search on the missing ro
 code, ans = post("/api/whisper_progress", {"container": "gpu", "lines": ["one", "two"]})
 check("...and the AI-subtitle progress lines", code == 200 and ans.get("ok") is True, (code, ans))
 
+# ---- M3: the app a press needs does not answer
+err = io.StringIO(); out = io.StringIO()
+with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+    W["down"] = ["sonarr"]
+    a1 = post("/api/act", {"id": row, "action": "search"}); a2 = post("/api/search_show", {"show": "Alpha"}); a3 = post("/api/archive", {"id": "sonarr|1|1"}); a4 = post("/api/subsync", {"show": "Alpha"})
+    a5 = post("/api/act_bulk", {"ids": [row], "action": "search"})
+    W["down"] = ["radarr"]; a6 = post("/api/archive", {"id": "radarr|1|"}); a7 = post("/api/subsync", {"movie": "Beta"})
+    W["down"] = ["bazarr"]; a8 = post("/api/whisper", {"show": "Alpha"})
+    W["down"] = []
+SAY = "{} did not answer; try again when it is back"
+check("M3: 'Search now' while Sonarr does not answer is a 503 that says so", a1 == (503, {"error": SAY.format("Sonarr")}), a1)
+check("M3: the same for a whole-show search, the archive and a timing check of a show", all(a == (503, {"error": SAY.format("Sonarr")}) for a in (a2, a3, a4)), (a2, a3, a4))
+check("M3: a group press while Sonarr is away does not answer 500 either", a5[0] in (200, 503) and not PYTHON.search(json.dumps(a5[1])), a5)
+check("M3: Radarr is named when Radarr is the one that is away", a6 == (503, {"error": SAY.format("Radarr")}) and a7 == (503, {"error": SAY.format("Radarr")}), (a6, a7))
+check("M3: Bazarr is named when Bazarr is the one that is away", a8 == (503, {"error": SAY.format("Bazarr")}), a8)
+check("M3: no traceback in the log for any of them, one plain line each", "Traceback" not in err.getvalue() + out.getvalue() and "Sonarr did not answer" in err.getvalue() + out.getvalue(), (err.getvalue() + out.getvalue())[-600:])
+code, ans = post("/api/act", {"id": row, "action": "search"})
+check("M3: when Sonarr is back the same press works", code == 200, (code, ans))
+
 web.shutdown(); srv.shutdown(); shutil.rmtree(T, ignore_errors=True)
 bad = results.count(False); print(f"\n{len(results) - bad}/{len(results)} passed"); sys.exit(1 if bad else 0)

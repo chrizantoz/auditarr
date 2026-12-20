@@ -792,6 +792,25 @@ def arr_apps():
         if key and url: apps[name] = (url.rstrip("/"), key, kind)
         elif key: log(f"{name}: no address - set {name.upper()}_URL or HOST_IP, or use the Setup page")
     return apps
+NO_ANSWER = (urllib.error.URLError, TimeoutError, ConnectionError)   # QA r4 M3: the app is not there (down, restarting, wrong address). An HTTP error answer is handled on its own.
+def names_who(who=None):
+    """M3: when the app a request went to does not answer, the error carries which app that was, so a button press can say
+    "Sonarr did not answer" instead of a Python error. who=None: the first argument is the app's address."""
+    def deco(fn):
+        def inner(*a, **kw):
+            try: return fn(*a, **kw)
+            except Exception as e:
+                if isinstance(e, NO_ANSWER + (http.client.HTTPException,)) and not isinstance(e, urllib.error.HTTPError) and not getattr(e, "asked", None): e.asked = who or (a[0] if a else kw.get("base"))
+                raise
+        return inner
+    return deco
+def who_did_not_answer(e):
+    """The name to say for an error marked by names_who: 'Sonarr', 'Bazarr', 'Plex'; 'The app' when it cannot be told."""
+    asked = str(getattr(e, "asked", "") or "").rstrip("/")
+    if asked in SERVICE_NAMES.values(): return asked
+    try: return next((SERVICE_NAMES.get(n, n.capitalize()) for n, v in arr_apps().items() if asked and v[0].rstrip("/") == asked), "Prowlarr" if asked and asked == prowlarr_conf()[0] else "The app")
+    except Exception: return "The app"
+@names_who()
 def api(base, key, path, method="GET", body=None, timeout=180):
     timeout = budget_left(timeout)   # #98: inside a content check, never past its budget
     data = json.dumps(body).encode() if body is not None else None
@@ -849,6 +868,7 @@ def plex_token():
     if os.path.exists(PLEX_TOKEN_FILE):
         m = re.search(r'PlexOnlineToken="([^"]+)"', open(PLEX_TOKEN_FILE).read()); return m.group(1) if m else None
     return None
+@names_who("Plex")
 def plex_get(path, params=None, timeout=60):
     tok = plex_token()
     if not tok: raise RuntimeError("no Plex token (mount Preferences.xml at /arr/plex.xml or set PLEX_TOKEN)")
@@ -4003,6 +4023,7 @@ def _subsearch(job):
         record_action(conn, "on", "subsearch", job["app"], job["fid"], job["label"], f"Bazarr search ({lang2}) by {job['actor']}", res_ + " | " + "; ".join(results)[:160])
         refresh_reports(conn)
     finally: conn.close()
+@names_who("Bazarr")
 def bazarr_call(path, data=None, method=None, timeout=900):
     """Bazarr REST helper (form-encoded like its UI). Returns parsed JSON or None."""
     from urllib.parse import urlencode
@@ -5854,7 +5875,10 @@ class Handler(SimpleHTTPRequestHandler):
             try: record_action(conn, "on", "ui-error", "api", p, body.get("id") or body.get("dest") or "", f"{body.get('action') or p} by {actor}", obj["error"])
             except Exception: pass
         except Exception as e:
-            import traceback; traceback.print_exc(); code, obj = 500, {"error": repr(e)}
+            if isinstance(e, NO_ANSWER + (http.client.HTTPException,)):   # QA r4 M3: the app is down or restarting - say which one, in a sentence, and leave the log one plain line
+                code, obj = 503, {"error": f"{who_did_not_answer(e)} did not answer; try again when it is back"}; log(f"{p}: {obj['error']} ({type(e).__name__})")
+            else:
+                import traceback; traceback.print_exc(); code, obj = 500, {"error": repr(e)}
         finally: conn.close(); INFLIGHT["n"] = max(0, INFLIGHT["n"] - 1)
         return self._json(code, obj)
     def log_message(self, *a): pass

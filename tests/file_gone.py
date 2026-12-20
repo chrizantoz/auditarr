@@ -116,7 +116,7 @@ check("night 4: with two of the season left, the folder row is closed and each h
 
 # ---- a file Auditarr's own re-download took away is not "something removed it"
 c = audit.db(); f3 = lose(13)["path"]; os.remove(f3)
-c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time(), "sonarr", "series", 1, 13, "[103]", "Alpha Show S01E03", f3, "done")); c.commit(); c.close()
+c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time(), "sonarr", "series", 1, 13, "[103]", "Alpha Show S01E03", f3, "pending")); c.commit(); c.close()
 audit.run_once(); r5 = rows()
 check("a file that Auditarr's own re-download replaced is never a 'file gone' row", not [r for r in of(r5, "FILE_GONE") if r["label"] == "Alpha Show S01E03"] and [r for r in of(r5, "MISSING_EPISODE") if r["label"] == "Alpha Show S01E03"], r5)
 
@@ -191,6 +191,21 @@ audit.api = no_kites; audit.run_once(); audit.api = real_api; r10 = rows()
 check("with the 'missing' check off, a file that goes is still a 'file gone' row", [r["path"] for r in of(r10, "FILE_GONE") if r["label"] == "Alpha Show S01E01"] == [os.path.join(os.path.dirname(single), "Alpha Show (2020) - S01E01 - Pilot [WEBDL-1080p]-grp.mkv")], of(r10, "FILE_GONE"))
 check("...and the earlier ones stay, also the show whose episodes Sonarr would not list that night", {"Quiet Coast S01E01", "Paper Kites S01E01", "Paper Kites S01E02", "Delta Film (2026)"} <= {r["label"] for r in of(r10, "FILE_GONE")}, sorted(r["label"] for r in of(r10, "FILE_GONE")))
 c = audit.db(); c.execute("DELETE FROM kv WHERE k='settings'"); c.commit(); c.close()
+
+# ---- QA r4 M6: only a re-download that is still pending explains a missing file. One that finished long ago (its replacement was imported under the
+# same name, which is what a fixed naming scheme gives) or whose original was put back does not: that path is an ordinary library file again.
+kept = next(f for f in W["files"] if f["id"] == 62)["path"]; kept2 = next(f for f in W["files"] if f["id"] == 72)["path"]; kept3 = next(f for f in W["files"] if f["id"] == 94)["path"]
+c = audit.db()
+for path_, st_, ago in ((kept, "imported", 30), (kept2, "restored", 2), (kept3, "pending", 30)):   # the last: a pending one from before the app last listed the file (the replacement is in, the nightly check has not closed it yet)
+    c.execute("INSERT INTO regrab(ts, app, kind, parent_id, fid, ep_ids, label, orig_path, status) VALUES(?,?,?,?,?,?,?,?,?)", (time.time() - ago * 86400, "sonarr", "series", 1, 1, "[]", "an earlier re-download", path_, st_))
+c.commit(); c.close(); back(101, 63, os.path.join(os.path.dirname(single), "Alpha Show (2020) - S01E01 - Pilot [WEBDL-1080p]-grp.mkv"))   # one file stays: an audit of an empty library stops at once
+time.sleep(1.2); audit.run_once()
+for fid in (62, 72, 94): os.remove(lose(fid)["path"])
+time.sleep(1.2); audit.run_once(); g11 = {r["label"]: r["path"] for r in of(rows(), "FILE_GONE")}
+d11 = {r["label"]: r["detail"] for r in of(rows(), "FILE_GONE")}
+check("a file re-downloaded a month ago (finished, same name) that goes now is a 'file gone' row", g11.get("Alpha Show S01E02") == kept, g11)
+check("a file whose re-download ended with the original put back, and that goes now, is a 'file gone' row (the fourth of its folder)", d11.get("Harbour Lights - Season 02", "").startswith("4 files gone") and "S02E02" in d11.get("Harbour Lights - Season 02", ""), d11)
+check("a re-download still marked pending from before the app last listed the file does not hide it either (the third of its folder)", "S01E03" in d11.get("Quiet Coast - Season 01", ""), d11)
 
 srv.shutdown(); shutil.rmtree(T, ignore_errors=True)
 bad = results.count(False); print(f"\n{len(results) - bad}/{len(results)} passed"); sys.exit(1 if bad else 0)

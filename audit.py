@@ -1486,16 +1486,17 @@ def file_gone_pass(conn, items, missing, started, apps=None):
     kept in kv for as long as the title has no file (so night two still says what happened).
     QA r4 M5: the app's own list decides, not the 'missing' check - so the air date, MISSING_MIN_DAYS, specials and monitoring play no part. A title
     deleted from the app is in no list and is not reported; an upgraded or renamed file belongs to a title that has a file.
-    Not one of these: a file Auditarr itself took away since the app last listed it (the archive; a re-download)."""
+    Not one of these: a file Auditarr itself took away since the app last listed it (the archive; a re-download that is still pending)."""
     listed = {os.path.normpath(it["path"]) for it in items if it.get("path")}; answered = set(NOFILE); latest = {}; cand = []; archived = {}
-    ours = {os.path.normpath(r[0]) for r in conn.execute("SELECT orig_path FROM regrab") if r[0]}
+    ours = {os.path.normpath(r[0]): r[1] or 0 for r in conn.execute("SELECT orig_path, ts FROM regrab WHERE status='pending' ORDER BY ts") if r[0]}   # QA r4 M6: only a re-download still waiting for its replacement,
+    # and (below) only when it took the file after the app last listed it. A finished or restored one, whatever its age, no longer explains a missing file at that path.
     for dest, e in trash_log().items():   # M5: the archive unmonitors a season and moves its files to the trash - that is not "something removed it"
         if not os.path.normpath(dest).startswith(os.path.join(os.path.normpath(TRASH_DIR), "archive") + os.sep): continue
         try: archived[os.path.normpath(e["orig"])] = datetime.datetime.fromisoformat(e["ts"]).timestamp()
         except ValueError: pass
     for path, seen, owner in conn.execute("SELECT path, seen, owner FROM probe WHERE seen IS NOT NULL AND owner IS NOT NULL"):
         app, _, ids = owner.partition("|"); latest[app] = max(latest.get(app, 0), seen); n_ = os.path.normpath(path)
-        if n_ not in listed and n_ not in ours and archived.get(n_, 0) < seen - 1: cand.append((app, path, seen, ids))
+        if n_ not in listed and max(ours.get(n_, 0), archived.get(n_, 0)) < seen - 1: cand.append((app, path, seen, ids))
     cand = [c for c in cand if c[2] >= latest[c[0]] - 1]   # last listed on an earlier run: gone before last night, not since
     try: carried = [tuple(c) for c in json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone_ask'").fetchone() or ["[]"])[0]) if os.path.normpath(c[1]) not in listed]   # see 'later' below
     except (ValueError, TypeError, IndexError): carried = []

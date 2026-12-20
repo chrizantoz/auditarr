@@ -77,6 +77,13 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("every waiting import check starts at the same moment (#140)", "for _ in range(IMPORT_CHECKS): threading.Thread(target=sub_worker, args=(IMPORT_Q,)", "for _ in range(24): threading.Thread(target=sub_worker, args=(IMPORT_Q,)", "import_queue.py"),
     ("an import whose file is not listed yet queues AI subtitles for every file of the show", "later = [it for it in (named if paths else targets[:1]) if it[\"label\"] in bare]", "later = [it for it in targets if it[\"label\"] in bare]", "import_queue.py"),
     ("an import check that stops the app is tried again at every restart (#140)", 'gave_up = j["restarts"] >= IMPORT_RESTARTS_MAX', "gave_up = False", "import_queue.py"),
+    ("a Prowlarr answer that cannot be read closes Prowlarr's open rows (QA r4 L1)", "            ans = prowlarr_answers(p_url, p_key, now)\n", '            ans = prowlarr_answers(p_url, p_key, now); asked.add(("prowlarr", "health"))\n', "stuck_downloads.py"),
+    ("Test says ok to any page that answers 200 as Plex (QA r4 L2)", 'if not isinstance(mc, dict) or not mc.get("machineIdentifier"): raise NotThatApp()', "if False: raise NotThatApp()", "input_hardening.py"),
+    ("'Move to trash' sent for a row with no file closes the row (QA r4 L3)", '        if f["app"] != "disk":   # QA r4 L3:', "        if False:   # QA r4 L3:", "input_hardening.py"),
+    ("a message to the import hook with a series that is no object drops the connection (QA r4 L4)", "if not isinstance(ttl, dict) or not isinstance(fil, dict): return self._json(400", "if False: return self._json(400", "input_hardening.py"),
+    ("the archive of a season that does not exist writes to the app (QA r4 L7)", 'if not files and not any(se.get("seasonNumber") == season for se in srs.get("seasons") or []): return 404', "if False: return 404", "input_hardening.py"),
+    ("an ignore rule for a check that does not exist is written (QA r4 L8)", '        if body["code"] not in CHECK_NAMES: return 400', "        if False: return 400", "input_hardening.py"),
+    ("a frame is asked of a folder (QA r4 L10)", "or not os.path.isfile(row[0]) or os.path.splitext(row[0])[1].lower() not in VIDEO_EXT: return self._json(404", "or not os.path.exists(row[0]): return self._json(404", "input_hardening.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))

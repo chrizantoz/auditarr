@@ -202,6 +202,11 @@ W["down"] = ["prowlarr"]; got_dn = []; a_dn = audit.stuck_pass(conn, apps, lambd
 check("#134: a Prowlarr that does not answer costs nothing else: the apps are still asked, its own rows are kept open (not asked), and it shows as unreachable",
       ("prowlarr", "health") not in a_dn and ("radarr", "queue") in a_dn and not [a for a in got_dn if a[0] == "prowlarr"] and "prowlarr" in audit.degraded(), (a_dn, audit.degraded()))
 audit.stuck_pass(conn, apps, lambda *a: None); check("…and it counts as reachable again on the next answer", "prowlarr" not in audit.degraded(), audit.degraded())
+# QA r4 L1: Prowlarr answers, but one entry of its history cannot be read (an id that is a list). That is a failed look, not "no indexer is failing"
+W["prowlarr"]["history"].append(dict(W["prowlarr"]["history"][0], indexerId=[1])); got_bad = []; a_bad = audit.stuck_pass(conn, apps, lambda *a: got_bad.append(a)); W["prowlarr"]["history"].pop()
+check("L1: a Prowlarr answer that cannot be read keeps Prowlarr's open rows (not asked) and shows it as unreachable, and the apps are still asked",
+      ("prowlarr", "health") not in a_bad and ("radarr", "queue") in a_bad and not [a for a in got_bad if a[0] == "prowlarr"] and "prowlarr" in audit.degraded(), (a_bad, got_bad, audit.degraded()))
+a_good = audit.stuck_pass(conn, apps, lambda *a: None); check("L1: …and the next readable answer counts again", ("prowlarr", "health") in a_good and "prowlarr" not in audit.degraded(), (a_good, audit.degraded()))
 su = {x["kind"]: x for x in audit.ui_setup(conn)["services"]}.get("prowlarr") or {}
 check("#134: Setup shows Prowlarr as an optional app, connected, with its version", su.get("ok") and su.get("optional") and su.get("version") and su.get("url") == f"{M}/prowlarr" and su.get("has_key"), su)
 tc = audit.test_connection("prowlarr", f"{M}/prowlarr", "wrong")

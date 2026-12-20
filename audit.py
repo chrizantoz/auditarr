@@ -465,6 +465,7 @@ def validate_setting(name, value):
         value = ",".join(folders)
     return value
 # ORPHAN_SKIP (#97): folders the walk for unknown files leaves alone. Plain sentences, linted and pinned in tests/plain_language.py.
+SAY_SKIP_ONE_FOLDER = "Send one folder at a time, on one line. A folder name with a line break, or with a comma right before a /, cannot be on this list."
 SAY_SKIP_FULL_PATH = "Write each folder as a full path that starts with /, for example /data/media/tv/Anime."
 SAY_SKIP_NO_UP = "A folder may not contain .. (one level up); write the full path to it instead."
 SAY_SKIP_NOT_ALL = "Skipping / would leave nothing to check; to stop looking for unknown files everywhere, switch the check off on the container."
@@ -1104,9 +1105,11 @@ def stuck_pass(conn, apps, upsert, now=None):
     if not p_key or setting("INDEXER_CHECK") != "on": asked.add(("prowlarr", "health"))   # not asked on purpose: rows from an earlier night close
     else:
         try:
-            ans = prowlarr_answers(p_url, p_key, now); asked.add(("prowlarr", "health")); dep_status("prowlarr", True)
+            ans = prowlarr_answers(p_url, p_key, now)
             named = arr_named_indexers([h for ev in MISSING_EV.values() for h in ev.get("health") or []])
-            for fid, code, sev, label, folder, detail in prowlarr_rows(*ans, now, named):
+            p_rows = prowlarr_rows(*ans, now, named)
+            asked.add(("prowlarr", "health")); dep_status("prowlarr", True)   # QA r4 L1: asked only once its answer was read to the end; one that cannot be read keeps the open rows, like a Prowlarr that is down
+            for fid, code, sev, label, folder, detail in p_rows:
                 upsert("prowlarr", fid, code, sev, label, folder, detail); links.append(("prowlarr", fid, None, p_url)); n += 1
         except Exception as e: log("prowlarr indexers:", repr(e)); dep_status("prowlarr", False, repr(e))
     conn.executemany("INSERT OR REPLACE INTO links VALUES(?,?,?,?)", links)
@@ -2766,10 +2769,11 @@ def ui_archive(conn, body, actor):
     if kind == "series" and season is None: return 400, {"error": "which season? The id of a series needs one, for example sonarr|12|3"}   # before anything is sent to the app
     if kind == "series":
         srs = api(base, key, f"series/{pid}")
+        files = [f for f in api(base, key, f"episodefile?seriesId={pid}") if f.get("seasonNumber") == season]
+        if not files and not any(se.get("seasonNumber") == season for se in srs.get("seasons") or []): return 404, {"error": f"{srs.get('title') or 'That show'} has no season {season}. Nothing was changed."}   # QA r4 L7: before anything is written to the app
         for se in srs.get("seasons", []):
             if se.get("seasonNumber") == season: se["monitored"] = False
         api(base, key, f"series/{pid}", "PUT", srs)
-        files = [f for f in api(base, key, f"episodefile?seriesId={pid}") if f.get("seasonNumber") == season]
         label = f"{srs['title']} S{season:02d}"
     else:
         mv = api(base, key, f"movie/{pid}"); mv["monitored"] = False; api(base, key, f"movie/{pid}", "PUT", mv)
@@ -3162,13 +3166,20 @@ def upsert_finding(conn, fidh, app, fid, code, sev, label, path, detail, started
     conn.execute(f"UPDATE finding SET last_seen=?, detail=?, severity=?, label=?, path=?{', seen_runs=seen_runs+1' if count_run else ''} WHERE id=?", (started, detail, sev, label, path, fidh)); return "kept"
 def resolve_finding(conn, fid, note=None):
     conn.execute("UPDATE finding SET resolved_at=? WHERE id=?", (time.time(), fid)); conn.commit()
+IGNORE_SHOW_MAX = 300   # characters of a title in an ignore rule sent by the page
 def add_ignore_rule(line):
+    line = " ".join(line.splitlines())   # QA r4 L8: one rule is one line, whatever a title or a request carries
     line = line.strip(); cut = line.find(" #"); key = (line[:cut] if cut >= 0 else line).strip()   # comment after the rule; plain split, no regex on user text
     if os.path.exists(IGNORE_FILE) and any(re.split(r"(?:^|\s+)#", l.strip(), maxsplit=1)[0].strip() == key for l in open(IGNORE_FILE)): return   # already there
     lead = "\n" if os.path.exists(IGNORE_FILE) and os.path.getsize(IGNORE_FILE) and open(IGNORE_FILE, "rb").read()[-1:] not in (b"\n", b"\r") else ""   # a file saved without a last newline: the rule must not glue onto its last line
     with open(IGNORE_FILE, "a") as f: f.write(lead + line.rstrip() + "\n")
 def ui_ignore(conn, body, actor):
     """{id} -> silence this finding; {code, show} -> silence that check for every title starting with show."""
+    if body.get("code") and not body.get("id"):   # QA r4 L8: what is written to ignore.txt is a check that exists and a title on one line
+        body = dict(body, code=body["code"].strip().upper())
+        if body["code"] not in CHECK_NAMES: return 400, {"error": "There is no check with that code. Nothing was written."}
+        show_ = body.get("show") or ""
+        if len(show_) > IGNORE_SHOW_MAX or any(ord(ch) < 32 or ord(ch) == 127 for ch in show_): return 400, {"error": f"The title must be one line of at most {IGNORE_SHOW_MAX} characters. Nothing was written."}
     if body.get("id"):
         f = finding_row(conn, body["id"])
         if not f: return 404, {"error": "finding not found"}
@@ -3284,6 +3295,7 @@ KEY_PLACE = {"plex": "Plex Web → open any item → ⋯ → Get info → View X
 def plain_error(kind, e):
     """U15: turn an exception from talking to a service into (what happened, what to do), in plain words."""
     name = SERVICE_NAMES.get(kind, kind); where = KEY_PLACE.get(kind, f"{name} → Settings → General → Security → API Key.")
+    if isinstance(e, NotThatApp): return f"The address answers, but not as {name}.", f"Check the port, and whether another app or a sign-in page sits at this address. Open it in your browser: it should show {name}."
     if isinstance(e, urllib.error.HTTPError):
         if e.code in (401, 403): return (f"{name} rejected the key." if kind != "plex" else "Plex rejected the token."), f"Copy it again from {where} Paste it here and press Test."
         if e.code == 404: return f"The address answers, but not as {name}.", f"Check the port, and whether {name} runs under a URL base (for example http://host:8989/sonarr)."
@@ -3357,26 +3369,36 @@ def discover_services(extra=None):
         else: key = bool(plex_token())
         out.append(dict(kind=kind, name=SERVICE_NAMES[kind], url=r["url"], key_found=bool(key)))
     return dict(found=out, scanned=len(cands), hosts=list(dict.fromkeys(hosts)))
+class NotThatApp(Exception):
+    """QA r4 L2: the address answered, but what came back is not what this app sends."""
 def test_connection(kind, url, key):
     """One real request to a service with the given address and key. Returns what a person needs to know: reachable?, version, root folders and whether this container can see them, and on failure what happened and what to do."""
     url = (url or "").rstrip("/"); out = {"kind": kind, "ok": False}
+    if url and kind in SERVICE_NAMES and url.split(":", 1)[0].lower() not in ("http", "https"):   # QA r4 L2: a web address only, never a file on this machine
+        out["error"] = "That is not a web address."; out["fix"] = f"Type the address you open {SERVICE_NAMES[kind]} at in your browser. It starts with http:// or https://."; return out
     if not url: out["error"] = "No address yet."; out["fix"] = f"Type the address you open {SERVICE_NAMES.get(kind, kind)} at in your browser, for example http://192.168.1.10:{ {'sonarr': 8989, 'radarr': 7878, 'whisparr': 6969, 'bazarr': 6767, 'plex': 32400}.get(kind, 9696) if kind in SERVICE_NAMES else 80}."; return out
     try:
         if kind in ARR_KINDS:
             if not key: out["error"] = "No API key yet."; out["fix"] = f"Copy it from {KEY_PLACE.get(kind, SERVICE_NAMES[kind] + ' → Settings → General → Security → API Key.')}"; return out
-            st = _probe(f"{url}/api/v3/system/status", {"X-Api-Key": key}); out.update(ok=True, version=st.get("version"), name=(st.get("instanceName") if kind == "sportarr" else None) or st.get("appName") or kind)   # Sportarr answers "Sonarr" as appName
+            st = _probe(f"{url}/api/v3/system/status", {"X-Api-Key": key})
+            if not isinstance(st, dict): raise NotThatApp()
+            out.update(ok=True, version=st.get("version"), name=(st.get("instanceName") if kind == "sportarr" else None) or st.get("appName") or kind)   # Sportarr answers "Sonarr" as appName
             roots = [r.get("path") for r in (_probe(f"{url}/api/v3/rootfolder", {"X-Api-Key": key}) or []) if isinstance(r, dict)]
             out["roots"] = [{"path": r, "visible": bool(r) and os.path.isdir(r)} for r in roots]
         elif kind == "bazarr":
             if not key: out["error"] = "No API key yet."; out["fix"] = f"Copy it from {KEY_PLACE['bazarr']}"; return out
             st = _probe(f"{url}/api/system/status", {"X-API-KEY": key}); d = st.get("data", st) if isinstance(st, dict) else {}
+            if not isinstance(d, dict) or not (d.get("bazarr_version") or d.get("version")): raise NotThatApp()   # QA r4 L2: any page that answers 200 is not Bazarr
             out.update(ok=True, version=d.get("bazarr_version") or d.get("version"), name="Bazarr")
         elif kind == "prowlarr":
             if not key: out["error"] = "No API key yet."; out["fix"] = "Copy it from Prowlarr → Settings → General → Security → API Key."; return out
-            st = _probe(f"{url}/api/v1/system/status", {"X-Api-Key": key}); out.update(ok=True, version=st.get("version"), name="Prowlarr")
+            st = _probe(f"{url}/api/v1/system/status", {"X-Api-Key": key})
+            if not isinstance(st, dict): raise NotThatApp()
+            out.update(ok=True, version=st.get("version"), name="Prowlarr")
         elif kind == "plex":
             if not key: out["error"] = "No token yet."; out["fix"] = KEY_PLACE["plex"]; return out
             idn = _probe(f"{url}/identity?X-Plex-Token={key}", {"Accept": "application/json"}); mc = idn.get("MediaContainer", {}) if isinstance(idn, dict) else {}
+            if not isinstance(mc, dict) or not mc.get("machineIdentifier"): raise NotThatApp()   # QA r4 L2: any page that answers 200 is not Plex
             out.update(ok=True, version=mc.get("version"), name="Plex", machine=mc.get("machineIdentifier"))
             secs = _probe(f"{url}/library/sections?X-Plex-Token={key}", {"Accept": "application/json"}); locs = []
             for sct in (secs.get("MediaContainer", {}).get("Directory", []) if isinstance(secs, dict) else []):
@@ -3844,10 +3866,10 @@ def _ui_act(conn, body, actor):
     apps = arr_apps(); path = f["path"]
     if action == "quarantine":
         if f["check"] not in ("DUPLICATE_VIDEO", "ORPHAN_FILE", "SAMPLE_FILE") and f["app"] == "disk": return 400, {"error": "quarantine is for unmanaged files; use regrab for arr files"}
+        if f["app"] != "disk":   # QA r4 L3: before the 'already gone' answer below, which closes the row: a row about an indexer, a download or a missing episode has no file to move
+            return 400, {"error": "this file is managed by an arr - use regrab so the arr knows" if path and os.path.isfile(path) else "This row is not about a file, so there is nothing to move to the trash."}
         if not path or not os.path.exists(path):
             resolve_finding(conn, fid); refresh_reports(conn); return 200, {"ok": True, "already_gone": True, "note": "file was already moved/removed; finding cleared"}
-        if f["app"] != "disk":
-            return 400, {"error": "this file is managed by an arr - use regrab so the arr knows"}
         if f["check"] == "DUPLICATE_VIDEO":
             m = re.search(r"s(\d{1,2})e(\d{1,3})", os.path.basename(path).lower()); d = os.path.dirname(path)
             twins = [n_ for n_ in os.listdir(d) if n_ != os.path.basename(path) and m and re.search(rf"s0*{int(m.group(1))}e0*{int(m.group(2))}\b", n_.lower()) and os.path.splitext(n_)[1].lower() in VIDEO_EXT] if os.path.isdir(d) else []
@@ -5701,6 +5723,7 @@ def ui_orphan_skip(conn, body, actor):
     """POST /api/orphan_skip {folder, remove}: put one folder on ORPHAN_SKIP (the 'Skip this folder' button) or take it off again (its Undo).
     Saved through ui_settings_post, so it is checked, stored and shown exactly like a change made on the Settings tab."""
     raw = str(body.get("folder") or "").strip(); remove = bool(body.get("remove"))
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or len(split_paths(raw)) > 1: return 400, {"error": SAY_SKIP_ONE_FOLDER}   # QA r4 L8: one folder on one line; the saved list is split at ',/' and must read back the same
     guard_write(f"{'unskip' if remove else 'skip'} folder {raw}")   # a read-only copy changes nothing, this list included
     try: folder = norm_skip(raw)
     except ValueError as e: return 400, {"error": str(e)}
@@ -5961,7 +5984,7 @@ class Handler(SimpleHTTPRequestHandler):
             m_ = re.search(r"[?&]id=([0-9a-f]{8,20})", self.path); c_ = db()
             try: row = c_.execute("SELECT path, detail FROM finding WHERE id=?", (m_.group(1) if m_ else "",)).fetchone()
             finally: c_.close()
-            if not row or not row[0] or not os.path.exists(row[0]): return self._json(404, {"error": "no file for that row"})
+            if not row or not row[0] or not os.path.isfile(row[0]) or os.path.splitext(row[0])[1].lower() not in VIDEO_EXT: return self._json(404, {"error": "no file for that row"})   # QA r4 L10: a folder or another kind of file has no picture to show
             t_ = re.search(r"seen at (\d+)s", row[1] or ""); at = t_.group(1) if t_ else "60"
             jpg = subprocess.run(["ffmpeg", "-v", "error", "-ss", at, "-i", row[0], "-frames:v", "1", "-vf", "crop=iw:ih*0.34:0:ih*0.66,scale=min(960\\,iw):-2", "-f", "image2", "-c:v", "mjpeg", "-q:v", "4", "-"], capture_output=True, timeout=60).stdout
             if not jpg: return self._json(500, {"error": "could not read a frame from the file"})
@@ -6008,11 +6031,17 @@ class Handler(SimpleHTTPRequestHandler):
             if not ok_tok: return self._json(403, {"error": "bad or missing token - connect the hook from the Setup page"})
             try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except Exception: return self._json(400, {"error": "bad json"})
+            if not isinstance(body, dict): return self._json(400, {"error": "Send one JSON object, the way Sonarr and Radarr do. This was something else."})   # QA r4 L4
             app = p.split("/")[2] if len(p.split("/")) > 2 else "sonarr"; ev = body.get("eventType") or ""
+            if not isinstance(ev, str): return self._json(400, {"error": '"eventType" must be text.'})
             if ev == "Test": return self._json(200, {"ok": True, "hook": HOOK_MARK, "note": "Auditarr hears you"})   # the marker lets the Setup page tell Auditarr from a sign-in page
             if ev not in ("Download", "Upgrade"): return self._json(200, {"ok": True, "ignored": ev})
-            ttl = body.get("series") or body.get("movie") or {}; pid = ttl.get("id"); path = (body.get("episodeFile") or body.get("movieFile") or {}).get("path")
+            ttl = body.get("series") or body.get("movie") or {}; fil = body.get("episodeFile") or body.get("movieFile") or {}
+            if not isinstance(ttl, dict) or not isinstance(fil, dict): return self._json(400, {"error": "The series, movie and file parts of the message must each be a JSON object."})   # QA r4 L4: an answer, never a dropped connection
+            pid = ttl.get("id"); path = fil.get("path")
             if not pid: return self._json(400, {"error": "no series/movie id in the payload"})
+            if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < 2 ** 31: return self._json(400, {"error": "The series or movie id in the message must be a whole number."})   # QA r4 L4: checked here, not found out later inside the check
+            if path is not None and not isinstance(path, str): return self._json(400, {"error": "The file path in the message must be text."})
             try: new_ = queue_import_check(app, pid, path, ev.lower(), str(ttl.get("title") or ""))   # #140: into the line, never a thread per message
             except Exception as e: note_error("import hook: could not queue the check:", repr(e)); return self._json(503, {"error": "could not queue the check - the nightly run covers this file"})
             return self._json(202, {"ok": True, "joined": not new_, "note": "checking the new file in a few seconds"})

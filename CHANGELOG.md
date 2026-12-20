@@ -12,7 +12,8 @@ All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizan
 - Fix: only a check that exists, with a title on one line (at most 300 characters), can be written to ignore.txt by the page's Ignore buttons, and a rule is always one line. "Skip this folder" refuses a folder with a line break or two folders in one.
 - Fix: the picture of a row (the painted-subtitles frame) is only read from a video file; a row whose path is a folder answers 404, not 500.
 - Fix: `uibot/package-lock.json` carries the name `package.json` has, so `npm install` no longer changes a tracked file.
-- Tests: `tests/input_hardening.py` gains the checks for the fixes above; `tests/import_queue.py` covers the follow-ups.
+- Fix: ignoring a "File gone" folder row no longer hides what goes from that folder later. The folder row now belongs to the night its files were first seen gone: it is the same row on every later run, and files that go from the same folder on a later night get their own row (and **Search now** on a folder row asks for the episodes of its night). A folder row that was open or ignored before this update stays as it is.
+- Tests: `tests/input_hardening.py` gains the checks for the fixes above; `tests/import_queue.py` covers the follow-ups; `tests/file_gone.py` grew from 44 to 54 checks.
 
 ## v0.14.0 — unreleased
 - New (#19): **Try it on one show first.** Setup's first-audit step now has **Try one show** under **Start the first audit**: type a title, or leave the box empty and Auditarr picks a show of about twenty episodes. It checks only that show, in about two minutes, and changes nothing in your library or your apps. It counts as no audit: rows of other titles stay as they are, and the whole audit afterwards reuses the files the try already opened.

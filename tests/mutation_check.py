@@ -84,6 +84,7 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("the archive of a season that does not exist writes to the app (QA r4 L7)", 'if not files and not any(se.get("seasonNumber") == season for se in srs.get("seasons") or []): return 404', "if False: return 404", "input_hardening.py"),
     ("an ignore rule for a check that does not exist is written (QA r4 L8)", '        if body["code"] not in CHECK_NAMES: return 400', "        if False: return 400", "input_hardening.py"),
     ("a frame is asked of a folder (QA r4 L10)", "or not os.path.isfile(row[0]) or os.path.splitext(row[0])[1].lower() not in VIDEO_EXT: return self._json(404", "or not os.path.exists(row[0]): return self._json(404", "input_hardening.py"),
+    ("a file that goes later from a folder whose row was ignored lands on the ignored row (QA r4 L5)", """os.path.dirname(g[0]), nights.get(f"{m['app']}|{m['id']}")), [])""", "os.path.dirname(g[0]), None), [])", "file_gone.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))

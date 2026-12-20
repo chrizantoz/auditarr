@@ -1525,7 +1525,14 @@ def probe_all(conn, items):
         if r: it["probe_ok"] = bool(r[0]); it["probe"] = json.loads(r[1])
     return len(todo)
 FILE_GONE_GROUP = 3   # #139: this many titles gone from one folder are one row about the folder
-def file_gone_fid(app, folder): return -(2_000_000_000 + int(hashlib.sha1(f"{app}|{folder}".encode()).hexdigest()[:7], 16))   # far below any -(episode id)
+def file_gone_fid(app, folder, night=None):
+    """The folder row's number, far below any -(episode id). QA r4 L5: it also carries the night the loss was first seen, so a row that was ignored
+    stands for that night's loss only; a later loss in the same folder is another row. No night = a loss noted before nights were kept: the old number."""
+    return -(2_000_000_000 + int(hashlib.sha1(f"{app}|{folder}|{night}".encode() if night else f"{app}|{folder}".encode()).hexdigest()[:7], 16))
+def file_gone_nights(conn):
+    """{"app|id": "YYYY-MM-DD"}: the day of the audit that first saw each loss. Set once, when the title joins the 'file gone' list, and kept as long as it is on it."""
+    try: v = json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone_night'").fetchone() or ["{}"])[0]); return v if isinstance(v, dict) else {}
+    except ValueError: return {}
 def file_gone_state(conn):
     try: return json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone'").fetchone() or ["{}"])[0]) or {}
     except ValueError: return {}
@@ -1573,6 +1580,9 @@ def file_gone_pass(conn, items, missing, started, apps=None):
         for i in ids.split(","):
             if i and int(i) in NOFILE.get(app, {}): gone.setdefault(f"{app}|{i}", [path, seen])
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone),))
+    nights = file_gone_nights(conn); night = datetime.datetime.fromtimestamp(started).strftime("%Y-%m-%d")   # L5: fixed per loss, not per run
+    nights = {k: (nights[k] if k in state else night) for k in gone if k not in state or k in nights}   # one already on the list without a night (from before the upgrade) stays without
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone_night', ?)", (json.dumps(nights),))
     stamp = [(started, f"{it['app']}|{','.join(str(i) for i in (it.get('ep_ids') or [])) if it['kind'] == 'series' else it['parent_id']}", it["path"]) for it in items if it.get("path")]
     for n in range(0, len(stamp), 2000): conn.executemany("UPDATE probe SET seen=?, owner=? WHERE path=?", stamp[n:n + 2000]); conn.commit()   # short bursts: a button pressed meanwhile gets through
     conn.commit(); return gone
@@ -1589,13 +1599,14 @@ def file_gone_titles(gone, missing):
         if m is None and len(g) >= 6 and app in NOFILE: m = dict(app=app, id=i, parent_id=g[2], label=g[3], path=g[4], unmonitored=g[5])
         if m: out.append(m)
     return sorted(out, key=lambda m: (m["app"], m["label"]))
-def file_gone_rows(gone, missing):
-    """-> ([(app, fid, severity, label, path, detail)], {(app, id)} these rows speak for). FILE_GONE_GROUP or more from one folder are one row about the folder."""
-    by = {}; rows = []; covered = set(); when = lambda ts: datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+def file_gone_rows(gone, missing, nights=None):
+    """-> ([(app, fid, severity, label, path, detail)], {(app, id)} these rows speak for). FILE_GONE_GROUP or more from one folder are one row about the folder.
+    L5: 'from one folder' means lost there on the same night (nights = file_gone_nights). What went on a later night is a loss of its own, with its own row."""
+    by = {}; nights = nights or {}; rows = []; covered = set(); when = lambda ts: datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
     for m in missing:
         g = gone.get(f"{m['app']}|{m['id']}")
-        if g and m["app"] not in SKIP_MISSING_APPS: by.setdefault((m["app"], m["parent_id"], os.path.dirname(g[0])), []).append((m, g)); covered.add((m["app"], m["id"]))
-    for (app, pid, folder), ms in by.items():
+        if g and m["app"] not in SKIP_MISSING_APPS: by.setdefault((m["app"], m["parent_id"], os.path.dirname(g[0]), nights.get(f"{m['app']}|{m['id']}")), []).append((m, g)); covered.add((m["app"], m["id"]))
+    for (app, pid, folder, night), ms in by.items():
         tail = f"{app.capitalize()}'s History says what removed it (look for 'missing from disk'); a search brings it back"
         own_tail = tail
         for grp_ in ([ms] if len(ms) >= FILE_GONE_GROUP else [[x] for x in ms]):
@@ -1604,7 +1615,7 @@ def file_gone_rows(gone, missing):
             if len(grp_) == 1: rows.append((app, -ids[0], "low" if queued else "medium", grp_[0][0]["label"], grp_[0][1][0], f"had a file until {when(seen)}, none now: {grp_[0][1][0]} | {status} - {tail}"))
             else:
                 names = [m["label"].split()[-1] for m, _ in grp_]; title = (ARR_TITLES.get(app, {}).get(pid) or [grp_[0][0]["label"].rsplit(" ", 1)[0]])[0]
-                rows.append((app, file_gone_fid(app, folder), "low" if queued else "medium", f"{title} - {os.path.basename(folder)}", folder,
+                rows.append((app, file_gone_fid(app, folder, night), "low" if queued else "medium", f"{title} - {os.path.basename(folder)}", folder,
                              f"{len(grp_)} files gone from this folder since {when(seen)} ({', '.join(names[:8])}{f' and {len(names) - 8} more' if len(names) > 8 else ''}), none now: {folder} | {status} - {tail}"))
     return rows, covered
 def external_subs(path):
@@ -2888,7 +2899,7 @@ def run_once():
         n_sd += conn.execute("UPDATE finding SET severity='low', detail=? || ' || ' || detail WHERE app=? AND label=? AND check_code=? AND resolved_at IS NULL AND detail NOT LIKE '[two releases agree%'",
                              (f"[two releases agree: the re-grabbed replacement has the same {code_} - probably not a defect; re-grab hidden, ignore it if you agree]", app_, label_, code_)).rowcount
     if n_sd: conn.commit(); log(f"same-defect: {n_sd} finding(s) downgraded to low (two releases agree)")
-    gone_ = file_gone_pass(conn, items, MISSING, started, apps); gone_rows, gone_ids = file_gone_rows(gone_, file_gone_titles(gone_, MISSING))
+    gone_ = file_gone_pass(conn, items, MISSING, started, apps); gone_rows, gone_ids = file_gone_rows(gone_, file_gone_titles(gone_, MISSING), file_gone_nights(conn))
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone_),)); conn.commit()   # M5: with each title's name, as file_gone_titles left it   # #139: a file that was here on the last run is its own kind, not "may not exist on your indexers"
     for app_, fid_, sev_, label_, path_, detail_ in gone_rows: upsert(app_, fid_, "FILE_GONE", sev_, label_, path_, detail_)
     if gone_rows: log(f"file gone: {len(gone_ids)} title(s) had a file on the last run and have none now ({len(gone_rows)} row(s))")
@@ -3974,8 +3985,9 @@ def _ui_act(conn, body, actor):
     if action == "search":
         if f["check"] not in ("MISSING_EPISODE", "MISSING_MOVIE", "MISSING_SCENE", "FILE_GONE") or f["app"] not in apps: return 400, {"error": "search is for missing episodes/movies"}
         base, key, kind = apps[f["app"]]; tids = [-int(f["fid"])]
-        if f["check"] == "FILE_GONE" and int(f["fid"]) == file_gone_fid(f["app"], f["path"]):   # #139: a folder row searches every title it speaks for
-            tids = sorted(int(k.split("|")[1]) for k, v in file_gone_state(conn).items() if k.split("|")[0] == f["app"] and os.path.dirname(v[0]) == f["path"])[:100]
+        if f["check"] == "FILE_GONE" and int(f["fid"]) <= -2_000_000_000:   # #139: a folder row searches every title it speaks for (L5: the ones lost on its night)
+            nights_ = file_gone_nights(conn)
+            tids = sorted(int(k.split("|")[1]) for k, v in file_gone_state(conn).items() if k.split("|")[0] == f["app"] and os.path.dirname(v[0]) == f["path"] and file_gone_fid(f["app"], f["path"], nights_.get(k)) == int(f["fid"]))[:100]
             if not tids: return 409, {"error": "nothing left to search for in this folder - the next audit closes the row"}
         cmd = {"name": "EpisodeSearch", "episodeIds": tids} if kind == "series" else {"name": "MoviesSearch", "movieIds": tids}
         r = api(base, key, "command", "POST", cmd, timeout=60)

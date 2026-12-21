@@ -1353,6 +1353,10 @@ REGRAB_PENDING = "waiting for the arr to import a replacement"
 # (so its original stays in the trash, see regrab_keeps) with this as its note, and the page shows "waiting on <App>" until the app answers.
 SAY_REGRAB_WAITING = "waiting on {app}: it did not answer on the last audit, so nobody could ask whether a new copy arrived. The original stays safe in the trash, and the next audit asks again."
 def regrab_waiting_on(app, status, note): return app.capitalize() if status == "pending" and note == SAY_REGRAB_WAITING.format(app=app.capitalize()) else ""
+# QA r5 L1: the wait is over and the app is no longer in Setup, so it will never be asked. The re-download is given up (no longer pending): nothing is
+# put back and nothing is deleted by this step; the original stays in the trash with its usual clean-up date, like any decided re-download.
+SAY_REGRAB_NOT_SET_UP = ("{app} is no longer set up in Auditarr, so nobody can ask it whether a new copy arrived. Nothing was put back and nothing was deleted: "
+                         "the original stays in the trash until its clean-up date, and Trash → Put back brings it back.")
 def record_regrab(conn, app, kind, parent_id, fid, ep_ids, label, orig_path, dest, code, actor):
     conn.execute("INSERT INTO regrab(ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,status,note,actor) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
                  (time.time(), app, kind, parent_id, fid, json.dumps(ep_ids or []), label, orig_path, dest, code, REGRAB_PENDING, actor)); conn.commit()
@@ -1448,11 +1452,19 @@ def regrab_waits(conn, rid, app, fid, label, code, note0, started):
     if note0 != waiting:
         conn.execute("UPDATE regrab SET note=?, checked_at=? WHERE id=?", (waiting, started, rid)); record_action(conn, "on", "regrab-check", app, fid, label, f"{code} re-grab outcome", waiting)
     log(f"re-download of {label}: the wait is over, but {app} did not answer - nothing is put back tonight, asked again on the next audit")
-def regrabs_unasked(conn, started):
-    """L11, for an audit that stops because no app listed anything (check_regrabs never runs then): the re-downloads whose wait is over still say whom they wait on."""
+def regrab_given_up(conn, rid, app, fid, label, code, started):
+    """QA r5 L1: this re-download's app is no longer set up. Decide it once (Actions, the night's message); the trash copy is left as it is. -> the line"""
+    note = SAY_REGRAB_NOT_SET_UP.format(app=app.capitalize())
+    conn.execute("UPDATE regrab SET status='given_up', note=?, checked_at=? WHERE id=?", (note, started, rid))
+    record_action(conn, "on", "regrab-check", app, fid, label, f"{code} re-grab outcome", f"given_up: {note}"); return f"{label}: given_up - {note}"
+def regrabs_unasked(conn, started, apps=None):
+    """L11, for an audit that stops because no app listed anything (check_regrabs never runs then): the re-downloads whose wait is over still say whom they wait on.
+    QA r5 L1: one whose app is no longer set up (not in apps) is given up instead of waiting for ever."""
     wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
     for rid, ts, app, fid, label, code, note0 in conn.execute("SELECT id,ts,app,fid,label,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall():
-        if (started - ts) > wait * 86400 and app not in NOFILE: regrab_waits(conn, rid, app, fid, label, code, note0, started)
+        if (started - ts) <= wait * 86400: continue
+        if apps is not None and app not in apps: regrab_given_up(conn, rid, app, fid, label, code, started)
+        elif app not in NOFILE: regrab_waits(conn, rid, app, fid, label, code, note0, started)
     conn.commit()
 def check_regrabs(conn, apps, items, found, started):
     """Close the loop on every pending re-grab: did the arr import a replacement, and is it actually better?
@@ -1481,6 +1493,8 @@ def check_regrabs(conn, apps, items, found, started):
                 if code in codes: status, note = "same_defect", f"replacement {os.path.basename(cur['path'])} still has {code}{same_rel}; original stays in the trash until purge"
                 else: status, note = "imported", f"replacement {os.path.basename(cur['path'])} passes {code}" + (f" (other findings: {', '.join(sorted(codes))})" if codes else " - clean")
             elif same_path and os.path.exists(cur["path"]): status, note = "restored", "original is back in place (restored by hand or via the UI)"
+        if status is None and (started - ts) > wait * 86400 and app not in apps:   # QA r5 L1: no longer set up, so the wait below would never end
+            out.append(regrab_given_up(conn, rid, app, fid, label, code, started)); continue
         if status is None and (started - ts) > wait * 86400 and cur is None and app not in NOFILE:   # QA r4 L11: the app did not answer for this title
             # (it is down, or its list broke off partway: M4). "It lists no file" was not said by anyone, so nothing is put back tonight: a new copy
             # imported under another name would end up next to the restored original. The next audit asks again.
@@ -1549,10 +1563,12 @@ def probe_all(conn, items):
 FILE_GONE_GROUP = 3   # #139: this many titles gone from one folder are one row about the folder
 def file_gone_fid(app, folder, night=None):
     """The folder row's number, far below any -(episode id). QA r4 L5: it also carries the night the loss was first seen, so a row that was ignored
-    stands for that night's loss only; a later loss in the same folder is another row. No night = a loss noted before nights were kept: the old number."""
+    stands for that night's loss only; a later loss in the same folder is another row. No night = a loss noted before nights were kept: the old number.
+    QA r5 L2: a "night" may also be the start of one audit (see file_gone_pass), for a loss seen later on a day whose folder row was already ignored."""
     return -(2_000_000_000 + int(hashlib.sha1(f"{app}|{folder}|{night}".encode() if night else f"{app}|{folder}".encode()).hexdigest()[:7], 16))
 def file_gone_nights(conn):
-    """{"app|id": "YYYY-MM-DD"}: the day of the audit that first saw each loss. Set once, when the title joins the 'file gone' list, and kept as long as it is on it."""
+    """{"app|id": "YYYY-MM-DD"}: the day of the audit that first saw each loss (QA r5 L2: or that audit's start, "YYYY-MM-DDTHH:MM:SS", when the folder
+    row of that day was already ignored). Set once, when the title joins the 'file gone' list, and kept as long as it is on it."""
     try: v = json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone_night'").fetchone() or ["{}"])[0]); return v if isinstance(v, dict) else {}
     except ValueError: return {}
 def file_gone_state(conn):
@@ -1603,7 +1619,13 @@ def file_gone_pass(conn, items, missing, started, apps=None):
             if i and int(i) in NOFILE.get(app, {}): gone.setdefault(f"{app}|{i}", [path, seen])
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone),))
     nights = file_gone_nights(conn); night = datetime.datetime.fromtimestamp(started).strftime("%Y-%m-%d")   # L5: fixed per loss, not per run
-    nights = {k: (nights[k] if k in state else night) for k in gone if k not in state or k in nights}   # one already on the list without a night (from before the upgrade) stays without
+    # QA r5 L2: a second audit on the same day (a manual one, a staged update) put its new losses on today's folder row although that row was ignored
+    # that morning. When it was, a new loss there belongs to this audit instead: its own row. Rows already noted keep their night, ignored or not.
+    hidden = {c.lower() for c, pat in load_ignores() if pat is None}; this_run = datetime.datetime.fromtimestamp(started).isoformat(timespec="seconds")
+    def night_of(k):
+        app_ = k.split("|")[0]; fid_ = file_gone_fid(app_, os.path.dirname(gone[k][0]), night)
+        return this_run if hashlib.sha1(f"{app_}|{fid_}|FILE_GONE".encode()).hexdigest()[:16] in hidden else night
+    nights = {k: (nights[k] if k in state else night_of(k)) for k in gone if k not in state or k in nights}   # one already on the list without a night (from before the upgrade) stays without
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone_night', ?)", (json.dumps(nights),))
     stamp = [(started, f"{it['app']}|{','.join(str(i) for i in (it.get('ep_ids') or [])) if it['kind'] == 'series' else it['parent_id']}", it["path"]) for it in items if it.get("path")]
     for n in range(0, len(stamp), 2000): conn.executemany("UPDATE probe SET seen=?, owner=? WHERE path=?", stamp[n:n + 2000]); conn.commit()   # short bursts: a button pressed meanwhile gets through
@@ -2349,8 +2371,9 @@ def gave_up(conn):
 # (same size and mtime) retires that button for that file: the row says when it was tried and what to try next. A changed file brings it back.
 # Whatever cannot be measured (no detail, a file that cannot be read, a fix that only queued a job) changes nothing: the button stays as before.
 # QA r4 L6, Re-time: "the very file" is the subtitle file the row names (its size and mtime), not the video - another subtitle file is another try -
-# and "the same answer" compares the lateness rounded to the nearest half second (3.1 s and 3.2 s are both 3.0 s; a quarter rounds up, 3.25 s is 3.5 s),
-# because two measurements of the same subtitles differ by a tenth. A track built into the video is still the video file.
+# and "the same answer" allows for two measurements of the same subtitles differing by a tenth. A track built into the video is still the video file.
+# QA r5 L3: that is the difference between the two latenesses (under half a second: the same), not two values rounded to half seconds - 3.2 s and
+# 3.3 s rounded to 3.0 s and 3.5 s, so a tenth still kept the button about one time in five.
 RETIRE_NEXT = {"subsync_fix": "'Find subtitles' gets a different file, or 'Make AI subtitles' makes one from the audio.", "fixsync": "'Download a better copy' gets a different release.",
                "subtag": "'Find subtitles' gets a separate subtitle file, or 'Make AI subtitles' makes one.", "fixheader": "", "remuxmkv": "", "fixtag": "",
                ("fixtag", "UND_AUDIO_NO_SUBS"): "'Detect the language' listens to the audio and labels what it hears."}
@@ -2363,10 +2386,17 @@ def tried_file(kind, f):
     m = re.search(r"src=sidecar:(.+?)(?: \||$)", str(f.get("detail") or "")) if kind == "subsync_fix" else None
     if m: return m.group(1)   # L6: the subtitle file
     return f["path"]
+LATENESS_RE = re.compile(r"(\d+(?:\.\d+)?)s (late|early)"); SAME_LATENESS_S = 0.5
 def tried_said(kind, detail):
-    """check_said for a fix button's before/after. Re-time: the lateness to the nearest half second (L6; halves of a half round up)."""
+    """check_said for a fix button's before/after. Re-time: the lateness to a tenth of a second, as measured (said_same compares them)."""
     d = check_said(detail)
-    return re.sub(r"(\d+(?:\.\d+)?)s (late|early)", lambda m: f"{int(float(m.group(1)) * 2 + 0.5) / 2:.1f}s {m.group(2)}", d) if kind == "subsync_fix" else d
+    return LATENESS_RE.sub(lambda m: f"{float(m.group(1)):.1f}s {m.group(2)}", d) if kind == "subsync_fix" else d
+def said_same(kind, a, b):
+    """Did a fix button's check say the same twice? The same words; for Re-time each lateness may differ from the other by less than half a second
+    (QA r5 L3: 3.1 s, 3.2 s and 3.3 s are the same answer; 3.2 s and 3.7 s are not)."""
+    if a is None or b is None or kind != "subsync_fix": return a is not None and a == b
+    la, lb = LATENESS_RE.findall(a), LATENESS_RE.findall(b)
+    return LATENESS_RE.sub("#", a) == LATENESS_RE.sub("#", b) and all(x[1] == y[1] and round(abs(float(x[0]) - float(y[0])), 3) < SAME_LATENESS_S for x, y in zip(la, lb))
 def _size_mtime(path):
     try: st = os.stat(path); return (st.st_size, st.st_mtime)
     except OSError: return None
@@ -2377,16 +2407,17 @@ def fix_tried(conn, kind, f, now=None):
     if sm: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", (kind, f["path"], f.get("check"), tried_said(kind, f["detail"]), sm[0], sm[1], now or time.time()))
 def fix_looked_again(conn, code, path, detail, started):
     """A check wrote its finding. Its first look after a fix, at the very file the fix left, is the 'after'. A changed file drops the note."""
-    for kind, size, mt, ts in conn.execute("SELECT kind, size, mtime, ts FROM fixtry WHERE path=? AND check_code=? AND after IS NULL", (path, code)).fetchall():
+    for kind, size, mt, ts, before in conn.execute("SELECT kind, size, mtime, ts, before FROM fixtry WHERE path=? AND check_code=? AND after IS NULL", (path, code)).fetchall():
         if float(started) <= ts: continue   # this look began before the fix was done: it may have read the old file
         if _size_mtime(tried_file(kind, dict(path=path, detail=detail))) != (size, mt): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", (kind, path)); continue
-        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (tried_said(kind, detail), kind, path))
+        said = tried_said(kind, detail)   # QA r5 L3: the same answer (said_same) is noted as the very text of 'before', so after=before finds it
+        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (before if said_same(kind, before, said) else said, kind, path))
 def fix_retired(conn, f):
     """{kind: sentence} for the fix buttons this row no longer offers: tried on this very file, and its check said the same afterwards. Reads only."""
     out = {}
     if not f or not f.get("path"): return out
     for kind, size, mt, ts, after in conn.execute("SELECT kind, size, mtime, ts, after FROM fixtry WHERE path=? AND check_code=? AND after IS NOT NULL AND after=before", (f["path"], f.get("check"))).fetchall():
-        if after != tried_said(kind, f.get("detail")) or _size_mtime(tried_file(kind, f)) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
+        if not said_same(kind, after, tried_said(kind, f.get("detail"))) or _size_mtime(tried_file(kind, f)) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
         nxt = RETIRE_NEXT.get((kind, f.get("check"))) or RETIRE_NEXT.get(kind)
         out[kind] = f"Tried on {time.strftime('%Y-%m-%d', time.localtime(ts))}, no change." + (f" Next: {nxt}" if nxt else "")
     return out
@@ -2898,7 +2929,7 @@ def run_once():
     log(f"run start (ARR_RESCAN={cfg('ARR_RESCAN',ARR_RESCAN)} DEDUPE={cfg('DEDUPE',DEDUPE)} REMEDIATE={cfg('REMEDIATE',REMEDIATE)} PAPERCLIP={cfg('PAPERCLIP',PAPERCLIP)} PLEX={setting('PLEX_CHECK')}/{setting('PLEX_REFRESH')} overrides={OVR} saved={SETTINGS})")
     PROGRESS["actions"] = []; PROGRESS["recent"] = []; PROGRESS["trial"] = None; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
     apps = arr_apps(); items, roots = collect(apps); remember_roots(conn, apps, roots)   # #97: Setup and Settings say when a skipped folder lies outside them
-    if not items: regrabs_unasked(conn, started); log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
+    if not items: regrabs_unasked(conn, started, apps); log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
     if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
@@ -3703,11 +3734,15 @@ def audit_one(app, parent_id, path, reason, job=None):
             bare = {l for _, c, l, _ in out if c in ("NO_SUBS", "UND_AUDIO_NO_SUBS")}
             # #140: each file of a pack that has no subtitles, not only the first one listed. Only files a message named: when none of them is listed
             # (the arr still renaming) the check falls back to every file of the title, and a follow-up for each would queue AI subtitles for the whole show.
-            later = [it for it in (named if paths else targets[:1]) if it["label"] in bare] if job is not None else targets[:1]
+            # QA r5 L4: a message that named no file makes the check one of the whole title (paths None). The first file listed is not the imported one,
+            # so it gets no follow-up; the files the title's other messages named still do.
+            asked = paths or {os.path.normpath(p_) for p_ in (job or {}).get("paths") or [] if p_}
+            later = [it for it in items if os.path.normpath(it.get("path") or "") in asked and it["label"] in bare] if job is not None else targets[:1]
             for it0 in later:
                 t_ = threading.Timer(mins * 60, whisper_followup, (app, it0["fid"], it0["path"], it0["label"], mins, time.time())); t_.daemon = True; t_.start()
             if later: log(f"import hook: {label} has no subtitles - AI subtitles in {mins} min unless Bazarr finds some")
-            else: log(f"import hook: {label} - the imported file is not listed yet, so no AI subtitles are queued from here; the nightly run covers it")
+            elif paths: log(f"import hook: {label} - the imported file is not listed yet, so no AI subtitles are queued from here; the nightly run covers it")
+            else: log(f"import hook: {label} - an import message did not say which file it brought, so no AI subtitles are queued from here for the files without subtitles; the nightly run covers them")
         if job is not None: job["label"] = label; _job_save(job)   # the jobs table then names what was checked and finds its outcome
     except Exception as e: note_error("import hook failed:", repr(e)); return "failed"
     finally: conn.close()
@@ -5520,7 +5555,7 @@ def ui_restore(conn, body, actor):
     if os.path.exists(orig): return 409, {"error": "a file already exists at the original path", "original": orig}
     left = restore_file(dest, orig)
     conn.execute("DELETE FROM probe WHERE path=?", (orig,))
-    conn.execute("UPDATE regrab SET status='restored', note=?, checked_at=? WHERE trash_dest=? AND status='pending'", (f"restored via UI by {actor}", time.time(), dest))
+    conn.execute("UPDATE regrab SET status='restored', note=?, checked_at=? WHERE trash_dest=? AND status IN ('pending','given_up')", (f"restored via UI by {actor}", time.time(), dest))
     resc = rescan_for_path(arr_apps(), orig) if entry["kind"] == "regrab" else "duplicate restored (arr not involved)"; plx = plex_refresh(orig)
     record_action(conn, "on", "restore", entry["kind"], dest, os.path.basename(orig), f"restored by {actor}", f"{resc}; {plx}" + (f"; {left}" if left else "")); refresh_reports(conn)
     return 200, {"ok": True, "original": orig, "rescan": f"{resc}; {plx}", "note": left}
@@ -5651,6 +5686,8 @@ def today_summary(conn, since=None):
         if fid not in seen_ids: needs.append(dict(kind="finding", sev=sev, check=code, name=check_name(code), title=label, why=plain_sentence(code, sev, label, detail), id=fid))
     for label, code, note, app_ in conn.execute("SELECT label, code, note, app FROM regrab WHERE status='pending' AND ts < ?", (now - (float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)) - 1) * 86400,)):
         needs.append(dict(kind="regrab", sev="medium", check=code, title=label, why=(note[0].upper() + note[1:]) if regrab_waiting_on(app_, "pending", note) else "re-grab has not produced a file; the original comes back automatically within a day"))   # L11: a dead app must not leave the original in the trash silently
+    for label, code, note, dest, orig in conn.execute("SELECT label, code, note, trash_dest, orig_path FROM regrab WHERE status='given_up'"):   # QA r5 L1: its app is gone; Put back is up to a person
+        if dest and os.path.isfile(dest) and not os.path.exists(orig or ""): needs.append(dict(kind="regrab", sev="medium", check=code, title=label, why=note))
     uf = {}
     for (l,) in conn.execute("SELECT label FROM finding WHERE resolved_at IS NULL AND check_code IN ('MISSING_EPISODE','MISSING_MOVIE') AND severity='medium' AND first_seen < ?", (now - 14 * 86400,)):
         s_ = l.rsplit(" S", 1)[0]; uf[s_] = uf.get(s_, 0) + 1

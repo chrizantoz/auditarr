@@ -694,6 +694,35 @@ try:
 except Exception as e:
     import traceback; traceback.print_exc(); check("L11: waiting-on-the-app case runs", False, repr(e))
 
+# QA r5 L1: a re-download whose app was taken out of Setup waited for ever: "did not answer on the last audit" every night (it was never asked),
+# one log line a night, and its original held in the trash for good. Now, once the wait is over, it is given up and says why in plain words; nothing
+# is put back or deleted by that step, the original stays in the trash with its usual clean-up date, and Put back still brings it back.
+try:
+    back = trash16(); audit.REGRAB_WAIT_DAYS = 4.0; sdir = "media/tv/Harbor Tales/Season 02"; audit.NOFILE.clear(); only_sonarr = {"sonarr": ("http://x", "k", "series")}
+    def gone_app(n_):
+        p_ = put16(f"{sdir}/Harbor Tales - S02E0{n_}.mkv", f"ORIGINAL W{n_}"); d_, _ = audit.quarantine(conn, p_, f"regrab WRONG_LANGUAGE whisparr:Harbor Tales S02E0{n_}", "regrab")
+        audit.record_regrab(conn, "whisparr", "series", 9, 900 + n_, [90 + n_], f"Harbor Tales S02E0{n_}", p_, d_, "WRONG_LANGUAGE", "nightly")
+        conn.execute("UPDATE regrab SET ts=ts-5*86400 WHERE trash_dest=?", (d_,)); conn.commit(); return p_, d_
+    pw, dw = gone_app(1); said_w = audit.SAY_REGRAB_NOT_SET_UP.format(app="Whisparr")
+    out_ = audit.check_regrabs(conn, only_sonarr, [], {}, time.time())   # Whisparr is no longer in Setup: it is not among the apps
+    st_ = conn.execute("SELECT status, note FROM regrab WHERE trash_dest=?", (dw,)).fetchone()
+    check("r5 L1: the wait is over and the app is no longer set up: the re-download is given up, not left waiting for ever", st_ == ("given_up", said_w) and len(out_) == 1 and "given_up" in out_[0], (st_, out_))
+    check("r5 L1: it says so in plain words: the app is not set up, and the original is in the trash for Put back", said_w.startswith("Whisparr is no longer set up") and "Put back" in said_w and "did not answer" not in said_w, said_w)
+    check("r5 L1: nothing is put back and nothing is deleted: the original stays in the trash", os.path.exists(dw) and not os.path.exists(pw), (os.path.exists(dw), os.path.exists(pw)))
+    audit.check_regrabs(conn, only_sonarr, [], {}, time.time())
+    check("r5 L1: the next audit leaves it alone: one line in Actions, not one a night", conn.execute("SELECT COUNT(*) FROM action WHERE label='Harbor Tales S02E01' AND kind='regrab-check'").fetchone()[0] == 1,
+          conn.execute("SELECT result FROM action WHERE label='Harbor Tales S02E01'").fetchall())
+    st1 = [r for r in audit.ui_state(conn)["regrabs"] if r["label"] == "Harbor Tales S02E01"]; need1 = [n for n in audit.today_summary(conn)["needs"] if n.get("kind") == "regrab" and n["title"] == "Harbor Tales S02E01"]
+    check("r5 L1: the page's list and Today's 'Needs you' say the same sentence, and no 'waiting on' any more", len(st1) == 1 and st1[0]["status"] == "given_up" and not st1[0]["waiting_on"] and len(need1) == 1 and need1[0]["why"] == said_w, (st1, need1))
+    c_, o_ = audit.ui_restore(conn, {"dest": dw}, "test")
+    check("r5 L1: Put back brings the original back and closes the row", c_ == 200 and open(pw).read() == "ORIGINAL W1" and conn.execute("SELECT status FROM regrab WHERE orig_path=?", (pw,)).fetchone()[0] == "restored"
+          and not [n for n in audit.today_summary(conn)["needs"] if n.get("title") == "Harbor Tales S02E01"], (c_, o_))
+    pw2, dw2 = gone_app(2); audit.regrabs_unasked(conn, time.time(), only_sonarr)   # an audit that stops because no app listed anything
+    check("r5 L1: an audit that stops early gives it up the same way, and touches nothing", conn.execute("SELECT status, note FROM regrab WHERE trash_dest=?", (dw2,)).fetchone() == ("given_up", said_w) and os.path.exists(dw2) and not os.path.exists(pw2))
+    back(); audit.NOFILE.clear()
+except Exception as e:
+    import traceback; traceback.print_exc(); check("r5 L1: app-no-longer-set-up case runs", False, repr(e))
+
 # H: the nightly duplicate clean-up trusted the list read at the start of the run: when the managed copy had gone (or broke) since, the
 # duplicate - by then the only copy - still went to the trash.
 try:

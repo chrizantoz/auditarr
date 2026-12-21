@@ -2,6 +2,10 @@
 
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
+## v0.16.0 — unreleased
+- Fix (#147): Sportarr imports are checked right after import, like Sonarr, Radarr and Whisparr. Sportarr's message names the event, not its league, so every check used to end with "nothing listed for sportarr" and the file waited for the nightly run. The check now asks Sportarr which league the event is in, lists that league, and checks the event's own files (all its parts). An event Sportarr no longer has is left to the nightly run, without an error.
+- Tests: `tests/import_queue.py` sends Sportarr-shaped messages (from 31 to 38 checks); 2 new mutants.
+
 ## v0.15.0 — unreleased
 - Fixed (review of #143): when an imported file was not listed by the arr yet, the import check fell back to every file of the title and queued an AI-subtitle follow-up for each of them that had no subtitles. Follow-ups are now only for the files the import messages named.
 - Fix: a Prowlarr answer that cannot be read no longer closes Prowlarr's rows. It counts as a failed look, like a Prowlarr that is down: the open "Indexer not working" rows stay, and Prowlarr shows as not reachable until the next good answer.

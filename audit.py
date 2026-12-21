@@ -3648,6 +3648,17 @@ def watch_priority_pass(conn, targets=None, now=None, max_searches=10, max_whisp
     if hits: refresh_reports(conn)
     if searches or whispers: log(f"watch priority: {len(hits)} title(s) being watched or next up without subtitles - {searches} Bazarr search(es), {whispers} AI-subtitle job(s) queued first")
     return (searches, whispers)
+def import_title(app, base, key, msg_id):
+    """#147: the title an import message is about, as collect() lists it -> (title id or None, Sportarr event id or None).
+    Sonarr, Radarr and Whisparr name the series or movie. Sportarr's message names the event: it fills "series" with the event's id and title
+    (series.id = the event id, which its API serves as an episode), so its league, the series collect() lists, is asked from that episode."""
+    if app != "sportarr": return msg_id, None
+    try: ev = api(base, key, f"episode/{msg_id}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404: return None, msg_id   # the event is gone from Sportarr since the message: nothing to list
+        raise
+    league = ev.get("seriesId") if isinstance(ev, dict) else None
+    return (league if isinstance(league, int) and not isinstance(league, bool) else None), msg_id
 def audit_one(app, parent_id, path, reason, job=None):
     """The import hook: list that one title, probe its new file(s), run the checks, store findings, push if something is seriously wrong.
     path: one file, a list of files of that title (#140: a season pack is one check), or None for every file of the title.
@@ -3658,8 +3669,12 @@ def audit_one(app, parent_id, path, reason, job=None):
     try:
         apps = arr_apps()
         if app not in apps: return
-        items, _ = collect({app: apps[app]}, only={(app, int(parent_id))})
-        if not items: log(f"import hook: nothing listed for {app} {parent_id}"); return
+        title_id, event_id = import_title(app, apps[app][0], apps[app][1], int(parent_id))
+        items, _ = collect({app: apps[app]}, only={(app, title_id)}) if title_id is not None else ([], {})
+        if event_id is not None: items = [it for it in items if event_id in (it.get("ep_ids") or [])]   # #147: that event's files (pt1, pt2, ...), never the whole league
+        if not items:
+            why = "" if event_id is None else " - Sportarr no longer has that event" if title_id is None else " - Sportarr lists no file for that event yet"
+            log(f"import hook: nothing listed for {app} {parent_id}{why}; the nightly run covers it"); return
         prev = dict(PROGRESS); probe_all(conn, items)
         for k_, v_ in prev.items(): PROGRESS[k_] = v_
         bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores(); load_hardsub(conn); profile = series_language_profile(items); rt_profile = season_runtime_profile(items); started = time.time(); out = []

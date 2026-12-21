@@ -6,7 +6,10 @@ Checked here, with a fake Whisper, a fake Bazarr and a fake Docker log reader on
      provider > not set up. An install that relies on the usual names resolving keeps exactly the addresses it had, in the same order;
   2. the Settings box: one or more addresses, checked like the other settings, with the source said under it; Test answers like the other Tests;
   3. the jobs: not set up -> one plain sentence and status skipped; an address that does not answer -> "Whisper did not answer: ..."; never a traceback;
-  4. the presses and the night queue nothing that could only fail; Setup, Settings, About, the jobs list and the rows say it in words.
+  4. the presses and the night queue nothing that could only fail; Setup, Settings, About, the jobs list and the rows say it in words;
+  5. QA r7: addresses found here once are remembered, so a stopped Whisper container is "did not answer" (the night's checks wait and run again,
+     nothing is marked checked), never "not set up"; a content check without Whisper never ends as "gave up" and runs again once Whisper is
+     there; a Whisper that is busy past the limit is no failed job on Today; an address needs a host.
 Run: python tests/whisper_setup.py   Exit 1 on failure."""
 import json, os, socket, sys, tempfile, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -27,8 +30,10 @@ def fake_gai(host, *a, **k):
     if host in ("whisper-router", "subgen-verify", "subgen", "dockersocket") or str(host).endswith(".invalid"): raise socket.gaierror(-2, "Name or service not known")
     return REAL_GAI(host, *a, **k)
 socket.getaddrinfo = fake_gai
-def world(names=(), bazarr=None):
-    """Which usual names resolve, and what the fake Bazarr says (None = Bazarr not connected). Clears every cache."""
+def world(names=(), bazarr=None, keep=False):
+    """Which usual names resolve, and what the fake Bazarr says (None = Bazarr not connected). Clears every cache, and the addresses found before unless keep."""
+    if audit._WS_MEM.get("saver"): audit._WS_MEM["saver"].join(10)   # the addresses found are written in the background
+    if not keep: conn.execute("DELETE FROM kv WHERE k='whisper_seen'"); conn.commit(); audit._WS_MEM.update(loaded=False, urls=[], source="", ts=0.0)
     KNOWN.clear(); KNOWN.update(names); audit._RESOLVES.clear(); audit._BZ_WHISPER.clear(); audit._WL["ts"] = 0; W["bazarr"] = bazarr; W["bazarr_asks"] = 0
     audit.bazarr_conf = (lambda: (BASE + "/bazarr", "bzkey")) if bazarr is not None else (lambda: ("", None))
 
@@ -103,6 +108,7 @@ def refused(v):
 check("the box takes several addresses, with commas or spaces, and tidies them", audit.validate_setting("WHISPER_URLS", " http://a:9000/ ,http://b:9000  http://a:9000") == "http://a:9000,http://b:9000")
 check("...an empty box is fine (it means: use what Bazarr has)", audit.validate_setting("WHISPER_URLS", "  ") == "")
 check("...a name without http:// or a file path is refused in words", refused("subgen:9000") and refused("file:///etc/passwd") and refused("http://a:9000,ftp://b"))
+check("...and an address with no host, or a port that is no number (QA r7 L8)", refused("http://:9000") and refused("http://a:90x0") and refused("https://:443/x"))
 world(bazarr=bz("http://192.168.1.20:9000")); it = next((i for i in audit.ui_settings_get()["items"] if i["name"] == "WHISPER_URLS"), None)
 check("Settings lists the Whisper address as a setting of its own kind, empty by default", it is not None and it["kind"] == "urls" and it["value"] == "" and it["default"] == "", it)
 check("...with the address in use and where it came from under the box", it is not None and it.get("notes") == ["Auditarr uses Whisper at http://192.168.1.20:9000, taken from Bazarr's Whisper provider."], it and it.get("notes"))
@@ -123,7 +129,12 @@ save(WHISPER); t = audit.test_connection("whisper", "", "")
 check("Test with the box empty tests the address in use", t["ok"] and t["urls"] == [WHISPER], t)
 save("")
 check("a raw socket error reads the same as through the web (the issue's gaierror)", audit.whisper_why(socket.gaierror(-2, "Name or service not known")) == "That host name cannot be found."
-      and str(audit.WhisperDown(socket.gaierror(-2, "Name or service not known"))) == "Whisper did not answer: That host name cannot be found. Check its address in Settings and press Test.")
+      and str(audit.WhisperDown(socket.gaierror(-2, "Name or service not known"))) == "Whisper did not answer: That host name cannot be found.")
+t = audit.test_connection("whisper", "http://:9000", "")
+check("Test: an address with no host is no web address (QA r7 L8)", not t["ok"] and t["error"] == "That is not a web address.", t)
+world(bazarr=bz("http://:9000"))
+check("...nor is it taken from Bazarr", audit.whisper_setup() == ([], ""), audit.whisper_setup())
+world()
 
 # ---- 3. the jobs
 MEDIA = synthlib.make(os.path.join(T, "tv", "Example Show", "Example Show - S01E01.mkv"), seconds=200, alang="eng")
@@ -137,18 +148,23 @@ check("...the job ends as skipped, not failed, with no traceback", res == "skipp
 check("...and it is not a failed job anyone is asked to retry", not [j for j in audit.failed_jobs(conn) if j["kind"] == "subsync"], audit.failed_jobs(conn))
 save("http://whisper-nowhere.invalid:9000"); n0 = len(audit.ERRORS)
 res = audit._subsync_job(dict(JOB))
-check("timing check, the address cannot be found (#150 as reported): 'Whisper did not answer' in words", last("subsync") == "FAILED Whisper did not answer: That host name cannot be found. Check its address in Settings and press Test.", last("subsync"))
-check("...the job is failed, with no traceback in Recent errors", res == "failed" and no_traceback(n0), (res, audit.ERRORS[n0:]))
-fj = [j for j in audit.failed_jobs(conn) if j["kind"] == "subsync"]
-check("...the failed-jobs list says the same sentence, never the Python error", fj and fj[0]["why"].startswith("Whisper did not answer: That host name cannot be found.") and "URLError" not in fj[0]["why"], fj)
+NOANSWER = "Whisper did not answer: That host name cannot be found. " + audit.SAY_WHISPER_LATER
+check("timing check, the address cannot be found (#150 as reported): 'Whisper did not answer' in words", last("subsync") == NOANSWER, last("subsync"))
+check("...the job is skipped, with no traceback in Recent errors", res == "skipped" and no_traceback(n0), (res, audit.ERRORS[n0:]))
+check("...and no failed job on Today (QA r7 L7: Whisper's trouble, not the file's)", not [j for j in audit.failed_jobs(conn) if j["kind"] == "subsync"], audit.failed_jobs(conn))
+for e_, why_ in ((audit.WhisperDown(TimeoutError("timed out")), "That address did not answer in time."), (audit.urllib.error.URLError(TimeoutError("timed out")), "That address did not answer in time.")):
+    real_ssc = audit.subtitle_sync_check; audit.subtitle_sync_check = lambda path, e_=e_: (_ for _ in ()).throw(e_); n0 = len(audit.ERRORS)
+    try: res = audit._subsync_job(dict(JOB))
+    finally: audit.subtitle_sync_check = real_ssc
+    check(f"a timing check where Whisper was busy past the limit ({type(e_).__name__}): did not answer in time, runs again later, skipped, not on Today (QA r7 L7)",
+          last("subsync") == f"Whisper did not answer: {why_} {audit.SAY_WHISPER_LATER}" and res == "skipped" and no_traceback(n0) and not [j for j in audit.failed_jobs(conn) if j["kind"] == "subsync"], (last("subsync"), res))
 LJOB = dict(type="langdetect", finding="nofinding", app="sonarr", fid=11, path=MEDIA, label="Example Show S01E01", actor="nightly")
 save(""); n0 = len(audit.ERRORS)
 res = audit._langdetect_job(dict(LJOB))
 check("spoken-language check, Whisper not set up: the sentence, skipped, no traceback", last("langdetect") == audit.SAY_WHISPER_OFF and res == "skipped" and no_traceback(n0), (last("langdetect"), res))
 save("http://whisper-nowhere.invalid:9000"); n0 = len(audit.ERRORS)
 res = audit._langdetect_job(dict(LJOB))
-check("spoken-language check, the address cannot be found: in words, no Python error, no traceback", last("langdetect") == "could not label it: Whisper did not answer: That host name cannot be found. Check its address in Settings and press Test."
-      and res == "failed" and no_traceback(n0), (last("langdetect"), res, audit.ERRORS[n0:]))
+check("spoken-language check, the address cannot be found: in words, no Python error, no traceback, skipped", last("langdetect") == NOANSWER and res == "skipped" and no_traceback(n0), (last("langdetect"), res, audit.ERRORS[n0:]))
 save(WHISPER); a0 = W["asr"]
 check("an address saved in Settings is the one the checks listen through", audit.detect_audio_language(MEDIA) == ("jpn", "Whisper heard Japanese") and W["asr"] == a0 + 1, W["asr"] - a0)
 save("")
@@ -190,6 +206,71 @@ check("About says it in its table, Setup above the connections", audit.about_inf
 save(WHISPER)
 check("...and with an address, which one and where it came from", audit.about_info(conn=conn)["whisper"]["say"] == f"Auditarr uses Whisper at {WHISPER}, saved in Settings.", audit.about_info(conn=conn)["whisper"])
 save("")
+
+# ---- 5. QA r7 M4: found here once, then stopped (a backup, an update): Whisper did not answer, it is not "not set up"
+ITEM = dict(app="sonarr", fid=12, path=MEDIA, label="Example Show S01E02")
+world(names={"whisper-router", "subgen-verify", "subgen"}); audit.whisper_setup(); audit._WS_MEM["saver"].join(10)
+stored = json.loads((conn.execute("SELECT v FROM kv WHERE k='whisper_seen'").fetchone() or ["{}"])[0])
+check("the usual names, once found, are kept in Auditarr's own database", stored.get("urls") == audit.SUBGEN_DEFAULT and stored.get("source") == "names", stored)
+world(names={"subgen"}, keep=True); audit.whisper_setup()
+check("...one of them stopped: the others are used, and all three are still kept", audit.whisper_setup() == (["http://subgen:9000"], "names") and audit.whisper_seen()["urls"] == audit.SUBGEN_DEFAULT, audit.whisper_seen())
+world(keep=True)   # every Whisper container stopped: Docker's name service no longer knows them
+check("all of them stopped: the same addresses, Whisper is down for now, not 'not set up'", audit.whisper_setup() == (audit.SUBGEN_DEFAULT, "earlier") and audit.whisper_down(), audit.whisper_setup())
+wi = audit.whisper_info()
+check("...Setup, Settings and About say it did not answer and that the checks wait", wi["set_up"] and wi["down"] and wi["say"] == audit.SAY_WHISPER_DOWN_NOW.format(urls=", ".join(audit.SUBGEN_DEFAULT)), wi)
+eng = (audit.whisper_live(), audit._WL["engine"])[1]
+check("...the jobs list too, with no engine named in the header", eng["down"] and eng["set_up"] and eng["active"] == "" and eng["note"] == wi["say"], eng)
+audit._WS_MEM["saver"].join(10); audit._WS_MEM.update(loaded=False, urls=[], source="", ts=0.0)   # a restart
+check("...also after a restart: read back from the database", audit.whisper_setup() == (audit.SUBGEN_DEFAULT, "earlier"), audit.whisper_setup())
+check("...a press is not refused as 'not set up'", audit.ui_act(conn, {"id": "w1", "action": "langdetect"}, "test")[0] == 200)
+q0 = conn.execute("SELECT count(*) FROM jobs").fetchone()[0]
+n_sync = audit.do_auto_subsync(conn, {}, [ITEM]); n_lang = audit.do_auto_audiolang(conn)
+check("the night still queues its timing and spoken-language checks (the earlier 'Whisper did not answer' and 'not set up' results did not count as checked)",
+      n_sync == 1 and n_lang == 1 and conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == q0 + 2, (n_sync, n_lang))
+check("...and they wait in line until Whisper is back; a press, a content check and a retry do not wait", audit.job_waits(dict(type="subsync")) == audit.SAY_WHISPER_WAIT and audit.job_waits(dict(type="langdetect", prio=5)) == audit.SAY_WHISPER_WAIT
+      and audit.job_waits(dict(type="subsync", pressed=True)) == "" and audit.job_waits(dict(type="verify")) == "" and audit.job_waits(dict(type="langdetect", prio=2)) == "")
+n0 = len(audit.ERRORS); res = audit._subsync_job(dict(JOB, fid=12, label="Example Show S01E02"))
+check("a timing check that runs while it is down: 'did not answer' in words, skipped, no failed job, no traceback", last("subsync") == NOANSWER and res == "skipped" and no_traceback(n0)
+      and not [j for j in audit.failed_jobs(conn) if j["kind"] == "subsync"], (last("subsync"), res))
+pl = []; audit.do_auto_subsync(conn, {}, [ITEM], plan=pl)
+check("...nothing was marked checked: the night picks the file again", [x["label"] for x in pl] == ["Example Show S01E02"], pl)
+res = audit._langdetect_job(dict(LJOB, finding="w1"))
+pl = []; audit.do_auto_audiolang(conn, plan=pl)
+check("a spoken-language check that runs while it is down: the same words, skipped, and not 30 days without a retry", last("langdetect") == NOANSWER and res == "skipped" and [x["label"] for x in pl] == ["Example Show S01E01"], (last("langdetect"), res, pl))
+world(names={"whisper-router", "subgen-verify", "subgen"}, keep=True)
+check("back again: in use, nothing waits", audit.whisper_setup() == (audit.SUBGEN_DEFAULT, "names") and not audit.whisper_info()["down"] and audit.job_waits(dict(type="subsync")) == "")
+world(keep=True); conn.execute("UPDATE kv SET v=? WHERE k='whisper_seen'", (json.dumps(dict(urls=audit.SUBGEN_DEFAULT, source="names", ts=time.time() - 31 * 86400)),)); conn.commit(); audit._WS_MEM["loaded"] = False
+check(f"not found for {audit.WHISPER_FORGET_DAYS} days: forgotten, Whisper is not set up", audit.whisper_setup() == ([], "") and audit.whisper_info()["say"] == audit.SAY_WHISPER_NOT_SET_UP, audit.whisper_setup())
+world(bazarr=bz("http://192.168.1.20:9000")); audit.whisper_setup(); world(keep=True)
+wi = audit.whisper_info()
+check("Bazarr's Whisper address, once found, is still used while Bazarr does not answer", audit.whisper_setup() == (["http://192.168.1.20:9000"], "earlier") and not wi["down"]
+      and wi["say"] == "Auditarr uses Whisper at http://192.168.1.20:9000, found here before.", wi)
+world()
+check("an install that never had a working address is the only one that is 'not set up'", audit.whisper_setup() == ([], "") and not audit.whisper_down())
+
+# ---- QA r7 L4: a content check that stopped at Whisper waits for it, never ends as 'gave up', and runs again once Whisper is there
+conn.execute("DELETE FROM fixfail"); conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen) VALUES('w3','sonarr',11,'TITLE_MISMATCH','low','Example Show S01E01',?,?,?,?)",
+             (MEDIA, "embedded title 'x' does not match 'y'", time.time(), time.time())); conn.commit()
+VJOB = dict(type="verify", finding="w3", app="sonarr", fid=11, path=MEDIA, parent_id=1, ep_ids=[5], label="Example Show S01E01", actor="nightly")
+real_vc = audit.verify_content; audit.verify_content = lambda *a: ("inconclusive - Whisper is not set up", "15%: sample failed: " + audit.SAY_WHISPER_OFF)
+try:
+    for _ in range(audit.GIVE_UP_AFTER + 2): audit._verify_job(dict(VJOB))
+finally: audit.verify_content = real_vc
+check("content check, Whisper not set up, five nights running: never 'gave up', no failed job, it waits for Whisper", not audit.gave_up(conn) and audit.fix_wait(conn, "verify", MEDIA) == "waiting for Whisper"
+      and not [j for j in audit.failed_jobs(conn) if j["kind"] == "verify"] and not conn.execute("SELECT 1 FROM verdict WHERE finding='w3'").fetchone(), conn.execute("SELECT * FROM fixfail").fetchall())
+save(WHISPER)
+check("...once Whisper is set up, the night checks it again", audit.fix_wait(conn, "verify", MEDIA) is None)
+save(""); audit.whisper_wait(conn, "verify", MEDIA, "inconclusive - Whisper did not answer")
+check("...when Whisper did not answer, it waits a day and then runs again, still never 'gave up'", audit.fix_wait(conn, "verify", MEDIA) == "waiting for Whisper"
+      and audit.fix_wait(conn, "verify", MEDIA, now=time.time() + 86401) is None and not audit.gave_up(conn))
+audit.fix_failed(conn, "verify", MEDIA, "ERROR x"); audit.fix_failed(conn, "verify", MEDIA, "ERROR x"); audit.whisper_wait(conn, "verify", MEDIA, "inconclusive - Whisper did not answer")
+check("...and its earlier failed tries are kept as they were", conn.execute("SELECT tries FROM fixfail WHERE kind='verify' AND path=?", (MEDIA,)).fetchone()[0] == 2)
+conn.execute("DELETE FROM fixfail"); conn.commit()
 check("nothing in this test wrote a traceback", no_traceback(0), audit.ERRORS[:2])
+# last, because it writes to Recent errors on purpose: QA r7 L7 - a missing ffmpeg is not "the file could not be read", nor Whisper's fault
+real_ssc = audit.subtitle_sync_check; audit.subtitle_sync_check = lambda path: (_ for _ in ()).throw(FileNotFoundError(2, "No such file or directory", "ffmpeg"))
+try: audit._subsync_job(dict(JOB))
+finally: audit.subtitle_sync_check = real_ssc
+check("a timing check that cannot start ffmpeg is not reported as Whisper's trouble or as an unreadable file", not last("subsync").startswith("Whisper") and "could not be read" not in last("subsync"), last("subsync"))
 
 srv.shutdown(); conn.close(); bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed"); sys.exit(1 if bad else 0)

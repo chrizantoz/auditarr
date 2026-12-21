@@ -88,6 +88,9 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("Re-time is retired by the video file, so another subtitle file with the same lateness stays 'tried' (QA r4 L6)", "    if m: return m.group(1)   # L6: the subtitle file", "    if False: return m.group(1)   # L6: the subtitle file", "fix_tries.py"),
     ("a re-download whose app did not answer gets its original put back all the same (QA r4 L11)", "and cur is None and app not in NOFILE:   # QA r4 L11", "and False:   # QA r4 L11", "regressions.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
+    ("the usual Whisper container names are tried where they do not resolve (#150)", "    named = [u for u in SUBGEN_DEFAULT if resolves(u, fresh)]", "    named = list(SUBGEN_DEFAULT)", "whisper_setup.py"),
+    ("Bazarr's own Whisper address is never used (#150)", "    bz = bazarr_whisper(fresh)\n", '    bz = ""\n', "whisper_setup.py"),
+    ("a timing check with no Whisper, or a Whisper that does not answer, ends in a traceback (#150)", "        except (WhisperOff, WhisperDown, urllib.error.URLError, OSError) as e:   # #150: Whisper not set up", "        except ZeroDivisionError as e:   # #150: Whisper not set up", "whisper_setup.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

@@ -330,7 +330,8 @@ PLEX_URL = E("PLEX_URL", f"http://{HOST_IP}:32400" if HOST_IP else ""); PLEX_TOK
 PLEX_PATH_MAP = E("PLEX_PATH_MAP", "/data/media=/data")   # audit-side prefix = plex-side prefix, comma-separated pairs
 PLEX_REFRESH = E("PLEX_REFRESH", "on"); PLEX_CHECK = E("PLEX_CHECK", "on"); PLEX_MIN_AGE_H = float(E("PLEX_MIN_AGE_HOURS", "12")); PLEX_REFRESH_MAX = int(E("PLEX_REFRESH_MAX", "25"))
 REGRAB_WAIT_DAYS = float(E("REGRAB_WAIT_DAYS", "4")); STALE_HOURS = float(E("STALE_HOURS", "30"))
-SUBGEN_URLS = [u for u in E("SUBGEN_URLS", "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000").split(",") if u]   # router = a GPU box first, the server's CPU as backup
+SUBGEN_DEFAULT = [u for u in "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000".split(",") if u]   # #150: the usual container names; used only when they resolve here (whisper_setup)
+SUBGEN_URLS = [u for u in E("SUBGEN_URLS", ",".join(SUBGEN_DEFAULT)).split(",") if u]   # router = a GPU box first, the server's CPU as backup
 WHISPER_GPU_URL = E("WHISPER_GPU_URL", ""); WHISPER_GPU_NAME = E("WHISPER_GPU_NAME", "GPU transcriber"); WHISPER_CPU_NAME = E("WHISPER_CPU_NAME", "CPU transcriber")   # optional: a faster-whisper/subgen endpoint on a GPU box
 ENGINE_NAMES = {"subgen": WHISPER_CPU_NAME, "subgen-verify": "CPU · content-check clips", "subgen-gpu (desktop)": WHISPER_GPU_NAME}
 DOCKER_API = E("DOCKER_API", "http://dockersocket:2375")                      # wollomatic socket-proxy: GET /containers/(subgen|subgen-verify)/logs only
@@ -352,6 +353,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "DEDUPEARR_URL": ("url", "", "Dedupearr address, e.g. http://192.168.1.10:3092 (optional): its summary of the disk joins the daily phone message"), "DEDUPEARR_KEY": ("secret", "", "Dedupearr key (optional): only when Dedupearr asks for a sign-in. The same text as DIGEST_KEY on its container"),
  "PLEX_URL": ("url", "", "Plex address, e.g. http://192.168.1.10:32400"), "PLEX_TOKEN": ("secret", "", "Plex token (X-Plex-Token); blank = env or the mounted Preferences.xml"),
  "HOOK_URL": ("url", "", "the address Sonarr and Radarr use to reach Auditarr for the import hook, e.g. http://192.168.1.10:3091 - one they can open directly, with no sign-in page in front (blank = http://HOST_IP:HTTP_PORT, else PUBLIC_URL)"),
+ "WHISPER_URLS": ("urls", "", "Whisper (speech-to-text) address for the subtitle timing check, the spoken-language check and the content check of files without subtitles, e.g. http://192.168.1.10:9000 (whisper-asr-webservice or subgen); several = comma list, the first that answers is used. Blank = SUBGEN_URLS on the container, else the usual container names when they resolve here, else Bazarr's own Whisper provider; none of these = Whisper is not set up and those checks are skipped"),
  "DEVICES": ("csv", "", "players you own, comma list of keys (ps5, shield, lg-tv, ...): compatibility notes then name the affected player or disappear; blank = generic notes"),
  "DEDUPE": ("mode", "off", "quarantine unmanaged duplicate files next to the arr-managed copy"),
  "DEDUPE_MAX": ("int", "50", "max duplicates quarantined per run"), "DEDUPE_MIN_RUNS": ("int", "2", "a duplicate must be seen this many runs first"),
@@ -459,11 +461,18 @@ def validate_setting(name, value):
     if kind == "window": value = re.sub(r"\s+", "", value)
     if kind == "url" and value and not re.match(r"^https?://[^\s/]+", value): raise ValueError(f"{name}: must start with http:// or https:// and name a host")
     if kind == "url": value = value.rstrip("/")
+    if kind == "urls":   # #150: one or more web addresses, comma list (spaces between them are fine)
+        urls = split_urls(value); bad = [u for u in urls if not re.fullmatch(r"https?://[^\s/?#,]+(/[^\s?#,]*)?", u)]
+        if bad: raise ValueError(f"{name}: {bad[0][:80]} is not a web address; write it like http://192.168.1.10:9000 (several: separate them with commas)")
+        value = ",".join(dict.fromkeys(urls))
     if kind == "paths":
         folders, bad = parse_skip(value)
         if bad: raise ValueError(f"{name}: {bad[0]}")
         value = ",".join(folders)
     return value
+def split_urls(value):
+    """'http://a:9000, http://b:9000/' -> ['http://a:9000', 'http://b:9000']: a comma or a space between addresses, no slash at the end."""
+    return [u.strip().rstrip("/") for u in re.split(r"[,\s]+", str(value or "")) if u.strip().rstrip("/")]
 # ORPHAN_SKIP (#97): folders the walk for unknown files leaves alone. Plain sentences, linted and pinned in tests/plain_language.py.
 SAY_SKIP_ONE_FOLDER = "Send one folder at a time, on one line. A folder name with a line break, or with a comma right before a /, cannot be on this list."
 SAY_SKIP_FULL_PATH = "Write each folder as a full path that starts with /, for example /data/media/tv/Anime."
@@ -604,7 +613,8 @@ def plain_sentence(code, sev, label, detail, app=None):
     if d.startswith("[verified"):
         v = d.split("]")[0][1:]; verdicts = (("CONTENT MATCHES", "Checked: the dialogue matches this episode. Safe to ignore."), ("CONSISTENT", "Checked: the dialogue fits this episode."),
             ("NOT A COPY", "Checked: this is not a copy of another episode."), ("PROBABLY CORRECT", "Checked: probably the right episode."), ("DUPLICATE CONTENT", "Checked: this file has the same dialogue as another episode. One of them is the wrong file."),
-            ("MULTI-EPISODE", "Checked: the dialogue matches two different episodes, so this file is probably a double episode or mislabelled."), ("MISLABELED", "Checked: the dialogue belongs to a different episode than the name says."))
+            ("MULTI-EPISODE", "Checked: the dialogue matches two different episodes, so this file is probably a double episode or mislabelled."), ("MISLABELED", "Checked: the dialogue belongs to a different episode than the name says."),
+            ("inconclusive - Whisper is not set up", SAY_VERIFY_NO_WHISPER), ("inconclusive - Whisper did not answer", SAY_VERIFY_WHISPER_DOWN))   # #150
         return next((txt for key, txt in verdicts if key in v), "Checked, but the result was inconclusive. Open details for what was compared.")
     if code == "WRONG_LANGUAGE":
         if "100%" in d or "probably intended" in d: return f"The whole season is in {au or 'this language'}, so that is probably the show's real language, not a broken file."
@@ -3335,7 +3345,7 @@ def _probe(url, headers=None, timeout=8):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read(); ct = r.headers.get("Content-Type") or ""
         return json.loads(raw) if "json" in ct or raw[:1] in b"{[" else raw.decode("utf-8", "replace")
-SERVICE_NAMES = {"sonarr": "Sonarr", "radarr": "Radarr", "whisparr": "Whisparr", "sportarr": "Sportarr", "bazarr": "Bazarr", "plex": "Plex", "prowlarr": "Prowlarr"}
+SERVICE_NAMES = {"sonarr": "Sonarr", "radarr": "Radarr", "whisparr": "Whisparr", "sportarr": "Sportarr", "bazarr": "Bazarr", "plex": "Plex", "prowlarr": "Prowlarr", "whisper": "Whisper"}
 KEY_PLACE = {"plex": "Plex Web → open any item → ⋯ → Get info → View XML; the X-Plex-Token is at the end of that page's address.", "bazarr": "Bazarr → Settings → General → Security → API Key."}
 def plain_error(kind, e):
     """U15: turn an exception from talking to a service into (what happened, what to do), in plain words."""
@@ -3418,6 +3428,7 @@ class NotThatApp(Exception):
     """QA r4 L2: the address answered, but what came back is not what this app sends."""
 def test_connection(kind, url, key):
     """One real request to a service with the given address and key. Returns what a person needs to know: reachable?, version, root folders and whether this container can see them, and on failure what happened and what to do."""
+    if kind == "whisper": return test_whisper(url)   # #150: one or more addresses, no key; an empty box tests the address in use
     url = (url or "").rstrip("/"); out = {"kind": kind, "ok": False}
     if url and kind in SERVICE_NAMES and url.split(":", 1)[0].lower() not in ("http", "https"):   # QA r4 L2: a web address only, never a file on this machine
         out["error"] = "That is not a web address."; out["fix"] = f"Type the address you open {SERVICE_NAMES[kind]} at in your browser. It starts with http:// or https://."; return out
@@ -3466,7 +3477,7 @@ def ui_setup(conn):
     runs = conn.execute("SELECT count(*) FROM run WHERE finished IS NOT NULL").fetchone()[0]
     required_ok = all(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr")) and any(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr"))
     roots = [r for x in services for r in x.get("roots", [])]
-    return dict(services=services, first_run_done=runs > 0, runs=runs, trial=trial_last(conn), complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok, orphan_skip=orphan_skip_info(conn),
+    return dict(services=services, first_run_done=runs > 0, runs=runs, trial=trial_last(conn), complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok, orphan_skip=orphan_skip_info(conn), whisper=whisper_info(),
                 media_visible=all(r["visible"] for r in roots) if roots else None, roots=roots, data_dir="/data", hint="Mount the folder that holds your media at the same path the arrs use (e.g. -v /mnt/user/media:/data/media), or the audit cannot open the files.")
 def hook_token(conn):
     r = conn.execute("SELECT v FROM kv WHERE k='webhook_token'").fetchone()
@@ -4149,12 +4160,13 @@ def _ui_act(conn, body, actor):
     if action == "langdetect":
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
         if path.lower().endswith(".mkv") and shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # the label it ends with is an in-place edit: say so before Whisper listens
-        if not SUBGEN_URLS: return 400, {"error": "no Whisper endpoint configured (SUBGEN_URLS)"}
+        if not whisper_setup()[0]: return 400, {"error": SAY_WHISPER_PRESS}   # #150: in words, before anything is queued
         enqueue(dict(type="langdetect", finding=fid, app=f["app"], fid=f["fid"], path=path, label=f["label"], actor=actor, prio=3))
         return 200, {"ok": True, "queued": True, "note": "listening to a short sample (about 20 seconds on the GPU); the audio is labelled with the language heard, and the row clears if it is English"}
     if action == "subsync":
         if f["app"] not in ARR_KINDS: return 400, {"error": "subtitle timing checks work on arr-managed files"}
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
+        if not whisper_setup()[0]: return 400, {"error": SAY_WHISPER_PRESS}   # #150
         enqueue(dict(type="subsync", fid=f["fid"], app=f["app"], path=path, label=f["label"], actor=actor, prio=3))
         return 200, {"ok": True, "queued": True, "note": "checking subtitle timing: three short samples through Whisper, about a minute; the result appears on the row and in Actions"}
     if action == "subsync_fix": return subsync_fix(conn, f, apps, actor, body)
@@ -4326,16 +4338,124 @@ def job_original_lang(job):
         else: return None
         return canon(LANG_NAME.get((x.get("originalLanguage") or {}).get("name"), "")) or None
     except Exception as e: log("original language:", repr(e)); return None
+# ---------- #150: where Whisper is, or that it is not set up ----------
+# An outside install got "no Whisper endpoint answered (URLError(gaierror ...))" on every spoken-language and timing check, a traceback in Recent
+# errors, and Settings had no place for the address: the built-in addresses are container names that only resolve on one server. The order now:
+# Settings → Whisper address (WHISPER_URLS, also on the container) > SUBGEN_URLS on the container > the usual container names, when they resolve
+# here (an install that relies on them keeps working with nothing set) > Bazarr's own Whisper provider. None of these: Whisper is not set up,
+# a quiet state the job, the row, Setup, Settings and About say in words - never an error, never a traceback.
+SAY_WHISPER_OFF = "Whisper is not set up, so nothing was listened to. Add its address in Settings, or turn on Whisper in Bazarr's providers."
+SAY_WHISPER_PRESS = "Whisper is not set up, so Auditarr cannot listen to this file. Add its address in Settings, or turn on Whisper in Bazarr's providers."
+SAY_WHISPER_NOT_SET_UP = "Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers."
+SAY_WHISPER_IN_USE = "Auditarr uses Whisper at {urls}, {source}."
+SAY_WHISPER_FROM = {"settings": "saved in Settings", "container": "set on the container", "names": "found on this Docker network under the usual container names", "bazarr": "taken from Bazarr's Whisper provider"}
+SAY_WHISPER_NO_ANSWER = "Whisper did not answer: {why} Check its address in Settings and press Test."
+SAY_VERIFY_NO_WHISPER = "Not checked: the file has no subtitles to read and Whisper is not set up to listen. Add its address in Settings, then press 'Check the episode'."
+SAY_VERIFY_WHISPER_DOWN = "Not checked: Whisper did not answer when the check listened. The night tries again later, or press 'Check the episode'."
+SAY_WHISPER_HOW = "Type the address of your Whisper service, for example http://192.168.1.10:9000. Several go on one line with commas; the first that answers is used."
+class WhisperOff(RuntimeError):
+    """#150: no Whisper address at all. str() is the plain sentence."""
+    def __init__(self): super().__init__(SAY_WHISPER_OFF)
+class WhisperDown(RuntimeError):
+    """#150: every Whisper address was tried and none gave an answer. str() is the plain sentence; the last error is kept on .last (and as the cause)."""
+    def __init__(self, last): self.last = last; super().__init__(SAY_WHISPER_NO_ANSWER.format(why=whisper_why(last)))
+def whisper_why(e):
+    """What went wrong at a Whisper address, as the first half of a sentence (plain_error's words for a network error)."""
+    if isinstance(e, (ConnectionError, TimeoutError, socket.gaierror)) and not isinstance(e, urllib.error.URLError): e = urllib.error.URLError(e)   # the same words as through urlopen
+    if isinstance(e, (urllib.error.URLError, http.client.HTTPException)): return plain_error("whisper", e)[0]
+    if isinstance(e, ValueError): return "it answered something Auditarr cannot read."
+    return "it stopped with an unexpected error."
+def trouble_words(e):
+    """#150: Whisper (or the file) could not be reached, said in words for a job's result: never the Python error."""
+    if isinstance(e, (WhisperOff, WhisperDown)): return str(e)
+    if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError, socket.gaierror)): return SAY_WHISPER_NO_ANSWER.format(why=whisper_why(e))
+    return f"the file could not be read ({getattr(e, 'strerror', None) or type(e).__name__})."
+_RESOLVES = {}; _BZ_WHISPER = {}   # #150: host -> (when, resolves?); (Bazarr address, key) -> (when, Whisper address or "", seconds it is kept)
+def resolves(url, fresh=False):
+    """Does the host in `url` have an address here? A Docker container name only has one on its own network. Kept 10 minutes, 1 when it did not."""
+    try: host = urllib.parse.urlsplit(str(url or "")).hostname or ""
+    except ValueError: return False
+    if not host: return False
+    now = time.time(); hit = _RESOLVES.get(host)
+    if hit and not fresh and now - hit[0] < (600 if hit[1] else 60): return hit[1]
+    try: socket.getaddrinfo(host, None); ok = True
+    except (OSError, UnicodeError, ValueError): ok = False
+    _RESOLVES[host] = (now, ok); return ok
+def bazarr_side(ep, base):
+    """Bazarr's Whisper address as Auditarr reaches it: 'localhost' in Bazarr's settings is the machine Bazarr runs on, so Bazarr's own host takes its place."""
+    sp = urllib.parse.urlsplit(ep); bh = urllib.parse.urlsplit(base).hostname or ""
+    if (sp.hostname or "").lower() not in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or not bh or bh.lower() in ("localhost", "127.0.0.1", "::1"): return ep
+    return urllib.parse.urlunsplit((sp.scheme, (f"[{bh}]" if ":" in bh else bh) + (f":{sp.port}" if sp.port else ""), sp.path, "", "")).rstrip("/")
+def bazarr_whisper(fresh=False):
+    """The Whisper address in Bazarr's own settings (Settings → Providers → Whisper), when Bazarr is connected and that provider is on; else "".
+    Asked at most every 10 minutes (5 when Bazarr did not answer), so a page load never waits on it twice."""
+    base, key = bazarr_conf()
+    if not base or not key: return ""
+    now = time.time(); hit = _BZ_WHISPER.get((base, key))
+    if hit and not fresh and now - hit[0] < hit[2]: return hit[1]
+    url, keep = "", 600
+    try:
+        s = bazarr_call("system/settings", timeout=5); s = s.get("data") if isinstance(s, dict) and isinstance(s.get("data"), dict) else s
+        s = s if isinstance(s, dict) else {}; gen = s.get("general") if isinstance(s.get("general"), dict) else {}; wai = s.get("whisperai") if isinstance(s.get("whisperai"), dict) else {}
+        provs = gen.get("enabled_providers") if isinstance(gen.get("enabled_providers"), list) else []; ep = str(wai.get("endpoint") or "").strip().rstrip("/")
+        if "whisperai" in provs and re.fullmatch(r"https?://[^\s/?#,]+(/[^\s?#,]*)?", ep): url = bazarr_side(ep, base)
+    except Exception as e: keep = 300; log("Bazarr's Whisper address: Bazarr did not answer -", plain_error("bazarr", e)[0])
+    _BZ_WHISPER[(base, key)] = (now, url, keep); return url
+def whisper_setup(fresh=False):
+    """#150: the Whisper addresses the speech checks use, and where they come from -> (urls, 'settings' | 'container' | 'names' | 'bazarr'), or ([], "")."""
+    typed = split_urls(setting("WHISPER_URLS"))
+    if typed: return typed, ("settings" if SETTINGS.get("WHISPER_URLS") else "container")
+    if SUBGEN_URLS and SUBGEN_URLS != SUBGEN_DEFAULT: return list(SUBGEN_URLS), "container"   # set on the container (or by a test): used as given, like before
+    named = [u for u in SUBGEN_DEFAULT if resolves(u, fresh)]   # the usual names: only the ones this network knows
+    if named: return named, "names"
+    bz = bazarr_whisper(fresh)
+    return ([bz], "bazarr") if bz else ([], "")
+def whisper_urls():
+    """The addresses to try, first one first. Raises WhisperOff when there is none."""
+    urls = whisper_setup()[0]
+    if not urls: raise WhisperOff()
+    return urls
+def whisper_info(fresh=False):
+    """What Setup, Settings and About say about Whisper: set up or not, the addresses in use, where they come from, and one sentence."""
+    urls, src = whisper_setup(fresh)
+    return dict(set_up=bool(urls), urls=urls, source=src, said_from=SAY_WHISPER_FROM.get(src, ""),
+                say=SAY_WHISPER_IN_USE.format(urls=", ".join(urls), source=SAY_WHISPER_FROM[src]) if urls else SAY_WHISPER_NOT_SET_UP)
+def whisper_probe(url):
+    """One look at a Whisper address -> its name and version. Raises like _probe; NotThatApp when what answers is not a Whisper service."""
+    try: spec = _probe(f"{url}/openapi.json", timeout=8)   # whisper-asr-webservice and subgen both describe themselves here
+    except urllib.error.HTTPError as e:
+        if e.code != 404: raise
+        spec = None
+    if isinstance(spec, dict) and any(str(p).rstrip("/").endswith("/asr") for p in (spec.get("paths") or {})):
+        info = spec.get("info") if isinstance(spec.get("info"), dict) else {}; return " ".join(str(x) for x in (info.get("title") or "Whisper", info.get("version") or "") if x)[:60]
+    if spec is None:
+        st = _probe(f"{url}/status", timeout=8)   # subgen's own status page
+        if isinstance(st, dict) and st.get("version"): return str(st["version"])[:60]
+    raise NotThatApp()
+def test_whisper(typed):
+    """Test for the Whisper address box: each address typed (or, with the box empty, each one in use) gets one look. ok = at least one answers."""
+    typed = str(typed or "").strip(); urls, src = (split_urls(typed), "") if typed else whisper_setup(fresh=True)
+    out = {"kind": "whisper", "ok": False, "endpoints": [], "urls": urls, "said_from": SAY_WHISPER_FROM.get(src, "")}
+    if not urls: out.update(error="Whisper is not set up.", fix=SAY_WHISPER_HOW, unset=True); return out
+    bad = [u for u in urls if not re.fullmatch(r"https?://[^\s/?#,]+(/[^\s?#,]*)?", u)]
+    if bad: out.update(error="That is not a web address.", fix=f"{bad[0][:80]}: {SAY_WHISPER_HOW}"); return out
+    for u in urls:
+        try: out["endpoints"].append(dict(url=u, ok=True, name=whisper_probe(u)))
+        except Exception as e: err, fix = plain_error("whisper", e); out["endpoints"].append(dict(url=u, ok=False, error=err, fix=fix))
+    good = [x for x in out["endpoints"] if x["ok"]]; down = [x for x in out["endpoints"] if not x["ok"]]
+    if good: out.update(ok=True, name=good[0]["name"], note=" ".join(f"{x['url']}: {x['error']}" for x in down))
+    else: out.update(error=down[0]["error"], fix=down[0]["fix"] + (f" ({len(down)} addresses tried.)" if len(down) > 1 else ""))
+    return out
 def _asr_post(audio, query, timeout=900):
     """POST raw 16 kHz mono s16le audio to the Whisper endpoint (the same call Bazarr makes) -> the answer text."""
     import uuid; bnd = uuid.uuid4().hex; last = None
     body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.pcm\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode() + audio + f"\r\n--{bnd}--\r\n".encode()
-    for base_url in SUBGEN_URLS:
+    for base_url in whisper_urls():
         try:
             req = urllib.request.Request(f"{base_url.rstrip('/')}/asr?{query}", data=body, method="POST", headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
             with urllib.request.urlopen(req, timeout=timeout) as r: return r.read().decode("utf-8", "replace")
         except Exception as e: last = e; log("own whisper:", base_url, repr(e))
-    raise last or RuntimeError("no whisper endpoint")
+    raise WhisperDown(last) from last
 PIECE_S = 600   # #53: AI subtitles in 10-minute pieces - Whisper's timestamps slide over a long file (seen 2026-11-13: +5.5 s early in an episode, +0.5 s late)
 def srt_cues(txt):
     """[(start, end, text)] from SRT text."""
@@ -4539,6 +4659,7 @@ def _whisper_job(job):
                             try: kept = keep_real_over_ai(c_, path, ai_name, real, caught); c_.commit()
                             finally: c_.close()
                             result = kept or f"whisper subtitle landed after {(time.time()-t0)/60:.1f} min, but subtitles that arrived meanwhile could not be kept ({', '.join(sorted(real))[:80]})"
+    except (WhisperOff, WhisperDown) as e: result = f"FAILED {e}"   # #150: Auditarr's own Whisper (the 'in pieces' path) could not be reached: in words, no traceback
     except Exception as e: result = err_result(e)
     conn = db()
     try:
@@ -4762,16 +4883,16 @@ def _dialogue_sample(path, start, dur, sub_stream=None, sidecar=None, lang2="en"
             if m and start <= int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) <= start + dur: out.append(" ".join(b.split("\n")[2:]))
         txt = re.sub(r"<[^>]*>", " ", " ".join(out))
         if len(txt) > 80: return txt, "sidecar"
-    wav = os.path.join(CONFIG_DIR, f"verify-{os.getpid()}-{int(start)}.wav")
+    urls = whisper_urls(); wav = os.path.join(CONFIG_DIR, f"verify-{os.getpid()}-{int(start)}.wav")   # #150: no Whisper, no audio cut
     try:
         run_capped(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], 300)
         import uuid; bnd = uuid.uuid4().hex; body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(wav, "rb").read() + f"\r\n--{bnd}--\r\n".encode()
         q = f"task={'translate' if translate else 'transcribe'}&output=txt&encode=false" + (f"&language={lang2}" if lang2 else "")
         last = None
-        for base_url in SUBGEN_URLS:   # #98: 900 s for the whole answer, never past the check's budget; TooSlow (budget spent) skips the other engines
+        for base_url in urls:   # #98: 900 s for the whole answer, never past the check's budget; TooSlow (budget spent) skips the other engines
             try: return post_within(f"{base_url.rstrip('/')}/asr?{q}", body, {"Content-Type": f"multipart/form-data; boundary={bnd}"}, 900), "whisper"
             except Exception as e: last = e; log("verify whisper:", base_url, repr(e))
-        raise last or RuntimeError("no whisper endpoint")
+        raise WhisperDown(last) from last
     finally:
         try: os.remove(wav)
         except OSError: pass
@@ -4792,6 +4913,14 @@ def _file_sub_text(path):
     stem = os.path.splitext(path)[0]; sc = next((c for c in (stem + ".en.srt", stem + ".eng.srt", stem + ".srt") if os.path.exists(c)), None)
     if sc: return re.sub(r"<[^>]*>", " ", " ".join(" ".join(b.split("\n")[2:]) for b in open(sc, errors="replace").read().split("\n\n") if "-->" in b))
     return ""
+def sample_failed(frac, e, wt):
+    """One details line for a content-check sample that failed. Whisper not set up or not answering is said in words and remembered in `wt` (#150)."""
+    if isinstance(e, (WhisperOff, WhisperDown)): wt.append(e); return f"{int(frac*100)}%: sample failed: {e}"
+    return f"{int(frac*100)}%: sample failed {e!r}"
+def no_dialogue(wt, samples=3):
+    """The conclusion when no sample gave usable dialogue. Every sample stopped at Whisper (#150): no verdict is kept (NO_VERDICT), so the check runs again once Whisper is there."""
+    if len(wt) < samples: return "inconclusive - no usable dialogue"
+    return "inconclusive - Whisper is not set up" if all(isinstance(e, WhisperOff) for e in wt) else "inconclusive - Whisper did not answer"
 def verify_movie(app, fid, path, parent_id, apps):
     """S1: a movie's dialogue against its own synopsis and two dozen decoy synopses from the same library. No neighbours to cross-check, so the verdicts are 'matches', 'mislabeled' or 'inconclusive'."""
     base, key, _ = apps[app]
@@ -4816,18 +4945,18 @@ def verify_movie(app, fid, path, parent_id, apps):
     a_pick = next((st for st in a if canon((st.get("tags") or {}).get("language", "und") or "und") == "eng" and not re.search(r"descri|commentary", (st.get("tags") or {}).get("title") or "", re.I)), a[0] if a else None)
     alang = canon((a_pick.get("tags") or {}).get("language", "und") or "und") if a_pick else "und"; audio_stream = a_pick["index"] if a_pick else None
     lang2 = TWO_LETTER.get(alang) if alang not in ("und", "") else None; translate = alang not in ("eng", "und", "")
-    lines = []; picks = []
+    lines = []; picks = []; wt = []   # wt (#150): samples that stopped at Whisper
     for frac in (0.15, 0.5, 0.85):
         start = max(0, dur * frac - 45)
         try: txt, how = _dialogue_sample(path, start, 90, sub_stream, sidecar, lang2, translate, audio_stream)
-        except Exception as e: lines.append(f"{int(frac*100)}%: sample failed {e!r}"); continue
+        except Exception as e: lines.append(sample_failed(frac, e, wt)); continue
         if how == "whisper": how = f"whisper on {alang} audio" + (" translated" if translate else "")
         st_, sn = set(_toks(txt)), _names(txt)
         if len(st_) < 15: lines.append(f"{int(frac*100)}%: too little dialogue ({how})"); continue
         scored = sorted([(score(st_, sn, d), mid) for mid, d in docs.items()], key=lambda x: -x[0]); best, second = scored[0], (scored[1] if len(scored) > 1 else (0, None))
         bm = next(m for m in cands if m["id"] == best[1]); conf = best[0] / (second[0] or 0.01); picks.append((bm["id"], conf))
         lines.append(f"{int(frac*100)}% ({how}): best '{bm.get('title','')[:30]}' score {best[0]:.2f}, next {second[0]:.2f}")
-    if not picks: return "inconclusive - no usable dialogue", " | ".join(lines)
+    if not picks: return no_dialogue(wt), " | ".join(lines)
     strong = [p_ for p_ in picks if p_[1] >= 2.0]; own = me["id"]
     if strong and all(p_[0] == own for p_ in strong): return f"CONTENT MATCHES {me.get('title')} (clear at {len(strong)}/3 points)", " | ".join(lines)
     wrong = [p_ for p_ in strong if p_[0] != own]
@@ -4890,11 +5019,11 @@ def verify_content(app, fid, path, parent_id, ep_ids, apps):
         boiler = {sh_ for sh_, c_ in df_.items() if c_ >= 2}; ref = {eid: r_ - boiler for eid, r_ in ref.items()}
     else: boiler = set()
     xhits = []   # (frac, label, overlap)
-    lines = []; picks = []
+    lines = []; picks = []; wt = []   # wt (#150): samples that stopped at Whisper
     for frac in (0.15, 0.5, 0.85):
         start = max(0, dur * frac - 45)
         try: txt, how = _dialogue_sample(path, start, 90, sub_stream, sidecar, lang2, translate, audio_stream)
-        except Exception as e: lines.append(f"{int(frac*100)}%: sample failed {e!r}"); continue
+        except Exception as e: lines.append(sample_failed(frac, e, wt)); continue
         if how == "whisper": how = f"whisper on {alang} audio" + (" translated" if translate else "")
         if ref:
             ssh_ = _shingles(txt) - boiler
@@ -4915,7 +5044,7 @@ def verify_content(app, fid, path, parent_id, ep_ids, apps):
         xl = [h[1] for h in xhits]
         if len(set(xl)) >= 2: return f"MULTI-EPISODE FILE: the dialogue is word-for-word the content of the files labelled {', '.join(dict.fromkeys(xl))} (arr says {', '.join(sorted(mapped_labs))})", " | ".join(lines) + f" | compared against {len(ref)} neighbouring files' subtitles"
         if len(xhits) >= 2 or xhits[0][2] >= 0.5: return f"DUPLICATE CONTENT: this file carries the same dialogue as the file labelled {xl[0]} ({max(h[2] for h in xhits):.0%} word-for-word) - one of the two is mislabelled; arr says this one is {', '.join(sorted(mapped_labs))}", " | ".join(lines) + f" | compared against {len(ref)} neighbouring files' subtitles"
-    if not picks: return "inconclusive - no usable dialogue", " | ".join(lines)
+    if not picks: return no_dialogue(wt), " | ".join(lines)
     labs = [p_[0] for p_ in picks]; strong = [p_ for p_ in picks if p_[1] >= 2.0]
     slabs = [p_[0] for p_ in strong]
     if len(set(slabs)) >= 2: concl = f"MULTI-EPISODE FILE: dialogue clearly matches {', '.join(dict.fromkeys(slabs))} at different points - the arr thinks it is {', '.join(sorted(mapped_labs))}"
@@ -5025,18 +5154,18 @@ def asr_segments_from(raw):
     raise ValueError(f"Whisper endpoint answered in an unknown format: {txt[:80]!r}")
 def _asr_segments(path, start, dur, audio_stream=None, lang2=None):
     """Speech segments (start, end) relative to the window, from the Whisper endpoint's json output."""
-    wav = os.path.join(CONFIG_DIR, f"sync-{os.getpid()}-{int(start)}.wav")
+    urls = whisper_urls(); wav = os.path.join(CONFIG_DIR, f"sync-{os.getpid()}-{int(start)}.wav")   # #150: no Whisper, no audio cut
     try:
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], capture_output=True, timeout=300, check=True)
         import uuid; bnd = uuid.uuid4().hex; body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(wav, "rb").read() + f"\r\n--{bnd}--\r\n".encode()
         q = "task=transcribe&output=json&encode=false" + (f"&language={lang2}" if lang2 else ""); last = None
-        for base_url in SUBGEN_URLS:
+        for base_url in urls:
             try:
                 req = urllib.request.Request(f"{base_url.rstrip('/')}/asr?{q}", data=body, method="POST", headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
                 with urllib.request.urlopen(req, timeout=900) as r: raw = r.read().decode("utf-8", "replace")
                 return asr_segments_from(raw)
             except Exception as e: last = e; log("sync whisper:", base_url, repr(e))
-        raise last or RuntimeError("no whisper endpoint")
+        raise WhisperDown(last) from last
     finally:
         try: os.remove(wav)
         except OSError: pass
@@ -5094,6 +5223,10 @@ def _subsync_job(job):
     t0 = time.time(); conn = db()
     try:
         try: r = subtitle_sync_check(job["path"])
+        except (WhisperOff, WhisperDown, urllib.error.URLError, OSError) as e:   # #150: Whisper not set up (a state: skipped, one sentence), or Whisper or the file could not be reached: in words, never a traceback
+            log("subtitle timing check:", job["label"], "-", trouble_words(e))
+            record_action(conn, "on", "subsync", job["app"], job["fid"], job["label"], f"subtitle timing check by {job['actor']} ({time.time() - t0:.0f}s)", (str(e) if isinstance(e, WhisperOff) else f"FAILED {trouble_words(e)}")[:300])
+            conn.commit(); refresh_reports(conn); return "skipped" if isinstance(e, WhisperOff) else "failed"
         except Exception as e:
             ok_, pr_ = ffprobe(job["path"]); r = dict(status="unknown", note=err_result(e), source=find_subtitle_source(job["path"], pr_) if ok_ else None)
         code = "SUBS_OUT_OF_SYNC"; fidh = hashlib.sha1(f"{job['app']}|{job['fid']}|{code}".encode()).hexdigest()[:16]; src = r.get("source"); now = time.time()
@@ -5243,7 +5376,10 @@ def recent_subtitle_paths(paths, days):
 def do_auto_subsync(conn, apps, items, plan=None):
     """Nightly: queue subtitle timing checks for files whose external subtitles are new, and for what people are watching. Returns the number queued."""
     mode = gate(setting("AUTO_SUBSYNC"), "AUTO_SUBSYNC")
-    if mode == "off" or not SUBGEN_URLS: return 0
+    if mode == "off": return 0
+    if not whisper_setup()[0]:   # #150: no Whisper, no timing checks - one plain line a night, nothing queued that could only fail
+        if items is not None and plan is None: log("timing checks skipped tonight: Whisper is not set up (Settings → Whisper address)")
+        return 0
     mx = int(setting("AUTO_SUBSYNC_MAX")); days = int(setting("AUTO_SUBSYNC_DAYS"))
     if items is None:
         if plan is not None: plan.append(dict(label=f"up to {mx} files whose subtitles changed in the last {days} days, or are being watched", why="listen to three samples and compare with the subtitle times"))
@@ -5280,6 +5416,7 @@ def ui_subsync(conn, body, actor):
             jobs.append(dict(type="subsync", app="sonarr", fid=ef["id"], path=ef["path"], label=f"{srs['title']} S{e['seasonNumber']:02d}E{e['episodeNumber']:02d}", actor=actor, prio=3))
         jobs.sort(key=lambda j: j["label"])
     if not jobs: return 404, {"error": "nothing matched (no files for that selection)"}
+    if not whisper_setup()[0]: return 400, {"error": SAY_WHISPER_OFF}   # #150: nothing is queued that could only say so later
     jobs = jobs[:40]
     for j in jobs: enqueue(j)
     record_action(conn, "on", "subsync", jobs[0]["app"], len(jobs), jobs[0]["label"].rsplit(" S", 1)[0] if body.get("show") else jobs[0]["label"], f"timing checks queued by {actor}", f"{len(jobs)} file(s) queued; about a minute each"); refresh_reports(conn)
@@ -5296,8 +5433,9 @@ def detect_reply_to_code3(j):
     name = str(j.get("detected_language") or j.get("language") or "").lower().strip()
     return LANG_NAMES.get(name)
 def detect_audio_language(path, audio_stream=None):
-    """Listen to about 45 s from a fifth of the way in and ask Whisper which language it hears. -> (code3 or None, note)."""
-    ok, pr = ffprobe(path)
+    """Listen to about 45 s from a fifth of the way in and ask Whisper which language it hears. -> (code3 or None, note).
+    Raises WhisperOff when Whisper is not set up (before any audio is cut) and WhisperDown when no address answered (#150)."""
+    urls = whisper_urls(); ok, pr = ffprobe(path)
     if not ok: return None, f"ffprobe failed: {pr}"
     dur = float((pr.get("format") or {}).get("duration") or 0); start = max(0.0, min(dur * 0.2, max(0.0, dur - 50))) if dur else 0.0
     wav = os.path.join(CONFIG_DIR, f"lang-{os.getpid()}-{int(start)}.wav")
@@ -5305,7 +5443,7 @@ def detect_audio_language(path, audio_stream=None):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", "45", "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], capture_output=True, timeout=300, check=True)
         import uuid; bnd = uuid.uuid4().hex; body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(wav, "rb").read() + f"\r\n--{bnd}--\r\n".encode()
         last = None
-        for base_url in SUBGEN_URLS:
+        for base_url in urls:
             for q in ("detect-language?encode=false", "asr?task=transcribe&output=json&encode=false"):
                 try:
                     req = urllib.request.Request(f"{base_url.rstrip('/')}/{q}", data=body, method="POST", headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
@@ -5316,7 +5454,7 @@ def detect_audio_language(path, audio_stream=None):
                     if code: return code, f"Whisper heard {LANG_WORDS.get(code, code)}"
                     return None, f"Whisper heard a language this app does not label ({j.get('detected_language') or j.get('language_code') or j.get('language')})"
                 except Exception as e: last = e
-        return None, f"no Whisper endpoint answered ({last!r})"
+        raise WhisperDown(last) from last
     finally:
         try: os.remove(wav)
         except OSError: pass
@@ -5324,8 +5462,13 @@ def _langdetect_job(job):
     """Background job: detect the spoken language of an untagged file, write the label (the same lossless path as 'Set audio language'), say what that means."""
     t0 = time.time(); conn = db()
     try:
-        f = finding_row(conn, job["finding"])
-        code, note = detect_audio_language(job["path"])
+        f = finding_row(conn, job["finding"]); what = f"spoken language check by {job['actor']}"
+        try: code, note = detect_audio_language(job["path"])
+        except WhisperOff as e:   # #150: not set up is a state, not a failure: said once on the job, no traceback
+            record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], what, str(e)); conn.commit(); refresh_reports(conn); return "skipped"
+        except (WhisperDown, urllib.error.URLError, OSError) as e:   # Whisper or the file could not be reached: in words, no traceback
+            record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"{what} ({time.time() - t0:.0f}s)", f"could not label it: {trouble_words(e)}"[:300])
+            conn.commit(); refresh_reports(conn); return "failed"
         if not code or not f: record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"spoken language check by {job['actor']} ({time.time() - t0:.0f}s)", f"could not label it: {note}"); conn.commit(); refresh_reports(conn); return
         st, res = ui_act(conn, {"id": job["finding"], "action": "fixtag", "lang": code}, f"{job['actor']} (Whisper heard {LANG_WORDS.get(code, code)})")
         if st != 200: record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"spoken language check by {job['actor']}: {note}", f"label not written: {res.get('error', res)}"[:300]); conn.commit(); refresh_reports(conn); return
@@ -5337,7 +5480,10 @@ def _langdetect_job(job):
 def do_auto_audiolang(conn, plan=None):
     """Nightly: queue spoken-language detection for Unknown-language rows (untagged audio, no subtitles). Returns the number queued."""
     mode = gate(setting("AUTO_AUDIO_LANG"), "AUTO_AUDIO_LANG")
-    if mode == "off" or not SUBGEN_URLS: return 0
+    if mode == "off": return 0
+    if not whisper_setup()[0]:   # #150
+        if plan is None: log("spoken-language checks skipped tonight: Whisper is not set up (Settings → Whisper address)")
+        return 0
     mx = int(setting("AUTO_AUDIO_LANG_MAX")); tried = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='langdetect' AND ts > ?", (time.time() - 30 * 86400,))}
     rows = conn.execute("SELECT id, app, fid, label, path FROM finding WHERE resolved_at IS NULL AND check_code='UND_AUDIO_NO_SUBS' AND app IN ('sonarr','radarr','whisparr') AND detail NOT LIKE '[working:%' ORDER BY first_seen").fetchall()
     n = 0
@@ -5354,7 +5500,7 @@ def do_auto_audiolang(conn, plan=None):
 # no verdict and checked the same unchanged file again: 14 of 14 nightly content checks in one week. The verdict is now kept apart, with the
 # file's path, size and modified time; every audit puts it back on the row, and the night checks again only once the file is different.
 VERIFY_CODES = ("RUNTIME_LONG", "RUNTIME_SHORT", "TITLE_MISMATCH")   # the rows the night gives a content check by itself (AUTO_VERIFY)
-NO_VERDICT = ("ERROR", "could not read the movie from the arr", "ffprobe failed", "episode not found in the arr", "not enough episode descriptions", "no synopsis in the arr")
+NO_VERDICT = ("inconclusive - Whisper", "ERROR", "could not read the movie from the arr", "ffprobe failed", "episode not found in the arr", "not enough episode descriptions", "no synopsis in the arr")
 # ^ the check could not run, or had nothing to compare with: no answer about the file. It waits 1, 3, then 7 days, like a check that ran out of time.
 def file_ident(path):
     """(size, modified time) of the file at `path`, or None when it is not there."""
@@ -5474,7 +5620,7 @@ def sub_worker(q=None):
             if E("JOBS", "on") == "off" and job.get("type") != IMPORT_JOB: st = "skipped"   # staging copy: record, never run (would hit the real Bazarr/Whisper); an import check only reads, and ran there before it had a line
             else:
                 res = ({IMPORT_JOB: _import_job, "whisper": _whisper_job, "verify": _verify_job, "subsync": _subsync_job, "bazarrsync": _bazarrsync_job, "langdetect": _langdetect_job, "followup": _followup_job}.get(job.get("type"), _subsearch))(job)
-                st = "failed" if res == "failed" else "done"   # 'failed': the job ended on purpose without a result (a content check out of time)
+                st = res if res in ("failed", "skipped") else "done"   # 'failed': the job ended on purpose without a result (a content check out of time); 'skipped': nothing to do it with (#150: Whisper not set up)
         except Exception as e: note_error("sub worker:", repr(e)); st = "failed"
         finally:
             RUNNING.pop(jid, None); _job_status(jid, status=st, done_at=time.time()); q.task_done()
@@ -5733,6 +5879,7 @@ def ui_settings_get():
             finally: c_.close()
             items[-1]["notes"] = [f"{f}: {n}" for f, n in sk["notes"].items()] + [f"Left out: {b}" for b in sk["left_out"]]
         if off_by: items[-1]["notes"] = [f'Off because "Ignore everywhere" was pressed on "{CHECK_NAMES.get(off_by, off_by)}" earlier. Turn it on to see these again.']
+        if name == "WHISPER_URLS": items[-1]["notes"] = [whisper_info()["say"]]   # #150: which address is in use and where it comes from, under the box
     warn = "REMEDIATE=on will be downgraded to dryrun: REMEDIATE_CONFIRM is not set in the container env" if setting("REMEDIATE") == "on" and REMEDIATE_CONFIRM != "I_UNDERSTAND_FILES_WILL_BE_DELETED" else ""
     return {"items": items, "warning": warn, "run_in_progress": RUN_LOCK.locked()}
 def ui_settings_post(conn, body, actor):
@@ -5835,7 +5982,7 @@ def about_info(fetch=False, refresh=False, conn=None):
         if not shutil.which(t): msgs.append(dict(level="error", text=f"{t} is missing from the container - checks that need it are skipped", link=""))
     links = dict(forum="https://forums.unraid.net/topic/201247-support-auditarr-nightly-quality-control-for-your-sonarr-radarr-bazarr-plex-library/", demo="https://auditarr-demo.chrizantoz.com", docs=f"https://github.com/{APP_REPO}/blob/main/docs/USER-GUIDE.md", discussions=f"https://github.com/{APP_REPO}/discussions", issues=f"https://github.com/{APP_REPO}/issues",
                  source=f"https://github.com/{APP_REPO}", sponsors="https://github.com/sponsors/chrizantoz", kofi="https://ko-fi.com/chrizantoz")
-    return dict(version=APP_VERSION, stats=stats, orphan_skip=skip_, health=msgs, errors=errs, log_kinds=lk_, links=links, releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
+    return dict(version=APP_VERSION, stats=stats, orphan_skip=skip_, health=msgs, errors=errs, log_kinds=lk_, links=links, whisper=whisper_info(), releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                 db_mb=round((os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0) / 1e6, 1), config_dir=CONFIG_DIR, media_dir="/data" if os.path.isdir("/data") else "", timezone=E("TZ", "UTC"),
                 uptime_s=int(time.time() - START_TS), tools={t: bool(shutil.which(t)) for t in ("ffmpeg", "ffprobe", "mkvpropedit", "mkvmerge")},
                 latest=dict(tag=lr["tag"], url=lr["url"], name=lr["name"], checked=datetime.datetime.fromtimestamp(lr["ts"]).isoformat(timespec="minutes") if lr["ts"] else "", error=lr["error"]),
@@ -5898,14 +6045,15 @@ def _parse_progress(c, lines):
 def whisper_live():
     """What the Whisper containers are doing right now, parsed from their last log lines (via the socket proxy). Cached 5 s."""
     if time.time() - _WL["ts"] < 5: return _WL["data"]
-    out = []
-    for c in WHISPER_CONTAINERS:
+    out = []; named = E("WHISPER_CONTAINERS") is not None   # #150: the default names are one server's; where they are not, that is no news
+    for c in WHISPER_CONTAINERS if named or resolves(DOCKER_API) else []:
         try:
             raw = urllib.request.urlopen(f"{DOCKER_API}/containers/{c}/logs?stdout=1&stderr=1&tail=60", timeout=4).read()
             txt = re.sub(rb"[\x00-\x02]\x00\x00\x00.{4}", b"", raw, flags=re.S).decode("utf-8", "replace")   # strip docker stream frame headers
             r_ = _parse_progress(c, [l for l in txt.splitlines() if l.strip()])
             if r_: out.append(r_)
-        except Exception as e: out.append(dict(container=c, error=str(e)[:80]))
+        except Exception as e:
+            if named or not (isinstance(e, urllib.error.HTTPError) and e.code == 404): out.append(dict(container=c, error=str(e)[:80]))   # a default name this Docker host has no container for: quiet
     for c, rec in list(GPU_PROGRESS.items()):   # remote hosts (the desktop GPU) push their last log lines; stale after 90 s
         if time.time() - rec["ts"] > 90: continue
         r_ = _parse_progress(c, rec["lines"])
@@ -5917,7 +6065,9 @@ def whisper_live():
         except Exception: gpu_ok = False
     note = ((f"{WHISPER_GPU_NAME} is online - new AI-subtitle jobs go there" if gpu_ok else f"{WHISPER_GPU_NAME} is offline - jobs fall back to {WHISPER_CPU_NAME} (about 5x slower)")
             if WHISPER_GPU_URL else f"AI subtitles are made by {WHISPER_CPU_NAME}")   # names come from the settings: never one person's server
-    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME, note=note)
+    ws = whisper_info()   # #150: no Whisper address at all: no engine name (so no engine chip in the header), the sentence instead (the jobs list shows it)
+    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=(WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME) if ws["set_up"] or gpu_ok else "",
+                         note=note if ws["set_up"] or gpu_ok else ws["say"], set_up=ws["set_up"], said_from=ws["said_from"])
     _WL.update(ts=time.time(), data=out); return out
 def health_info():
     """ok | running | stale | failed. Stale = last finished run older than STALE_HOURS (fresh containers get STALE_HOURS of grace)."""
@@ -6174,11 +6324,12 @@ class Handler(SimpleHTTPRequestHandler):
                     except ValueError as e: code, obj = 400, {"error": str(e)}
             elif p == "/api/test_connection":
                 from urllib.parse import urlparse as _up
-                known = {_up(u).netloc for u in [conn_value(f"{k}_URL") or "" for k in ("SONARR", "RADARR", "WHISPARR", "BAZARR", "PROWLARR")] + [PLEX_URL or ""] if u}
+                known = {_up(u).netloc for u in [conn_value(f"{k}_URL") or "" for k in ("SONARR", "RADARR", "WHISPARR", "BAZARR", "PROWLARR")] + [PLEX_URL or ""] + (whisper_setup()[0] if SANDBOX else []) if u}
                 k_ = str(body.get("kind") or ""); key_ = body.get("key") or ""
-                if SANDBOX and _up(str(body.get("url") or "")).netloc not in known: code, obj = 403, SANDBOX_NOTE   # the playground tests only its own fake hosts
+                asked = split_urls(body.get("url")) if k_ == "whisper" else [str(body.get("url") or "")]   # #150: the Whisper box may hold several addresses, or none (= the one in use)
+                if SANDBOX and any(_up(u).netloc not in known for u in asked): code, obj = 403, SANDBOX_NOTE   # the playground tests only its own fake hosts
                 else:
-                    if str(key_).startswith("••••") or not key_: key_ = conn_value(f"{k_.upper()}_APIKEY" if k_ != "plex" else "PLEX_TOKEN") or ((arr_apps().get(k_) or (None, None))[1] if k_ in ARR_KINDS else bazarr_conf()[1] if k_ == "bazarr" else prowlarr_conf()[1] if k_ == "prowlarr" else plex_token())
+                    if k_ != "whisper" and (str(key_).startswith("••••") or not key_): key_ = conn_value(f"{k_.upper()}_APIKEY" if k_ != "plex" else "PLEX_TOKEN") or ((arr_apps().get(k_) or (None, None))[1] if k_ in ARR_KINDS else bazarr_conf()[1] if k_ == "bazarr" else prowlarr_conf()[1] if k_ == "prowlarr" else plex_token())
                     code, obj = 200, test_connection(k_, body.get("url") or "", key_)
             elif p == "/api/archive":
                 try: code, obj = ui_archive(conn, body, actor)

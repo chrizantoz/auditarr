@@ -5,6 +5,9 @@ const { JSDOM, VirtualConsole } = require("jsdom");
 const [,, uiPath, dataDir] = process.argv;
 const html = fs.readFileSync(uiPath, "utf8");
 const data = {}; for (const n of ["state", "history", "settings", "trash"]) data[n] = fs.readFileSync(path.join(dataDir, n + ".json"), "utf8");
+// #150: the Whisper address box. Added here when the fixture predates it, so the captured fixtures (and the screenshots made from them) stay as they are
+{ const st = JSON.parse(data.settings); if (Array.isArray(st.items) && !st.items.some(i => i.name === "WHISPER_URLS")) { st.items.push({ name: "WHISPER_URLS", kind: "urls", default: "", env: null, saved: null, value: "", source: "default", help: "Whisper (speech-to-text) address", notes: ["Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers."] }); data.settings = JSON.stringify(st); } }
+let WHISPER_TEST = { kind: "whisper", ok: true, name: "Whisper Asr Webservice 1.9.1", urls: ["http://192.168.1.10:9000"], endpoints: [] };   // what Test on the Whisper box answers
 const errors = []; const vc = new VirtualConsole(); vc.on("jsdomError", e => errors.push(String(e.message || e))); vc.on("error", m => errors.push(String(m)));
 const posts = [];
 const BUSYW = fs.existsSync(path.join(dataDir, "edge.json")) && JSON.parse(fs.readFileSync(path.join(dataDir, "edge.json"), "utf8")).case === "busy";   // posts answer slowly, and the server then reports the pressed row as being fixed
@@ -13,10 +16,11 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
   w.fetch = async (url, opts) => {
     const u = String(url); const body = (s) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(s), text: async () => s });
     if (opts && opts.method === "POST" && BUSYW && u.includes("api/act")) { await new Promise(r => setTimeout(r, 150)); const st = JSON.parse(data.state), id = JSON.parse(opts.body).id; st.findings.forEach(f => { if (f.id === id) f.busy = { what: "checking the subtitle timing", state: "waiting", mins: 0 }; }); data.state = JSON.stringify(st); }
+    if (opts && opts.method === "POST" && u.includes("api/test_connection") && /"kind":"whisper"/.test(opts.body)) { posts.push({ url: u, body: opts.body }); return body(JSON.stringify(WHISPER_TEST)); }
     if (opts && opts.method === "POST") { posts.push({ url: u, body: opts.body }); return body(JSON.stringify({ ok: true, silenced: 1, note: "test", done: 1, failed: [], failed_count: 0, saved: {}, applies: "x", queued: 1, dest: "/data/media/.trash/x.mkv" })); }
     if (u.includes("api/state")) { if (DEEP) await new Promise(r => setTimeout(r, 80)); return body(data.state); } if (u.includes("api/history")) return body(data.history);
     if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
-    if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex", "prowlarr"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr" || k === "prowlarr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media" }));
+    if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex", "prowlarr"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr" || k === "prowlarr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media", whisper: { set_up: false, urls: [], source: "", said_from: "", say: "Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers." } }));
     if (u.includes("api/hooks") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "hooks.json"))) return body(fs.readFileSync(path.join(dataDir, "hooks.json"), "utf8"));   // edge worlds that bring their own hook status
     if (u.includes("api/about") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "about.json"))) return body(fs.readFileSync(path.join(dataDir, "about.json"), "utf8"));   // edge worlds that bring their own About answer
     if (u.includes("api/run")) return body("{}"); return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
@@ -429,6 +433,18 @@ async function tourPersona() {
   check("settings tab renders one control per setting", $$("#settings [data-set]").length === SET.items.length, `${$$("#settings [data-set]").length}/${SET.items.length}`);
   $$("#settings [data-set]")[0].value = "dryrun"; $("#save-settings").click(); await sleep(100);
   check("settings save posts to /api/settings", posts.some(p => p.url.includes("api/settings")));
+  // #150: a place for the Whisper address, with a Test like the other apps' Test, shown in the simple view
+  { const box = $("#settings [data-set=WHISPER_URLS]"), row = box && box.closest("tr"), grp = box && box.closest("details");
+    check("Settings has a Whisper address box with an example address and a Test button, in the simple view", !!box && /^http:\/\/192\.168\.1\.10:9000$/.test(box.placeholder) && !!$("#whisper-test") && !row.classList.contains("adv-only") && !grp.classList.contains("adv-only") && /Whisper \(speech-to-text\)/.test(grp.querySelector("summary").textContent), box && box.outerHTML.slice(0, 160));
+    check("...with the plain state under it (not set up, or which address and where it came from)", !!row && /Whisper is not set up\.|Auditarr uses Whisper at \S+, (saved in Settings|set on the container|found on this Docker network|taken from Bazarr)/.test(row.textContent), row && row.textContent.slice(0, 200));
+    if (box) { box.value = " http://192.168.1.10:9000 "; const n0 = posts.length; $("#whisper-test").click(); await sleep(60); const p = posts.slice(n0).find(x => x.url.includes("api/test_connection")), b = p ? JSON.parse(p.body) : {};
+      check("Test posts the typed address as a Whisper test", b.kind === "whisper" && b.url === "http://192.168.1.10:9000", p && p.body);
+      check("...and shows that Whisper answers, with its name", /Whisper answers · Whisper Asr Webservice/.test($("#whisper-st").textContent) && $("#whisper-test").textContent === "Test" && !$("#whisper-test").disabled, $("#whisper-st").textContent);
+      WHISPER_TEST = { kind: "whisper", ok: false, error: "That host name cannot be found.", fix: "Check the spelling of the address.", endpoints: [] }; $("#whisper-test").click(); await sleep(60);
+      check("...or why it does not, in words", /That host name cannot be found\. Check the spelling/.test($("#whisper-st").textContent) && $("#whisper-st .chip.critical"), $("#whisper-st").innerHTML.slice(0, 200));
+      box.value = ""; WHISPER_TEST = { kind: "whisper", ok: false, unset: true, error: "Whisper is not set up.", fix: "Type the address of your Whisper service, for example http://192.168.1.10:9000.", endpoints: [] }; const n1 = posts.length; $("#whisper-test").click(); await sleep(60);
+      check("...an empty box tests what is in use, and 'not set up' is not shown as an error", posts.slice(n1).some(x => x.url.includes("api/test_connection") && JSON.parse(x.body).url === "") && $("#whisper-st .chip.medium") && !$("#whisper-st .chip.critical"), $("#whisper-st").innerHTML.slice(0, 200));
+      WHISPER_TEST = { kind: "whisper", ok: true, name: "Whisper Asr Webservice 1.9.1", urls: ["http://192.168.1.10:9000"], endpoints: [] }; } }
   check("live tab shows phase", /phase/.test($("#l-st").textContent));
   $("nav button[data-tab=space]").click(); await sleep(100); const sp = S.space || {};
   if ((sp.watched_cold || []).length || (sp.never_watched || []).length) check("space tab lists cold + never-watched with archive buttons", $$("#space table").length >= 1 && $$("#space button[data-archive]").length >= 1 && /Watched/.test($("#space").textContent) && /Never watched/.test($("#space").textContent), $$("#space table").length + " tables, " + $$("#space button[data-archive]").length + " archive buttons");
@@ -451,9 +467,23 @@ async function tourPersona() {
   $("button[data-help=start]").click(); await sleep(30); check("help button opens the help panel", !$("#helpbox").classList.contains("hidden") && /How this page works/.test($("#helpbox").textContent));
   $("#help-close").click(); await sleep(30); check("help panel closes", $("#helpbox").classList.contains("hidden"));
   const rg = $("#findings button[data-act=regrab]"); if (rg) { rg.click(); await sleep(30); $(".confirm button.primary").click(); await sleep(150); check("file moves offer Undo in the toast", /Undo/.test($("#toast").textContent) && !!$("#toast button"), $("#toast").textContent.slice(0, 80)); }
+  if (!EDGE) { $("nav button[data-tab=setup]").click(); await sleep(250); const ws = $("#whisper-setup");
+    check("#150: Setup says Whisper is optional and not set up, with the way to Settings", !!ws && /not set up/.test(ws.querySelector(".chip").textContent) && /optional/.test(ws.textContent) && !!ws.querySelector("button[data-tab=settings]"), ws && ws.textContent.slice(0, 160)); }
+  // #150: Whisper not set up: the rows that need it say so instead of offering a press that can only fail, and the jobs list says it once
+  { const keep = data.state, st = JSON.parse(keep), sev0 = $$(".sev").map(c => c.checked), grp0 = $("#f-group").value;
+    st.whisper_engine = { set_up: false, active: "", note: "Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers.", said_from: "" }; st.whisper_live = [];
+    const rowsOf = () => F.filter(f => f.check === "UND_AUDIO_NO_SUBS" && f.app === "sonarr").map(f => $(`#r-${f.id}`)).filter(Boolean);
+    const showAll = async () => { $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "check"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; }); await sleep(50); };
+    data.state = JSON.stringify(st); $("nav button[data-tab=findings]").click(); await w.load(); await sleep(100); await showAll(); const off = rowsOf();
+    if (F.some(f => f.check === "UND_AUDIO_NO_SUBS" && f.app === "sonarr")) check("Whisper not set up: rows that need it say so and offer no 'Detect the language' press", off.length > 0 && off.every(r => !r.querySelector("button[data-act=langdetect]") && /Whisper is not set up/.test(r.textContent)), `${off.length} rows`);
+    $("nav button[data-tab=actions]").click(); await sleep(100);
+    check("...and the jobs list says it once, with the way to Settings", $$("#whisper-off").length === 1 && /Whisper is not set up\./.test($("#whisper-off").textContent) && !!$("#whisper-off button[data-tab=settings]"), $("#jobs").textContent.slice(0, 160));
+    data.state = keep; $("nav button[data-tab=findings]").click(); await w.load(); await sleep(100); await showAll(); const on = rowsOf();
+    if (F.some(f => f.check === "UND_AUDIO_NO_SUBS" && f.app === "sonarr")) check("...with Whisper there, the rows offer the press again and the line is gone", on.length > 0 && on.some(r => r.querySelector("button[data-act=langdetect]")) && !on.some(r => /Whisper is not set up/.test(r.textContent)) && !$("#whisper-off"), `${on.length} rows`);
+    $$(".sev").forEach((c, i) => { c.checked = sev0[i]; }); $("#f-group").value = grp0; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); }
   // Q32: press every button once. The Save-connections bug lived in a button no test ever pressed. Confirm boxes are accepted; nothing may throw.
   const HOOKS = ["data-act", "data-bulk", "data-archive", "data-restore", "data-jump", "data-hook", "data-test", "data-use", "data-retry", "data-searchshow", "data-igncheck", "data-ignshow", "data-ign", "data-purge"];
-  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "tryone", "save-setup", "save-settings", "adv-toggle", "hook-save"];
+  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "tryone", "save-setup", "save-settings", "adv-toggle", "hook-save", "whisper-test"];
   const NAVIGATES = new Set(["logout", "update-now"]);   // these leave or reload the page, which jsdom cannot do; covered by tests/authz.py and the deploy drill
   const errorsBefore = errors.length; const pressedHooks = new Set(), pressedIdSet = new Set(); let pressedTotal = 0;
   for (const tab of ["findings", "trash", "actions", "space", "history", "settings", "setup", "about"]) {

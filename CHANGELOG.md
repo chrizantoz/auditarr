@@ -2,6 +2,12 @@
 
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
+## v0.16.0 — unreleased
+- Fix (#150): Whisper that is not set up is a quiet state, not an error. The spoken-language check and the subtitle timing check used to fail on every file with "no Whisper endpoint answered (URLError gaierror ...)" and a traceback in Recent errors, because the built-in addresses are container names that only exist on one server. Now those jobs say "Whisper is not set up" in one sentence and end as skipped; the rows show the same words instead of a button that can only fail; the night queues none of them; Setup, About and the jobs list say it once. An address that does not answer says "Whisper did not answer: ..." in words, never a traceback.
+- New (#150): **Settings → Whisper address**: one or more addresses (comma list, the first that answers is used), saved like the other settings, with a **Test** button that says whether Whisper answers there. Also `WHISPER_URLS` on the container.
+- New (#150): with no address set, Auditarr uses Bazarr's own Whisper provider address when Bazarr has Whisper turned on. Settings, Setup and About say which address is in use and where it came from.
+- Unchanged: an install that relies on the usual container names (`whisper-router`, `subgen-verify`, `subgen`) resolving on its Docker network keeps the same addresses in the same order, with nothing to set. `SUBGEN_URLS`, `WHISPER_CONTAINERS` and `WHISPER_GPU_URL` still work as before; the live progress of the Whisper containers is only read where those names exist.
+
 ## v0.15.0 — unreleased
 - Fixed (review of #143): when an imported file was not listed by the arr yet, the import check fell back to every file of the title and queued an AI-subtitle follow-up for each of them that had no subtitles. Follow-ups are now only for the files the import messages named.
 - Fix: a Prowlarr answer that cannot be read no longer closes Prowlarr's rows. It counts as a failed look, like a Prowlarr that is down: the open "Indexer not working" rows stay, and Prowlarr shows as not reachable until the next good answer.

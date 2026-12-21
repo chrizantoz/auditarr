@@ -83,9 +83,11 @@ BASE = rows("DUB_ONLY", 60) + rows("WRONG_LANGUAGE", 40)
 CHANGED = time.mktime((2026, 1, 2, 12, 0, 0, 0, 0, -1))   # one of the new-kind files exists on the (fake) media share, last changed that day
 
 
-def stage(new=(), prod_rows=None, labels=None, image="sha256:new", move=None, prod_labels=None):
-    """Stage `image` once. new = extra staged findings; labels = the staged image's labels (None = no labels at all)."""
-    d = tempfile.mkdtemp(dir=TMP)
+LAST = {}
+def stage(new=(), prod_rows=None, labels=None, image="sha256:new", move=None, prod_labels=None, media_mount=True):
+    """Stage `image` once. new = extra staged findings; labels = the staged image's labels (None = no labels at all); media_mount=False: a
+    common_args() without the media share (the staging copy must then refuse to start)."""
+    d = tempfile.mkdtemp(dir=TMP); LAST["dir"] = d
     for name, body in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL)):
         p = os.path.join(d, name); open(p, "w").write(body); os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
     os.makedirs(os.path.join(d, "app", "data")); open(os.path.join(d, "app", "data", "state.db"), "w").close()
@@ -100,7 +102,7 @@ def stage(new=(), prod_rows=None, labels=None, image="sha256:new", move=None, pr
 D={d}; L={d}/app; MEDIA={d}/media; IMG_REPO={REPO}; UIBOT_IMG=uibot:test; HOST_IP=127.0.0.1; NETWORK=bridge; EXTRA_MOUNTS=""
 log(){{ echo "LOG $*" >> {d}/out; }}
 sleep(){{ :; }}
-common_args(){{ echo "--network bridge"; }}
+common_args(){{ echo "--network bridge"; {'echo "-v ${MEDIA:-/mnt/user/data}:/data"; ' if media_mount else ''}echo "$EXTRA_MOUNTS"; }}
 {m.group(0)}
 stage "$1"; echo "RC=$?"; echo "VERDICT=${{STAGE_VERDICT:-}}"
 """
@@ -158,6 +160,14 @@ check(rc == 1 and "NO_SUBS 10 -> 30 (new noise)" in v, f"a declared kind product
 # 9. several kinds in one label, and a declared kind under the threshold
 rc, v, _ = stage(rows("NO_SUBS", 9) + rows("HARDSUB", 3), labels={KEY: "HARDSUB, NO_SUBS"})
 check(rc == 0 and "HARDSUB 3" in v and "NO_SUBS 9" in v, f"a label naming two kinds lets both through and names both, even one under the threshold (rc={rc}, {v[:200]!r})")
+
+# 9b. staging gets the media share read-only (the kernel's word, not only READ_ONLY=1); production's mount is not touched; no media mount, no staging
+rc, v, _ = stage(); runs = [ln for ln in open(os.path.join(LAST["dir"], "docker.log")).read().splitlines() if ln.startswith("run ") and "media-audit-staging" in ln]
+media = os.path.join(LAST["dir"], "media")
+check(rc == 0 and len(runs) == 1 and f" {media}:/data:ro " in runs[0] + " " and f" {media}:/data " not in runs[0] + " ", f"the staging container mounts the media share read-only (rc={rc}, {runs})")
+check("\n-v ${MEDIA:-/mnt/user/data}:/data\n" in SCRIPT.split("common_args(){", 1)[-1].split("\n}", 1)[0] + "\n", "production's common_args() still mounts the media share read-write")
+rc, v, _ = stage(media_mount=False); runs = [ln for ln in open(os.path.join(LAST["dir"], "docker.log")).read().splitlines() if ln.startswith("run ") and "media-audit-staging" in ln] if os.path.exists(os.path.join(LAST["dir"], "docker.log")) else []
+check(rc != 0 and not runs and "could not make the media mount read-only" in open(os.path.join(LAST["dir"], "out")).read(), f"a media mount it cannot make read-only: staging is not started and the stage fails (rc={rc}, {runs})")
 
 # 10. the label the script reads is the label the build writes, and the build fills it from NEW_KINDS
 docker_file = open(os.path.join(ROOT, "Dockerfile")).read(); ci = open(os.path.join(ROOT, ".github", "workflows", "ci.yml")).read()

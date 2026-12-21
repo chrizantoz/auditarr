@@ -109,15 +109,22 @@ def spy(base, key, path, *a, **kw):
     return real_api(base, key, path, *a, **kw)
 audit.api = spy
 pushes = []; audit.ntfy = lambda title, body, priority="default", **kw: pushes.append((title, body, priority))
+starts = []; real_nlp = audit.night_loss_pass   # when each audit started, as the loss guard got it: the lines name the audit they compare with by that time
+def nlp_spy(conn, items, answered, started, *a, **kw): starts.append(started); return real_nlp(conn, items, answered, started, *a, **kw)
+audit.night_loss_pass = nlp_spy; started_at = None
 def night(days=None, flag=False):
+    global started_at
     if days is None: time.sleep(1.2)
     else: clock.ahead = days * 86400
-    audit.SCHEDULED_RUN["flag"] = flag; audit.run_once(); c_ = audit.db()
+    audit.SCHEDULED_RUN["flag"] = flag; n0 = len(starts); audit.run_once(); started_at = starts[-1] if len(starts) == n0 + 1 else None; c_ = audit.db()
     try: return audit.today_summary(c_), c_.execute("SELECT count(*) FROM finding WHERE check_code IN ('NIGHT_LOSS','RECYCLE_BIN')").fetchone()[0]
     finally: c_.close()
 def of(t, code): return [n for n in t["needs"] if n["check"] == code]
 def lines(t): return [n["title"] for n in of(t, "NIGHT_LOSS")]
-def stamp(): return time.strftime("%Y-%m-%d %H:%M", time.localtime(clock.time()))
+def stamp():
+    """The last audit as its lines will name it: by the time it started, not the clock after it (an audit that ran across a minute was a flake)."""
+    assert started_at is not None, "the last audit never reached the loss guard"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(started_at))
 def today_ago(): return -clock.ahead / 86400   # a History date of "now" on the audit's clock
 def kv(k, default):
     c_ = audit.db()

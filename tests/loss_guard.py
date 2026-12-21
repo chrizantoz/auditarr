@@ -1,44 +1,69 @@
 """What the apps delete themselves (the loss guard). One evening Sonarr deleted two whole series with their files (576 episodes); its recycling bin was
 off, so they were gone for good, and nothing said so the next morning. Two Today notices, never rows, never a push of their own:
-  1. an app whose recycling bin is not set (config/mediamanagement -> recycleBin empty): one low line per app, asked at most once a day;
-  2. more than NIGHT_LOSS_FILES files gone from ONE series or movie between two audits: a line with the title, the count and what the app's
-     History says (removed in the app / the app deleted them / missing from disk / it does not say).
+  1. an app whose recycling bin is not set (config/mediamanagement -> recycleBin empty): one low line per app, asked at most once a day, with a
+     'Got it' that hides it until the setting changes, never counted in "N need you";
+  2. more than NIGHT_LOSS_FILES files gone or no longer listed between two audits: a line per title over the limit (with what the app's History says),
+     a line for the app when titles below the limit lose more together (movies), one line when most of a library vanishes at once. Titles are matched
+     by their folder first, so a show added again, renumbered ids or a rebuilt app are no loss and never get another title's name (QA r7).
 Whole audits against the fake stack (tests/mock_stack.py), in-process; ffprobe is not needed (the files are stand-ins). Made-up titles only.
 Run: python tests/loss_guard.py   Exit 1 on failure."""
-import os, shutil, sys, tempfile, time, urllib.error
+import datetime, os, shutil, sys, tempfile, time, urllib.error
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 T = tempfile.mkdtemp(prefix="auditarr-loss-"); os.environ.update(CONFIG_DIR=T, REPORT_DIR=T, ARR_CONFIG_DIR=os.path.join(T, "none"), HOST_IP="", WHISPARR_APIKEY="", SPORTARR_APIKEY="", BAZARR_APIKEY="", PLEX_TOKEN="", TRASH_DIR=os.path.join(T, "trash"))
 import mock_stack  # noqa: E402
 iso = mock_stack.iso; W = mock_stack.default_world(os.path.join(T, "tv"), os.path.join(T, "movies")); QUAL = {"quality": {"name": "Unknown", "resolution": 0}}
 for f_ in W["files"] + W["mfiles"]:
     os.makedirs(os.path.dirname(f_["path"]), exist_ok=True); open(f_["path"], "wb").write(b"stand-in " * 64); f_["size"] = os.path.getsize(f_["path"])
+def stand_in(pth): os.makedirs(os.path.dirname(pth), exist_ok=True); open(pth, "wb").write(b"stand-in " * 64); return os.path.getsize(pth)
 def show(sid, title, year, n):
     """A show of n episodes in one season folder, every file made on disk. -> {episode id: (file id, path)}"""
     folder = os.path.join(T, "tv", f"{title} ({year})"); out = {}
     W["series"].append(mock_stack.templated("sonarr/series", dict(id=sid, title=title, titleSlug=title.lower().replace(" ", "-"), path=folder, runtime=1, monitored=True, seriesType="standard", tags=[],
                                                                    originalLanguage={"id": 1, "name": "English"}, statistics={"episodeFileCount": n})))
     for e in range(1, n + 1):
-        eid, fid = sid * 100 + e, sid * 1000 + e; pth = os.path.join(folder, "Season 01", f"{title} ({year}) - S01E{e:02d} [WEBDL-1080p]-grp.mkv")
-        os.makedirs(os.path.dirname(pth), exist_ok=True); open(pth, "wb").write(b"stand-in " * 64); out[eid] = (fid, pth)
-        W["files"].append(mock_stack.templated("sonarr/episodefile", dict(id=fid, seriesId=sid, path=pth, size=os.path.getsize(pth), dateAdded=iso(30), quality=QUAL, mediaInfo={}, languages=[])))
+        eid, fid = sid * 100 + e, sid * 1000 + e; pth = os.path.join(folder, "Season 01", f"{title} ({year}) - S01E{e:02d} [WEBDL-1080p]-grp.mkv"); out[eid] = (fid, pth)
+        W["files"].append(mock_stack.templated("sonarr/episodefile", dict(id=fid, seriesId=sid, path=pth, size=stand_in(pth), dateAdded=iso(30), quality=QUAL, mediaInfo={}, languages=[])))
         W["episodes"].append(mock_stack.templated("sonarr/episode", dict(id=eid, seriesId=sid, seasonNumber=1, episodeNumber=e, title=f"Part {e}", hasFile=True, episodeFileId=fid, monitored=True, airDateUtc=iso(300))))
     return out
+def movie(mid, title, year):
+    """A movie with its one file on disk."""
+    folder = os.path.join(T, "movies", f"{title} ({year})"); pth = os.path.join(folder, f"{title} ({year}) [WEBDL-1080p]-grp.mkv")
+    W["movies"].append(mock_stack.templated("radarr/movie", dict(id=mid, title=title, year=year, titleSlug=title.lower().replace(" ", "-"), path=folder, runtime=1, monitored=True, hasFile=True, isAvailable=True,
+                                                                 tags=[], originalLanguage={"id": 1, "name": "English"}, movieFile={"id": mid * 10})))
+    W["mfiles"].append(mock_stack.templated("radarr/moviefile", dict(id=mid * 10, movieId=mid, path=pth, size=stand_in(pth), dateAdded=iso(40), quality=QUAL, mediaInfo={}, languages=[])))
 def lose(eid, eps):
     """The file of one episode is gone from disk and from the app's list; the episode stays, without a file."""
     fid, pth = eps[eid]; W["files"][:] = [f for f in W["files"] if f["id"] != fid]
     for e in W["episodes"]:
         if e["id"] == eid: e.update(hasFile=False, episodeFileId=0)
     if os.path.exists(pth): os.remove(pth)
-def drop_show(sid):
-    """The show is deleted in Sonarr, files and all: no series, no episodes, no files."""
+def drop_show(sid, files=True):
+    """The show is deleted in Sonarr: no series, no episodes, no files in its list; with files=False the files stay on disk (the box not ticked)."""
     for f in [f for f in W["files"] if f["seriesId"] == sid]:
-        if os.path.exists(f["path"]): os.remove(f["path"])
-    for k in ("series",): W[k][:] = [x for x in W[k] if x["id"] != sid]
+        if files and os.path.exists(f["path"]): os.remove(f["path"])
+    W["series"][:] = [x for x in W["series"] if x["id"] != sid]
     for k in ("episodes", "files"): W[k][:] = [x for x in W[k] if x["seriesId"] != sid]
+def renumber(sid, new):
+    """The same show under another id (added again, or a rebuilt Sonarr): same folder, same files."""
+    for k in ("series", "episodes", "files"):
+        for x in W[k]:
+            if x.get("seriesId" if k != "series" else "id") == sid: x["seriesId" if k != "series" else "id"] = new
+def drop_movie(mid, files=True):
+    for f in [f for f in W["mfiles"] if f["movieId"] == mid]:
+        if files and os.path.exists(f["path"]): os.remove(f["path"])
+    W["movies"][:] = [m for m in W["movies"] if m["id"] != mid]; W["mfiles"][:] = [f for f in W["mfiles"] if f["movieId"] != mid]
+def empty_movie(mid):
+    """Radarr deleted the movie's file and keeps the movie, without a file."""
+    for f in [f for f in W["mfiles"] if f["movieId"] == mid]:
+        if os.path.exists(f["path"]): os.remove(f["path"])
+    W["mfiles"][:] = [f for f in W["mfiles"] if f["movieId"] != mid]
+    for m in W["movies"]:
+        if m["id"] == mid: m["hasFile"] = False; m.pop("movieFile", None)
 def deleted(app, sid, eid, reason, days_ago=0):
-    """One history record shaped like the recorded history/since answer: the app deleted an episode's file, and why."""
-    W.setdefault("history", {}).setdefault(app, []).append(mock_stack.over("sonarr/history_since", dict(id=len(W.get("history", {}).get(app, [])) + 1, episodeId=eid, seriesId=sid, date=iso(days_ago),
-                                                                                                         eventType="episodeFileDeleted", data={"reason": reason}, sourceTitle="sourceTitle 1"), (0,)))
+    """One history record shaped like the recorded history/since answer: the app deleted an episode's (or movie's) file, and why."""
+    h = W.setdefault("history", {}).setdefault(app, [])
+    if app == "radarr": h.append(mock_stack.over("radarr/history_since", dict(id=len(h) + 1, movieId=sid, date=iso(days_ago), eventType="movieFileDeleted", data={"reason": reason}, sourceTitle="sourceTitle 1"), (0,)))
+    else: h.append(mock_stack.over("sonarr/history_since", dict(id=len(h) + 1, episodeId=eid, seriesId=sid, date=iso(days_ago), eventType="episodeFileDeleted", data={"reason": reason}, sourceTitle="sourceTitle 1"), (0,)))
 harbour = show(2, "Harbour Lights", 2019, 12)   # deleted in Sonarr with its files
 coast = show(3, "Quiet Coast", 2021, 8)         # emptied by Sonarr itself (History: deleted by hand)
 kites = show(4, "Paper Kites", 2015, 7)         # 6 files missing from disk (History: MissingFromDisk), Sonarr upgraded 2 others
@@ -47,6 +72,16 @@ lantern = show(6, "Lantern Road", 2020, 9)      # 4 files gone: not more than th
 kitehill = show(7, "Kite Hill", 2017, 8)        # Auditarr's own archive took 7 files
 ironbay = show(8, "Iron Bay", 2016, 10)         # loses 7 files on a night Sonarr breaks off partway
 amber = show(9, "Amber Field", 2022, 8)         # deleted while the notice is switched off
+mossgate = show(10, "Moss Gate", 2014, 7)       # L2: archived just before the first audit, which Sonarr had not caught up with
+tidemill = show(11, "Tide Mill", 2013, 9)       # L3: 8 part files upgraded to 2 whole ones
+fern = show(12, "Fern Hollow", 2012, 9)         # M1: removed in Sonarr, files kept
+birch = show(13, "Birch Lane", 2011, 8)         # M1: deleted and added again under a new id, files imported again
+cedar = show(14, "Cedar Row", 2010, 7)          # M1: added again under a new id, files not imported yet
+willow = show(15, "Willow Pier", 2009, 9)       # M2: really deleted on the night Sonarr's ids are renumbered, its id going to another show
+MOVIES = [(31, "Amber Coast", 2001), (32, "Blue Harbor", 2003), (33, "Cobalt Sky", 2005), (34, "Dune Gate", 2007), (35, "Ember Hall", 2009), (36, "Frost Lane", 2011),   # M3: deleted in Radarr
+          (37, "Granite Bay", 2002), (38, "Hollow Pine", 2004), (39, "Ivory Reef", 2006), (40, "Jade River", 2008), (41, "Kestrel Moor", 2010), (42, "Linen Road", 2012),   # M3: emptied by Radarr
+          (43, "Maple Ridge", 2013), (44, "North Quay", 2014)]
+for m_ in MOVIES: movie(*m_)
 W["mediamanagement"] = {"sonarr": dict(mock_stack.MEDIA_MANAGEMENT, recycleBin="")}   # Sonarr's recycling bin is off; Radarr's is set (the fake's default)
 srv = mock_stack.start(W); M = f"http://127.0.0.1:{srv.server_address[1]}"
 os.environ.update(SONARR_URL=f"{M}/sonarr", SONARR_APIKEY="test", RADARR_URL=f"{M}/radarr", RADARR_APIKEY="test", PLEX_CHECK="off", PLEX_REFRESH="off", PAPERCLIP="off", ARR_RESCAN="off", DEDUPE="off",
@@ -67,9 +102,10 @@ class Clock:   # the audit's clock, days ahead: "once a day" is about real days
     def time(self): return time.time() + self.ahead
     def __getattr__(self, n): return getattr(time, n)
 clock = Clock(); audit.time = clock
-asked = []; real_api = audit.api
+asked = []; real_api = audit.api; behind = set()   # behind: shows whose files Sonarr still lists though they left the disk (it has not rescanned yet)
 def spy(base, key, path, *a, **kw):
     if path == "config/mediamanagement": asked.append(base.rsplit("/", 1)[-1])
+    if path.startswith("episodefile?seriesId=") and int(path.split("=")[1]) in behind: return [f for f in W["files"] if f["seriesId"] == int(path.split("=")[1])]
     return real_api(base, key, path, *a, **kw)
 audit.api = spy
 pushes = []; audit.ntfy = lambda title, body, priority="default", **kw: pushes.append((title, body, priority))
@@ -80,12 +116,19 @@ def night(days=None, flag=False):
     try: return audit.today_summary(c_), c_.execute("SELECT count(*) FROM finding WHERE check_code IN ('NIGHT_LOSS','RECYCLE_BIN')").fetchone()[0]
     finally: c_.close()
 def of(t, code): return [n for n in t["needs"] if n["check"] == code]
+def lines(t): return [n["title"] for n in of(t, "NIGHT_LOSS")]
 def stamp(): return time.strftime("%Y-%m-%d %H:%M", time.localtime(clock.time()))
+def today_ago(): return -clock.ahead / 86400   # a History date of "now" on the audit's clock
+def kv(k, default):
+    c_ = audit.db()
+    try: return audit._kv(c_, k, default)
+    finally: c_.close()
 
 # ---- the setting: a whole number, 50 by default, 0 = off, saved like the others
 c = audit.db(); audit.load_settings(c)
 item = next((i for i in audit.ui_settings_get()["items"] if i["name"] == "NIGHT_LOSS_FILES"), None)
-check("Settings lists NIGHT_LOSS_FILES as a whole number, 50 by default, with what it does and that 0 switches it off", item and item["kind"] == "int" and item["default"] == "50" and item["value"] == "50" and "(0 = off)" in item["help"], item)
+check("Settings lists NIGHT_LOSS_FILES as a whole number, 50 by default, with what it does (one title or one app's titles together) and that 0 switches it off",
+      item and item["kind"] == "int" and item["default"] == "50" and item["value"] == "50" and "(0 = off)" in item["help"] and "one app's titles together" in item["help"], item)
 said = {v: audit.ui_settings_post(c, {"set": {"NIGHT_LOSS_FILES": v}}, "test") for v in ("many", "2.5", "-1", "100001")}
 check("...text and a fraction are refused as 'must be a whole number', and nothing is saved", said["many"] == (400, {"error": "NIGHT_LOSS_FILES: must be a whole number"}) and said["2.5"][0] == 400 and "whole number" in said["2.5"][1]["error"]
       and "NIGHT_LOSS_FILES" not in audit.SETTINGS, said)
@@ -94,18 +137,29 @@ code, ans = audit.ui_settings_post(c, {"set": {"NIGHT_LOSS_FILES": " 05 "}}, "te
 check("...a whole number is saved as one (' 05 ' -> 5) and read back as the setting", code == 200 and audit.SETTINGS.get("NIGHT_LOSS_FILES") == "5" and audit.setting("NIGHT_LOSS_FILES") == "5", (code, ans, audit.SETTINGS))
 c.close()
 ui = open(os.path.join(ROOT, "ui.html"), encoding="utf-8").read()
-check("the Settings tab gives it a plain label and shows it in the simple view, with the other 'what counts as a problem' settings",
-      "NIGHT_LOSS_FILES:'" in ui and "'NIGHT_LOSS_FILES'" in ui.split("const SIMPLE=new Set(")[1].split(")")[0] and "NIGHT_LOSS" in ui.split("const grp=")[1].split("What counts as a problem")[0])
+check("the Settings tab gives it a plain label that names one app as a whole too, in the simple view with the other 'what counts as a problem' settings",
+      "NIGHT_LOSS_FILES:'" in ui and "one app as a whole" in ui.split("NIGHT_LOSS_FILES:'")[1].split("'")[0] and "'NIGHT_LOSS_FILES'" in ui.split("const SIMPLE=new Set(")[1].split(")")[0]
+      and "NIGHT_LOSS" in ui.split("const grp=")[1].split("What counts as a problem")[0])
 
-# ---- night 1: everything is there. Nothing to compare with yet; the recycling bins are asked once.
+# ---- L2: Moss Gate is archived just before the first audit, and Sonarr has not caught up with it yet when that audit lists the show
+c = audit.db()
+for e in range(1001, 1008): audit.quarantine(c, mossgate[e][1], "archive Moss Gate S01 by test", "archive")
+c.commit(); c.close()
+log_ = os.path.join(T, "trash", "LOG.txt"); early = (datetime.datetime.now() - datetime.timedelta(hours=2)).isoformat(timespec="seconds")
+lines_ = open(log_, encoding="utf-8").readlines(); open(log_, "w", encoding="utf-8").write("".join((early + ln[ln.index("\t"):]) if "Moss Gate" in ln else ln for ln in lines_))   # moved two hours before that audit
+behind.add(10)
+
+# ---- night 1: everything is listed. Nothing to compare with yet; the recycling bins are asked once.
 t1, rows1 = night()
 check("night 1: no 'many files gone' line on the first audit (there is no audit before to compare with)", not of(t1, "NIGHT_LOSS"), of(t1, "NIGHT_LOSS"))
 rb = of(t1, "RECYCLE_BIN")
 check("night 1: one low line for Sonarr, whose recycling bin is off, and none for Radarr, whose bin is set", [(n["sev"], n["title"]) for n in rb] == [("low", "Sonarr keeps no copy of what it deletes")], rb)
 check("...it says in plain words that deleting there removes files for good, and where to set it",
       rb and rb[0]["why"] == "Deleting something in Sonarr removes its files for good. Set a folder under Settings → Media Management → Recycling Bin (Show Advanced), and deleted files wait there first. Auditarr looks again once a day.", rb)
+check("...it names the app, for its 'Got it' button", rb and rb[0].get("app") == "sonarr", rb)
 check("...each app was asked once", sorted(asked) == ["radarr", "sonarr"], asked)
 check("...and neither notice is a row in the finding table", rows1 == 0, rows1)
+check("...Sonarr still listed Moss Gate's 7 archived files at that audit (it had not caught up)", kv("loss_snapshot", {}).get("sonarr", {}).get("titles", {}).get("10", [0, 0])[1] == 7, kv("loss_snapshot", {}).get("sonarr", {}).get("titles", {}).get("10"))
 night1 = stamp()
 
 # ---- the evening between
@@ -119,40 +173,69 @@ for e in range(601, 605): lose(e, lantern)                                      
 c = audit.db()
 for e in range(701, 708): audit.quarantine(c, kitehill[e][1], "archive Kite Hill S01 by test", "archive"); lose(e, kitehill)   # Auditarr's own archive took 7
 c.commit(); c.close()
+for e in range(1001, 1008): lose(e, mossgate)                                         # Sonarr catches up with the archive from before night 1
+behind.clear()
+for e in range(1101, 1109): lose(e, tidemill); deleted("sonarr", 11, e, "Upgrade")    # Tide Mill: 8 part files upgraded ...
+for n_, eps_ in ((1, range(1101, 1105)), (2, range(1105, 1109))):                    # ... to 2 whole files: 9 files became 3
+    pth = os.path.join(T, "tv", "Tide Mill (2013)", "Season 01", f"Tide Mill (2013) - Part {n_} [Bluray-1080p]-grp.mkv"); fid = 11100 + n_
+    W["files"].append(mock_stack.templated("sonarr/episodefile", dict(id=fid, seriesId=11, path=pth, size=stand_in(pth), dateAdded=iso(0), quality=QUAL, mediaInfo={}, languages=[])))
+    for e in W["episodes"]:
+        if e["id"] in eps_: e.update(hasFile=True, episodeFileId=fid)
 
 # ---- night 2 (the same day): the morning message goes out
 t2, rows2 = night(flag=True); nl = of(t2, "NIGHT_LOSS"); by = {n["title"].split(" (Sonarr)")[0]: n for n in nl}
-check("night 2: one line per title that lost more than 5 files, biggest first", [n["title"].split(" (Sonarr)")[0] for n in nl] == ["Harbour Lights", "Quiet Coast", "Glass Orchard", "Paper Kites"], [n["title"] for n in nl])
-check("...each names the title, the app, how many files went, of how many, and since which audit", by.get("Harbour Lights", {}).get("title") == f"Harbour Lights (Sonarr): 12 of its 12 files gone since the audit on {night1}"
-      and by.get("Paper Kites", {}).get("title") == f"Paper Kites (Sonarr): 6 of its 7 files gone since the audit on {night1}", [n["title"] for n in nl])
-check("...a show Sonarr no longer lists: it was removed there, and with its recycling bin off only a backup brings the files back",
-      by.get("Harbour Lights", {}).get("why") == "Sonarr no longer lists this title, so it was removed there after that audit. Its recycling bin is off, so deleted files can only come back from a backup.", by.get("Harbour Lights"))
+check("night 2: one line per title that lost more than 5 files, biggest first", [n["title"].split(" (Sonarr)")[0] for n in nl] == ["Harbour Lights", "Quiet Coast", "Glass Orchard", "Paper Kites"], lines(t2))
+check("...each names the title, the app, how many files went, of how many, and since which audit", by.get("Quiet Coast", {}).get("title") == f"Quiet Coast (Sonarr): 8 of its 8 files gone since the audit on {night1}"
+      and by.get("Paper Kites", {}).get("title") == f"Paper Kites (Sonarr): 6 of its 7 files gone since the audit on {night1}", lines(t2))
+check("M1: a show Sonarr no longer lists is 'no longer listed', not 'gone'", by.get("Harbour Lights", {}).get("title") == f"Harbour Lights (Sonarr) is no longer listed; it had 12 files at the audit on {night1}", lines(t2))
+check("...its files are gone only if Sonarr deleted them, and with the recycling bin off there is no copy then",
+      by.get("Harbour Lights", {}).get("why") == "Sonarr no longer lists this title. Its files are gone only if Sonarr deleted them when it was removed. Its recycling bin is off, so if it did, there is no copy.", by.get("Harbour Lights"))
 check("...a show Sonarr emptied itself: its History shows Sonarr deleted them",
       by.get("Quiet Coast", {}).get("why") == "Sonarr's History shows that Sonarr deleted 8 of these files. Its recycling bin is off, so deleted files can only come back from a backup.", by.get("Quiet Coast"))
 check("...files Sonarr found missing from disk: something outside Sonarr removed them (and upgrades are not counted)",
       by.get("Paper Kites", {}).get("why") == "Sonarr's History says 6 of these files went missing from disk, so something outside Sonarr removed them.", by.get("Paper Kites"))
 check("...the History says nothing about this night (a deletion from before the last audit does not count)",
       by.get("Glass Orchard", {}).get("why") == "Sonarr's History does not say what removed them. Its recycling bin is off, so deleted files can only come back from a backup.", by.get("Glass Orchard"))
-check("...4 files gone is not more than the limit: no line", "Lantern Road" not in str(nl), nl)
+check("...4 files gone is not more than the limit: no line, and no line for Sonarr as a whole either", "Lantern Road" not in str(nl) and not [n for n in nl if n["title"].startswith("Sonarr")], nl)
 check("...files Auditarr's own archive moved to the trash are not a loss", "Kite Hill" not in str(nl), nl)
+check("L2: an archive from just before the audit before, which Sonarr had not caught up with then, is not a loss either", "Moss Gate" not in str(nl), nl)
+check("L3: 8 part files upgraded to 2 whole ones (9 files became 3) are not a loss", "Tide Mill" not in str(nl), nl)
 check("...the lines are medium, never high, and come first on Today", nl and all(n["sev"] == "medium" for n in nl) and t2["needs"][:len(nl)] == nl, [(n["check"], n["sev"]) for n in t2["needs"][:6]])
 check("...no row of either kind in the finding table", rows2 == 0, rows2)
 check("...the recycling bins were not asked again on the same day", sorted(asked) == ["radarr", "sonarr"], asked)
-daily = [p for p in pushes if p[0].startswith("Auditarr daily")]
-check("the morning message carries the lines: the losses first, the recycling bin too", len(daily) == 1 and daily[0][1].startswith("Needs you: 5\n  - Waiting · Many files gone at once: Harbour Lights (Sonarr): 12 of its 12 files gone")
-      and "FYI · No recycling bin: Sonarr keeps no copy of what it deletes" in daily[0][1], daily[0][1][:900] if daily else pushes)
-check("...and they do not make it a high-priority push", daily and daily[0][2] == "default" and [n["check"] for n in t2["needs"]] == ["NIGHT_LOSS"] * 4 + ["RECYCLE_BIN"], (daily[0][2] if daily else None, [n["check"] for n in t2["needs"]]))
-check("no other push mentions a loss or a recycling bin", not [p for p in pushes if p not in daily and ("gone from" in p[1] or "recycling" in p[1].lower() or "files gone" in p[1])], pushes)
-c = audit.db(); kept = audit._kv(c, "night_loss", []); c.close()
+daily = [p for p in pushes if p[0].startswith("Auditarr daily")]; body2 = daily[0][1] if daily else ""
+check("the morning message carries the losses first, counted as 4 that need you", len(daily) == 1 and daily[0][0].startswith("Auditarr daily: 4 need you")
+      and body2.startswith("Needs you: 4\n  - Waiting · Many files gone at once: " + by.get("Harbour Lights", {}).get("title", "?")[:60]), body2[:900] or pushes)
+check("L6: the recycling-bin line rides along under 'Good to know' and is not counted", "\nGood to know: Sonarr keeps no copy of what it deletes" in body2 and "FYI · No recycling bin" not in body2, body2[:900])
+check("...and nothing makes it a high-priority push", daily and daily[0][2] == "default" and [n["check"] for n in t2["needs"]] == ["NIGHT_LOSS"] * 4 + ["RECYCLE_BIN"], (daily[0][2] if daily else None, [n["check"] for n in t2["needs"]]))
+check("no other push mentions a loss or a recycling bin", not [p for p in pushes if p not in daily and ("gone from" in p[1] or "recycling" in p[1].lower() or "files gone" in p[1] or "no longer listed" in p[1])], pushes)
+kept = kv("night_loss", [])
 check("the losses are kept in Auditarr's own state with what was found", sorted((x["title"], x["files"], x["had"], x["left"], x["how"], x["k"]) for x in kept) == sorted([
-      ("Harbour Lights", 12, 12, 0, "removed", 0), ("Quiet Coast", 8, 8, 0, "deleted", 8), ("Paper Kites", 6, 7, 1, "missing", 6), ("Glass Orchard", 6, 7, 1, "", 0)]), kept)
+      ("Harbour Lights", 12, 12, 0, "unlisted", 0), ("Quiet Coast", 8, 8, 0, "deleted", 8), ("Paper Kites", 6, 7, 1, "missing", 6), ("Glass Orchard", 6, 7, 1, "", 0)]), kept)
 
-# ---- night 3, two days later: the line was about that one audit; the user set Sonarr's bin meanwhile, and Radarr's answer has no such setting
+# ---- L6: 'Got it' on the recycling-bin line
+c = audit.db(); got = audit.ui_recycle_ok(c, {"app": "sonarr"}, "test"); no_bin = audit.ui_recycle_ok(c, {"app": "radarr"}, "test"); no_app = audit.ui_recycle_ok(c, {"app": "nope"}, "test")
+acted = c.execute("SELECT detail, result FROM action WHERE kind='settings' AND target='recycle_bin'").fetchall(); t2g = audit.today_summary(c); c.close()
+check("L6: 'Got it' on Sonarr's line hides it, with a plain note that it comes back if the setting changes",
+      got == (200, {"ok": True, "app": "sonarr", "note": "Today no longer says this about Sonarr. If you set its recycling bin and later clear it again, the line comes back."}) and not of(t2g, "RECYCLE_BIN"), (got, of(t2g, "RECYCLE_BIN")))
+check("...an app whose bin is set, or no app at all, has no line to hide: a plain 400", no_bin == (400, {"error": "There is no recycling-bin line for that app to hide."}) and no_app == no_bin, (no_bin, no_app))
+check("...who pressed it is in Actions", len(acted) == 1 and "'Got it' by test" in acted[0][0], acted)
+check("...the page, the push and the API reach it the same way", '"/api/recycle_ok": {"app": "text"}' in open(os.path.join(ROOT, "audit.py"), encoding="utf-8").read() and "post('api/recycle_ok',{app:b.dataset.binok})" in ui)
+
+# ---- night 2b, one day later (inside the 26 h the morning message looks back): the same losses are not sent a second time
+t2b, _ = night(1, flag=True); daily = [p for p in pushes if p[0].startswith("Auditarr daily")]; body2b = daily[-1][1] if len(daily) == 2 else ""
+check("L1: the next morning message does not repeat yesterday's losses", len(daily) == 2 and "Many files gone" not in body2b and "no longer listed" not in body2b, body2b[:600])
+check("...while the Today page still shows them for the day", len(of(t2b, "NIGHT_LOSS")) == 4, lines(t2b))
+check("L6: asked again on a new day, Sonarr's bin is still not set and the 'Got it' holds: no line, no 'Good to know', 'Needs you: nothing'",
+      sorted(asked) == ["radarr", "radarr", "sonarr", "sonarr"] and not of(t2b, "RECYCLE_BIN") and "Good to know" not in body2b and body2b.startswith("Needs you: nothing") and daily[-1][0].startswith("Auditarr daily: 0 need you"), (asked, body2b[:300]))
+
+# ---- night 3, two days later: the user set Sonarr's bin meanwhile, and Radarr's answer has no such setting
 W["mediamanagement"] = {"sonarr": dict(mock_stack.MEDIA_MANAGEMENT, recycleBin="/data/media/.recycle"), "radarr": None}
-t3, rows3 = night(2); c = audit.db(); kept3 = audit._kv(c, "night_loss", []); c.close()
+t3, rows3 = night(2); kept3 = kv("night_loss", [])
 check("night 3: no 'many files gone' line any more, and the losses are not noted a second time", not of(t3, "NIGHT_LOSS") and len(kept3) == 4, (of(t3, "NIGHT_LOSS"), len(kept3)))
-check("night 3: the recycling bins are asked again on a new day", sorted(asked) == ["radarr", "radarr", "sonarr", "sonarr"], asked)
+check("night 3: the recycling bins are asked again on a new day", sorted(asked) == ["radarr"] * 3 + ["sonarr"] * 3, asked)
 check("...Sonarr's bin is set now: its line is gone; Radarr has no such setting: no line, no error", not of(t3, "RECYCLE_BIN") and rows3 == 0, of(t3, "RECYCLE_BIN"))
+check("L6: the setting changed, so the 'Got it' is cleared", kv("recycle_bin_ok", {"x": 1}) == {}, kv("recycle_bin_ok", {"x": 1}))
 night3 = stamp()
 
 # ---- night 4: Iron Bay loses 7 files, but Sonarr breaks off partway that night (skipped in full): nothing is said and its counts stay
@@ -171,11 +254,67 @@ c = audit.db(); audit.ui_settings_post(c, {"set": {"NIGHT_LOSS_FILES": "0"}}, "t
 drop_show(9); t6, _ = night(6)
 check("NIGHT_LOSS_FILES = 0: a whole show deleted says nothing", not of(t6, "NIGHT_LOSS"), of(t6, "NIGHT_LOSS"))
 c = audit.db(); audit.ui_settings_post(c, {"set": {"NIGHT_LOSS_FILES": "5"}}, "test"); c.close()
+W["mediamanagement"]["sonarr"] = dict(mock_stack.MEDIA_MANAGEMENT, recycleBin="")   # ... and the user clears Sonarr's bin again
 t7, rows7 = night(8)
 check("...switched back on, the next audit raises nothing from the night it was off", not of(t7, "NIGHT_LOSS") and rows7 == 0, of(t7, "NIGHT_LOSS"))
+check("L6: Sonarr's bin cleared again after its 'Got it' was cleared: the line is back", [n["title"] for n in of(t7, "RECYCLE_BIN")] == ["Sonarr keeps no copy of what it deletes"], of(t7, "RECYCLE_BIN"))
 
-# ---- a damaged entry in the state never breaks Today
-c = audit.db(); c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('night_loss', ?)", ('[{"ts": %f, "app": "sonarr", "title": "X", "files": "many"}, 7, null]' % clock.time(),)); c.commit()
+# ---- M1: a show removed in Sonarr with its files kept, found by the audit's own walk of the root folders
+audit.ORPHAN_SCAN = True
+drop_show(12, files=False); t10, _ = night(10)
+check("M1: Fern Hollow removed in Sonarr, its 9 files still in its folder (unknown files now): not a loss", not of(t10, "NIGHT_LOSS"), lines(t10))
+renumber(13, 113)                                                                     # Birch Lane: deleted and added again, files imported again
+renumber(14, 114); W["files"][:] = [f for f in W["files"] if f["seriesId"] != 114]   # Cedar Row: added again, files not imported yet (still on disk)
+for x in W["episodes"]:
+    if x["seriesId"] == 114: x.update(hasFile=False, episodeFileId=0)
+for x in W["series"]:
+    if x["id"] == 114: x["statistics"] = dict(x.get("statistics") or {}, episodeFileCount=0)
+t12, _ = night(12)
+check("M1: a show deleted and added again under a new id in the same folder is no loss, its files imported again or still in the folder", not of(t12, "NIGHT_LOSS"), lines(t12))
+audit.ORPHAN_SCAN = False; night12 = stamp()
+
+# ---- M2: Sonarr's ids are renumbered (a rebuilt database); the same night Willow Pier is really deleted and its id goes to Iron Bay
+drop_show(15)
+for sid in sorted({x["id"] for x in W["series"]}): renumber(sid, sid + 200)
+renumber(208, 15)                                                                     # Iron Bay (3 files) now answers to Willow Pier's old id
+t14, _ = night(14)
+check("M2: renumbered ids are no loss; the one title really gone is named by its own name, not the name its id has now",
+      lines(t14) == [f"Willow Pier (Sonarr) is no longer listed; it had 9 files at the audit on {night12}"], lines(t14))
+night14 = stamp(); snap14 = kv("loss_snapshot", {}).get("sonarr", {}); had14 = len(snap14.get("titles", {}))
+saved = list(W["series"]); W["series"][:] = []                                       # Sonarr answers with an empty list (a fresh or restoring copy)
+t16, _ = night(16)
+check("M2: an empty list is one line for the app, never a line per title", lines(t16) == [f"Sonarr lists no titles at all; it had {had14} at the audit on {night14}"], lines(t16))
+check("...it says what an empty list usually is, and that files are gone only if Sonarr deleted them", [n["why"] for n in of(t16, "NIGHT_LOSS")] == [
+      "A new or restoring copy answers with an empty list. Files are gone only if Sonarr deleted them. Until Sonarr lists titles again, Auditarr compares with that audit."], of(t16, "NIGHT_LOSS"))
+check("...and the old counts stay, so the next audit compares with the last list that had titles", kv("loss_snapshot", {}).get("sonarr", {}).get("ts") == snap14.get("ts"), kv("loss_snapshot", {}).get("sonarr", {}).get("ts"))
+W["series"][:] = saved; t18, _ = night(18)
+check("...the list is back the next night: nothing is said", not of(t18, "NIGHT_LOSS"), lines(t18))
+night18 = stamp(); snap18 = kv("loss_snapshot", {}).get("sonarr", {}).get("titles", {}); keep_ = sorted(snap18, key=lambda k: -snap18[k][1])[:2]
+W["series"][:] = [s for s in saved if str(s["id"]) in keep_]                          # another Sonarr at the same address: 2 of its titles are there
+t20, _ = night(20)
+check("M2: most titles gone at once is one line that the library changed as a whole", lines(t20) == [f"Sonarr no longer lists {len(snap18) - 2} of the {len(snap18)} titles it had at the audit on {night18}"], lines(t20))
+check("...it says what that usually is, that files are gone only if Sonarr deleted them, and what its recycling bin means then", [n["why"] for n in of(t20, "NIGHT_LOSS")] == [
+      "Sonarr was rebuilt or pointed at another copy, or titles were removed in bulk. Files are gone only if Sonarr deleted them. Its recycling bin is off, so if it did, there is no copy."], of(t20, "NIGHT_LOSS"))
+W["series"][:] = saved; night(22); night22 = stamp()
+
+# ---- M3: Radarr, one file per movie. Six movies deleted, then six emptied: each loses 1 file, together more than 5
+W["mediamanagement"]["radarr"] = dict(mock_stack.MEDIA_MANAGEMENT, recycleBin="")
+for mid, *_ in MOVIES[:6]: drop_movie(mid)
+t24, _ = night(24); r24 = of(t24, "NIGHT_LOSS")
+check("M3: six movies deleted in Radarr are one line for Radarr with the count", lines(t24) == [f"Radarr: 6 files gone or no longer listed since the audit on {night22}, across 6 titles"], lines(t24))
+check("...naming a few, saying they are no longer listed, and what Radarr's recycling bin means then", [n["why"] for n in r24] == [
+      "Among them: Amber Coast (2001), Blue Harbor (2003) and Cobalt Sky (2005). 6 are no longer listed; their files are gone only if Radarr deleted them. Its recycling bin is off, so if it did, there is no copy."], r24)
+night24 = stamp()
+for mid, *_ in MOVIES[6:12]: empty_movie(mid); deleted("radarr", mid, None, "Manual", days_ago=today_ago() - 1)
+t26, _ = night(26); r26 = of(t26, "NIGHT_LOSS")
+check("M3: six movies Radarr emptied itself: one line for Radarr, with what its History shows", lines(t26) == [f"Radarr: 6 files gone or no longer listed since the audit on {night24}, across 6 titles"]
+      and [n["why"] for n in r26] == ["Among them: Granite Bay (2002), Hollow Pine (2004) and Ivory Reef (2006). Radarr's History shows that Radarr deleted 6 of these files. Its recycling bin is off, so deleted files can only come back from a backup."],
+      [(n["title"], n["why"]) for n in r26])
+
+# ---- an app taken out of Setup leaves no old counts behind; a damaged entry in the state never breaks Today
+c = audit.db(); audit.night_loss_pass(c, [], set(), clock.time(), None, {"sonarr": None}, None); left_ = sorted(audit._kv(c, "loss_snapshot", {})); c.close()
+check("M2: an app no longer in Setup loses its old counts, so adding one again later never compares with them", left_ == ["sonarr"], left_)
+c = audit.db(); c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('night_loss', ?)", ('[{"ts": %f, "app": "sonarr", "title": "X", "files": "many"}, {"ts": %f, "kind": "app", "app": "radarr", "files": 9}, 7, null]' % (clock.time(), clock.time()),)); c.commit()
 try: t8 = audit.today_summary(c); ok8 = not of(t8, "NIGHT_LOSS")
 except Exception as e: ok8 = repr(e)
 c.close()

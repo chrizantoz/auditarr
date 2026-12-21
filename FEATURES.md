@@ -88,7 +88,7 @@ Tell it which players you own (PS5, Shield, LG TV, Apple TV, Google TV, Fire TV,
 
 ## 📊 What it shows you
 
-- **Today** panel: what needs a human, what the night did, and any errors. The scheduled run sends the same summary as one phone push (ntfy); tapping the push opens the page on the right tab.
+- **Today** panel: what needs a human, what the night did, and any errors. It also says when an app deletes for good (its recycling bin is not set, asked once a day) and, first of all, when more than `NIGHT_LOSS_FILES` (50) files went from one show or movie between two audits, with the title, the count and what the app's History says. The scheduled run sends the same summary as one phone push (ntfy); tapping the push opens the page on the right tab.
 - **Findings** grouped however you like (by show → check, check → show, or library → show); each group shows its library (Anime / TV / Movies / XXX) and how recently it was watched, with direct links into Plex and the arr on every row.
 - **Trash**, **Actions** (background jobs, re-grab tracker, full action log), **Space**, **History** (findings per run, actions per day, nightly self-test results), **Settings** (every option, saved, with the precedence above), and **Live** (run progress).
 - Optional: a read-only daily hand-off to a Paperclip agent to review the high findings.

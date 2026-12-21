@@ -97,6 +97,11 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("the usual Whisper container names are tried where they do not resolve (#150)", "    named = [u for u in SUBGEN_DEFAULT if resolves(u, fresh)]", "    named = list(SUBGEN_DEFAULT)", "whisper_setup.py"),
     ("Bazarr's own Whisper address is never used (#150)", "    bz = bazarr_whisper(fresh)\n", '    bz = ""\n', "whisper_setup.py"),
     ("a timing check with no Whisper, or a Whisper that does not answer, ends in a traceback (#150)", "        except (WhisperOff, WhisperDown, urllib.error.URLError, OSError) as e:   # #150: Whisper not set up", "        except ZeroDivisionError as e:   # #150: Whisper not set up", "whisper_setup.py"),
+    ("an app that broke off partway counts as 'every title emptied' (loss guard)", "night_loss_pass(conn, items, set(roots) & set(apps), started,", "night_loss_pass(conn, items, set(apps), started,", "loss_guard.py"),
+    ("files Auditarr's own archive moved count as a loss (loss guard)", "            lost = had - left - ours\n", "            lost = had - left\n", "loss_guard.py"),
+    ("an upgrade in the History counts as the app deleting files (loss guard)", 'if t_ >= since - 60 and r_ != "Upgrade"]', "if t_ >= since - 60]", "loss_guard.py"),
+    ("the recycling bin is asked on every audit, not once a day (loss guard)", '    if st.get("day") == day: return bins\n', "    pass\n", "loss_guard.py"),
+    ("the many-files-gone line is high and raises the morning message to high (loss guard)", 'out.append(dict(kind="loss", sev="medium", check="NIGHT_LOSS"', 'out.append(dict(kind="loss", sev="high", check="NIGHT_LOSS"', "loss_guard.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

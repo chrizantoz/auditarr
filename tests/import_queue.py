@@ -170,6 +170,17 @@ try:
     reset(); FakeTimer.made.clear(); gone = dict(show[0], path="/data/tv/Lantern Harbor/Season 01/still.being.renamed.mkv"); post(event(gone)); ran = wait(lambda: SEEN["reports"] >= 1, 15)
     check("a named file the arr does not list yet: the whole show is checked, as before", ran and len(SEEN["checked"]) == 24, len(SEEN["checked"]))
     check("…but no follow-up is queued for the show's other 24 files", FakeTimer.made == [], len(FakeTimer.made))
+    # QA r5 L4: a message that names no file (a hand-made webhook, Sonarr's "On Import Complete") makes the check one of the whole show. The follow-up
+    # went to the first file the show lists - an old episode, not the imported one. Now that file gets none; the nightly run covers it, and the log says so.
+    logged = []; real_log = audit.log; audit.log = lambda *x: (logged.append(" ".join(str(y) for y in x)), real_log(*x))
+    said = lambda: [l for l in logged if l.startswith("import hook: Lantern Harbor") and ("AI subtitles in" in l or "nightly run covers" in l)]
+    nofile = {k: v for k, v in event(show[5]).items() if k != "episodeFile"}
+    reset(); FakeTimer.made.clear(); post(nofile); ran = wait(lambda: said(), 15)
+    check("r5 L4: a message that names no file: the whole show is checked, and no follow-up goes to the first file it lists", ran and len(SEEN["checked"]) == 24 and FakeTimer.made == [], [a[2] for a in FakeTimer.made])
+    check("r5 L4: …the log says the message did not say which file, and that the nightly run covers it", any("did not say which file" in l and "nightly run covers" in l for l in said()), said())
+    reset(); logged.clear(); FakeTimer.made.clear(); burst([event(show[2]), nofile]); ran = wait(lambda: said(), 15)
+    check("r5 L4: with a second message for the show that named its file, that file still gets its follow-up, and only that one", ran and [a[2] for a in FakeTimer.made] == [show[2]["path"]], [a[2] for a in FakeTimer.made])
+    audit.log = real_log
 finally: audit.setting, audit.gate, audit.threading.Timer = real_setting, real_gate, real_timer; BARE["all"] = False
 check("no error was logged on the way", not audit.ERRORS, audit.ERRORS[:2])
 

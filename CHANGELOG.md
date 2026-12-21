@@ -2,6 +2,13 @@
 
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
+## v0.16.0 — unreleased
+- Fix: a re-download whose app is no longer set up in Auditarr no longer waits for ever. It used to say "waiting on Whisparr: it did not answer" every night, although nobody asked it, and kept its original in the trash for good. Once the wait is over it is now given up and says so: the app is no longer set up, nothing was put back or deleted, and the original stays in the trash until its clean-up date, where Trash → **Put back** brings it back. Today's "Needs you" lists it while the original is still in the trash.
+- Fix: a second audit on the same day (a manual one, or after a staged update) no longer adds files that went since the morning to a "File gone" folder row that was ignored that morning. Those files get a row of their own. Rows that were open or ignored before this update stay as they are.
+- Fix: **Re-time** compares the lateness before and after by how far apart the two are: less than half a second apart is no change. It used to round both to half seconds first, so 3.2 s and 3.3 s (3.0 and 3.5) still kept the button, about one time in five. A tenth of a second between two measurements now never keeps it.
+- Fix: an import message that names no file (a hand-made webhook, or Sonarr's "On Import Complete") no longer queues AI subtitles for the first file the show lists, which is usually an old episode and not the imported one. That file is left to the nightly run and the log says so; files that other messages for the show named still get their follow-up.
+- Tests: `tests/regressions.py`, `tests/file_gone.py`, `tests/fix_tries.py` and `tests/import_queue.py` gain a check for each fix above; 4 new mutants.
+
 ## v0.15.0 — unreleased
 - Fixed (review of #143): when an imported file was not listed by the arr yet, the import check fell back to every file of the title and queued an AI-subtitle follow-up for each of them that had no subtitles. Follow-ups are now only for the files the import messages named.
 - Fix: a Prowlarr answer that cannot be read no longer closes Prowlarr's rows. It counts as a failed look, like a Prowlarr that is down: the open "Indexer not working" rows stay, and Prowlarr shows as not reachable until the next good answer.

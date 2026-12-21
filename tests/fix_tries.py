@@ -68,14 +68,24 @@ q = media("q.mkv"); finding("fq", "SUBS_OUT_OF_SYNC", q, SYNC, 7); audit.ui_act(
 check("a fix that only queued a job (Bazarr's re-time) is not measured here: behaves as today", not conn.execute("SELECT 1 FROM fixtry WHERE path=?", (q,)).fetchone())
 # QA r4 L6: Re-time was retired by the video file and the exact seconds. A tenth of a second of difference between two measurements kept the button
 # for ever; another subtitle file with the same lateness was "tried" although nothing was tried on it. Now: the subtitle file the row names, and the
-# lateness to the nearest half second.
+# lateness compared within half a second (QA r5 L3, below).
 def late(sub, secs, src=None): return f"external '{os.path.basename(sub)}': subtitles {secs}s late (3/3 samples agree) | fix: shift | lang=en | src={src or 'sidecar:' + sub}"
 v6 = media("l6.mkv"); sub6 = media("l6.en.srt"); finding("f6", "SUBS_OUT_OF_SYNC", v6, late(sub6, "3.1"), 31)
 audit.ui_act(conn, {"id": "f6", "action": "subsync_fix"}, "test"); audit_looks("f6", "SUBS_OUT_OF_SYNC", v6, late(sub6, "3.2"), 31)
-check("L6 Re-time: 3.1 s before and 3.2 s after are the same answer (both 3.0 s to the nearest half second): retired", "no change" in retired("f6").get("subsync_fix", ""), retired("f6"))
-check("L6 Re-time: the rule is the nearest half second, a quarter rounds up", [audit.tried_said("subsync_fix", late(sub6, x)).split("subtitles ")[1].split("s late")[0] for x in ("3.1", "3.2", "3.25", "3.3", "2.74", "2.75")] == ["3.0", "3.0", "3.5", "3.5", "2.5", "3.0"]
-      and "1.80s" in audit.tried_said("fixsync", OFF))
-check("L6 Re-time: a lateness that rounds to another half second offers the button again", audit.fix_retired(conn, dict(audit.finding_row(conn, "f6"), detail=late(sub6, "3.3"))) == {})
+check("L6 Re-time: 3.1 s before and 3.2 s after are the same answer (a tenth apart): retired", "no change" in retired("f6").get("subsync_fix", ""), retired("f6"))
+# QA r5 L3: the latenesses were rounded to half seconds before they were compared, so 3.2 s and 3.3 s (3.0 and 3.5) still kept the button. Now the
+# difference is compared: under half a second is the same answer, whichever half-second steps the two values sit in.
+same = lambda x, y: audit.said_same("subsync_fix", audit.tried_said("subsync_fix", late(sub6, x)), audit.tried_said("subsync_fix", late(sub6, y)))
+check("r5 L3 Re-time: a tenth of a second apart is always the same answer (3.1/3.2, 3.2/3.3, 3.7/3.8, 3.24/3.26), and so is under half a second", all(same(x, y) for x, y in (("3.1", "3.2"), ("3.2", "3.3"), ("3.7", "3.8"), ("3.24", "3.26"), ("2.8", "3.2"))),
+      [(x, y) for x, y in (("3.1", "3.2"), ("3.2", "3.3"), ("3.7", "3.8"), ("3.24", "3.26"), ("2.8", "3.2")) if not same(x, y)])
+check("r5 L3 Re-time: half a second or more apart is another answer, and so is late against early", not same("3.2", "3.7") and not same("3.0", "3.5") and not same("1.2", "2.4")
+      and not audit.said_same("subsync_fix", audit.tried_said("subsync_fix", late(sub6, "3.2")), audit.tried_said("subsync_fix", late(sub6, "3.2").replace("s late", "s early"))) and "1.80s" in audit.tried_said("fixsync", OFF))
+check("r5 L3 Re-time: a re-check a tenth of a second away from the last one keeps the button retired", "no change" in audit.fix_retired(conn, dict(audit.finding_row(conn, "f6"), detail=late(sub6, "3.3"))).get("subsync_fix", ""))
+check("r5 L3 Re-time: a lateness half a second or more away offers the button again", audit.fix_retired(conn, dict(audit.finding_row(conn, "f6"), detail=late(sub6, "3.7"))) == {})
+for n_, (b_, a_) in enumerate((("3.2", "3.3"), ("3.7", "3.8"))):   # the two pairs the QA round measured: they sit in two half-second steps
+    v_ = media(f"r5l3-{n_}.mkv"); s_r5 = media(f"r5l3-{n_}.en.srt"); finding(f"r5{n_}", "SUBS_OUT_OF_SYNC", v_, late(s_r5, b_), 40 + n_)
+    audit.ui_act(conn, {"id": f"r5{n_}", "action": "subsync_fix"}, "test"); audit_looks(f"r5{n_}", "SUBS_OUT_OF_SYNC", v_, late(s_r5, a_), 40 + n_)
+    check(f"r5 L3 Re-time: {b_} s before and {a_} s after is no change: the button is retired", "no change" in retired(f"r5{n_}").get("subsync_fix", ""), retired(f"r5{n_}"))
 os.utime(v6, (time.time(), time.time()))
 check("L6 Re-time: the video file changing does not bring the button back (the try was about the subtitle file)", "no change" in retired("f6").get("subsync_fix", ""), retired("f6"))
 open(sub6, "wb").write(b"another subtitle file under the same name")

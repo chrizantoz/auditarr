@@ -253,6 +253,19 @@ c = audit.db(); audit.ui_ignore(c, {"id": u1[0]["id"] if u1 else ""}, "test"); c
 os.remove(lose(118)["path"]); r_u = night(5)
 check("L5: ignored under its old number it stays ignored, and a file that goes later still gets its row", not at_folder(r_u) and not about(r_u, 1, 2, 3, 4, 5, 6, 7)
       and [r["fid"] for r in of(r_u, "FILE_GONE") if r["label"] == "Glass Orchard S01E08"] == [-608], [(r["label"], r["fid"]) for r in of(r_u, "FILE_GONE")])
+# ---- QA r5 L2: the "night" was the audit's date, so a second audit on the same day (a manual one, a staged update) put the files that went in
+# between on the folder row that had been ignored that morning: nothing new was shown. The row now belongs to the audit that first saw the loss.
+salt = show(7, "Salt Meadow", 2022, True, [(700 + n, 130 + n, 1, n, 100, True) for n in range(1, 7)]); sfolder = os.path.dirname(salt[701])
+def at_salt(rs): return [r for r in of(rs, "FILE_GONE") if r["path"] == sfolder]
+night(6)
+for n in (1, 2, 3): os.remove(lose(130 + n)["path"])
+s1 = at_salt(night()); c = audit.db(); code, _ = audit.ui_ignore(c, {"id": s1[0]["id"] if s1 else ""}, "test"); c.close()
+for n in (4, 5, 6): os.remove(lose(130 + n)["path"])
+s2 = at_salt(night())   # the same day, a few hours later
+check("r5 L2: the folder row was ignored and three more files go the same day: the next audit that day shows a new row, about those three", code == 200 and len(s1) == 1 and len(s2) == 1 and s2[0]["id"] != s1[0]["id"]
+      and s2[0]["detail"].startswith("3 files gone") and all(f"S01E0{n}" in s2[0]["detail"] for n in (4, 5, 6)) and "S01E01" not in s2[0]["detail"], (code, s1, s2))
+s3 = at_salt(night(7))
+check("r5 L2: the day after, it is the same row, and the ignored one stays ignored", [(r["id"], r["first"]) for r in s3] == [(r["id"], r["first"]) for r in s2], s3)
 audit.time = time
 
 srv.shutdown(); shutil.rmtree(T, ignore_errors=True)

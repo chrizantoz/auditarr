@@ -37,8 +37,9 @@ def fake_probe(c, items):
     with LOCK: SEEN["probed"] += len(items)
 def fake_check(it, *a, **k):
     with LOCK: SEEN["checked"].append(it["path"])
-    return [("NO_SUBS", "low", "no subtitles")] if (it["label"].endswith("E03") or BARE["all"]) and it["parent_id"] == 7 else []
+    return [("NO_SUBS", "low", "no subtitles")] if ((it["label"].endswith("E03") or BARE["all"]) and it["parent_id"] == 7) or it["path"] in BARE_PATHS else []
 BARE = {"all": False}   # section 8: every episode of the show has no subtitles
+BARE_PATHS = set()   # section 10: these files have no subtitles
 def fake_reports(c, *a, **k):
     with LOCK: SEEN["reports"] += 1
 MINE = threading.local()
@@ -217,6 +218,26 @@ try:
     reset(); URL = URL_SONARR; post(event(LIB[7][1])); ran = wait(lambda: SEEN["reports"] >= 1 and SEEN["now"] == 0, 15)
     check("a Sonarr message still lists its series by the id it sends", ran and SEEN["listed"] == [[("sonarr", 7)]] and SEEN["checked"] == [LIB[7][1]["path"]], (SEEN["listed"], SEEN["checked"]))
 finally: audit.arr_apps, audit.api, URL = real_apps, real_api, URL_SONARR
+
+# ---- 10. QA r7 L9: the parts of one Sportarr event (pt1, pt2) share one row title. The import re-check matched its findings to the files by that title,
+# so a stale "No subtitles" row on pt2 stayed open whenever pt1 had one, and pt2 got an AI-subtitle follow-up it did not need. Matched by file now.
+URL = URL.replace("/webhook/sonarr?", "/webhook/sportarr?"); audit.api = fake_api
+audit.arr_apps = lambda: {"sonarr": ("http://sonarr.invalid", "k", "series"), "sportarr": ("http://sportarr.invalid", "k", "series")}
+audit.setting = lambda name: 5 if name == "AUTO_WHISPER_IMPORT_MINUTES" else real_setting(name)
+audit.gate = lambda mode, name: "on" if name == "AUTO_WHISPER" else real_gate(mode, name); audit.threading.Timer = FakeTimer
+logged = []; real_log = audit.log; audit.log = lambda *x: (logged.append(" ".join(str(y) for y in x)), real_log(*x))
+try:
+    pt1, pt2, _ = LIB[LEAGUE]; BARE_PATHS.add(pt1["path"]); stale = "r7l9stalept2"   # pt2 got its subtitles since the last look; pt1 still has none
+    conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,0,1,0)",
+                 (stale, "sportarr", pt2["fid"], "NO_SUBS", "low", pt2["label"], pt2["path"], "no subtitles", time.time() - 86400, time.time() - 86400)); conn.commit()
+    said10 = lambda: [l for l in logged if l.startswith("import hook: Copper Valley League") and ("AI subtitles in" in l or "nightly run covers" in l)]
+    reset(); FakeTimer.made.clear(); burst([sport_event(EV_A, pt1["path"]), sport_event(EV_A, pt2["path"])]); ran = wait(lambda: said10(), 15)
+    open_ = {r[0]: r[1] for r in conn.execute("SELECT fid, id FROM finding WHERE app='sportarr' AND check_code='NO_SUBS' AND resolved_at IS NULL")}
+    check("r7 L9: pt1 and pt2 of one event share a row title: the stale 'No subtitles' row of pt2 closes, the one of pt1 stays", ran and pt1["fid"] in open_ and pt2["fid"] not in open_, (ran, open_))
+    check("r7 L9: …and only pt1, the part without subtitles, gets the AI-subtitle follow-up", [a[2] for a in FakeTimer.made] == [pt1["path"]], [a[2] for a in FakeTimer.made])
+finally:
+    audit.arr_apps, audit.api, URL, audit.log = real_apps, real_api, URL_SONARR, real_log; BARE_PATHS.clear()
+    audit.setting, audit.gate, audit.threading.Timer = real_setting, real_gate, real_timer
 check("no error was logged on the way", not audit.ERRORS, audit.ERRORS[:2])
 
 bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed", flush=True)

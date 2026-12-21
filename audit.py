@@ -1368,7 +1368,12 @@ REGRAB_PENDING = "waiting for the arr to import a replacement"
 # QA r4 L11: the wait is over, but the app did not answer on this audit - nobody could ask it whether a new copy arrived. The re-download stays pending
 # (so its original stays in the trash, see regrab_keeps) with this as its note, and the page shows "waiting on <App>" until the app answers.
 SAY_REGRAB_WAITING = "waiting on {app}: it did not answer on the last audit, so nobody could ask whether a new copy arrived. The original stays safe in the trash, and the next audit asks again."
-def regrab_waiting_on(app, status, note): return app.capitalize() if status == "pending" and note == SAY_REGRAB_WAITING.format(app=app.capitalize()) else ""
+# QA r7 L5: an app missing from Setup on one audit may only be missing for a moment (its key file not readable yet at boot, an address cleared and typed
+# again). It waits like an app that did not answer; only an app still missing on an audit a day or more after the first one gives the re-download up.
+SAY_REGRAB_UNSET_NOW = ("waiting on {app}: it is not set up in Auditarr right now, so nobody could ask whether a new copy arrived. The original stays safe "
+                        "in the trash. If {app} is still not set up on an audit a day from now, the re-download is given up and the original stays in the trash for Put back.")
+def regrab_waiting_on(app, status, note): return app.capitalize() if status == "pending" and note in (SAY_REGRAB_WAITING.format(app=app.capitalize()), SAY_REGRAB_UNSET_NOW.format(app=app.capitalize())) else ""
+REGRAB_UNSET_GIVE_UP_S = 86400   # QA r7 L5: missing from Setup on two audits at least this far apart
 # QA r5 L1: the wait is over and the app is no longer in Setup, so it will never be asked. The re-download is given up (no longer pending): nothing is
 # put back and nothing is deleted by this step; the original stays in the trash with its usual clean-up date, like any decided re-download.
 SAY_REGRAB_NOT_SET_UP = ("{app} is no longer set up in Auditarr, so nobody can ask it whether a new copy arrived. Nothing was put back and nothing was deleted: "
@@ -1462,12 +1467,26 @@ def reopen_restored(conn, apps, app, kind, pid, old_fid, orig, ts, started):
     for code, sev, label, detail in old:
         upsert_finding(conn, hashlib.sha1(f"{app}|{fid}|{code}".encode()).hexdigest()[:16], app, fid, code, sev, label, orig, detail, started)
     conn.commit(); return len(old)
-def regrab_waits(conn, rid, app, fid, label, code, note0, started):
-    """L11: this pending re-download's wait is over and its app did not answer. Say so on the row (once in Actions, one log line a night); it stays pending."""
-    waiting = SAY_REGRAB_WAITING.format(app=app.capitalize())
+def regrab_waits(conn, rid, app, fid, label, code, note0, started, unset=False):
+    """L11: this pending re-download's wait is over and its app did not answer. Say so on the row (once in Actions, one log line a night); it stays pending.
+    unset (QA r7 L5): the app is not set up right now, and has not been missing a day yet."""
+    waiting = (SAY_REGRAB_UNSET_NOW if unset else SAY_REGRAB_WAITING).format(app=app.capitalize())
     if note0 != waiting:
         conn.execute("UPDATE regrab SET note=?, checked_at=? WHERE id=?", (waiting, started, rid)); record_action(conn, "on", "regrab-check", app, fid, label, f"{code} re-grab outcome", waiting)
-    log(f"re-download of {label}: the wait is over, but {app} did not answer - nothing is put back tonight, asked again on the next audit")
+    log(f"re-download of {label}: the wait is over, but {app} {'is not set up right now' if unset else 'did not answer'} - nothing is put back tonight, asked again on the next audit")
+def regrab_unset_since(conn, apps, started):
+    """QA r7 L5: {app: start of the first audit that found it missing from Setup}, kept in kv for the apps of pending re-downloads. An app that is
+    set up again, or has nothing pending any more, drops out, so a later absence starts counting afresh."""
+    try: seen = json.loads((conn.execute("SELECT v FROM kv WHERE k='regrab_unset_since'").fetchone() or ["{}"])[0])
+    except ValueError: seen = {}
+    seen = seen if isinstance(seen, dict) else {}
+    want = {a for (a,) in conn.execute("SELECT DISTINCT app FROM regrab WHERE status='pending'")}
+    now_ = {a: (seen[a] if isinstance(seen.get(a), (int, float)) and seen[a] <= started else started) for a in sorted(want) if a not in apps}
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('regrab_unset_since', ?)", (json.dumps(now_),)); return now_
+def regrab_unset(conn, rid, app, fid, label, code, note0, started, unset):
+    """QA r7 L5: the wait is over and the app is not set up. Given up once it was already missing on an audit a day or more ago, else it waits. -> line or None"""
+    if started - unset.get(app, started) >= REGRAB_UNSET_GIVE_UP_S: return regrab_given_up(conn, rid, app, fid, label, code, started)
+    regrab_waits(conn, rid, app, fid, label, code, note0, started, unset=True)
 def regrab_given_up(conn, rid, app, fid, label, code, started):
     """QA r5 L1: this re-download's app is no longer set up. Decide it once (Actions, the night's message); the trash copy is left as it is. -> the line"""
     note = SAY_REGRAB_NOT_SET_UP.format(app=app.capitalize())
@@ -1475,23 +1494,24 @@ def regrab_given_up(conn, rid, app, fid, label, code, started):
     record_action(conn, "on", "regrab-check", app, fid, label, f"{code} re-grab outcome", f"given_up: {note}"); return f"{label}: given_up - {note}"
 def regrabs_unasked(conn, started, apps=None):
     """L11, for an audit that stops because no app listed anything (check_regrabs never runs then): the re-downloads whose wait is over still say whom they wait on.
-    QA r5 L1: one whose app is no longer set up (not in apps) is given up instead of waiting for ever."""
-    wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
+    QA r5 L1: one whose app is no longer set up (not in apps) is given up instead of waiting for ever (QA r7 L5: once it was missing a day ago too)."""
+    wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)); unset = regrab_unset_since(conn, apps, started) if apps is not None else {}
     for rid, ts, app, fid, label, code, note0 in conn.execute("SELECT id,ts,app,fid,label,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall():
         if (started - ts) <= wait * 86400: continue
-        if apps is not None and app not in apps: regrab_given_up(conn, rid, app, fid, label, code, started)
+        if apps is not None and app not in apps: regrab_unset(conn, rid, app, fid, label, code, note0, started, unset)
         elif app not in NOFILE: regrab_waits(conn, rid, app, fid, label, code, note0, started)
     conn.commit()
 def check_regrabs(conn, apps, items, found, started):
     """Close the loop on every pending re-grab: did the arr import a replacement, and is it actually better?
     found = {(app, fid): set(check codes)} from this run. Returns human lines for the notification."""
     rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
-    if not rows: return []
+    unset = regrab_unset_since(conn, apps, started)   # QA r7 L5: before the early return, so an absence with nothing pending is not remembered
+    if not rows: conn.commit(); return []
     by_parent = {}
     for it in items: by_parent.setdefault((it["app"], it["parent_id"]), []).append(it)
     out = []; wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
     for rid, ts, app, kind, pid, fid, ep_ids, label, orig, dest, code, note0 in rows:
-        eps = set(json.loads(ep_ids or "[]")); cur = None; waiting = SAY_REGRAB_WAITING.format(app=app.capitalize())
+        eps = set(json.loads(ep_ids or "[]")); cur = None
         for it in by_parent.get((app, pid), []):
             if kind == "movie" or (eps & set(it["ep_ids"])): cur = it; break
         status = note = None; norm = os.path.normpath(orig or "")
@@ -1510,12 +1530,14 @@ def check_regrabs(conn, apps, items, found, started):
                 else: status, note = "imported", f"replacement {os.path.basename(cur['path'])} passes {code}" + (f" (other findings: {', '.join(sorted(codes))})" if codes else " - clean")
             elif same_path and os.path.exists(cur["path"]): status, note = "restored", "original is back in place (restored by hand or via the UI)"
         if status is None and (started - ts) > wait * 86400 and app not in apps:   # QA r5 L1: no longer set up, so the wait below would never end
-            out.append(regrab_given_up(conn, rid, app, fid, label, code, started)); continue
+            line_ = regrab_unset(conn, rid, app, fid, label, code, note0, started, unset)   # QA r7 L5: ...for good only after a day of audits without it
+            if line_: out.append(line_)
+            continue
         if status is None and (started - ts) > wait * 86400 and cur is None and app not in NOFILE:   # QA r4 L11: the app did not answer for this title
             # (it is down, or its list broke off partway: M4). "It lists no file" was not said by anyone, so nothing is put back tonight: a new copy
             # imported under another name would end up next to the restored original. The next audit asks again.
             regrab_waits(conn, rid, app, fid, label, code, note0, started); continue
-        if status is None and note0 == waiting: conn.execute("UPDATE regrab SET note=? WHERE id=?", (REGRAB_PENDING, rid))   # the app answers again and there is still time: an ordinary wait
+        if status is None and regrab_waiting_on(app, "pending", note0): conn.execute("UPDATE regrab SET note=? WHERE id=?", (REGRAB_PENDING, rid))   # the app answers again and there is still time: an ordinary wait
         if status is None and (started - ts) > wait * 86400:
             if dest and os.path.isfile(dest) and not os.path.exists(orig):
                 try:
@@ -3825,6 +3847,7 @@ def audit_one(app, parent_id, path, reason, job=None):
         prev = dict(PROGRESS); probe_all(conn, items)
         for k_, v_ in prev.items(): PROGRESS[k_] = v_
         bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores(); load_hardsub(conn); profile = series_language_profile(items); rt_profile = season_runtime_profile(items); started = time.time(); out = []
+        said_ = set()   # QA r7 L9: (file id, check) - the parts of one Sportarr event (pt1, pt2) share one row title, so findings are matched to a file by its id
         named = [it for it in items if paths and os.path.normpath(it.get("path") or "") in paths]   # the files the messages named, as the arr lists them now
         targets = named or items
         for it in targets:
@@ -3832,10 +3855,10 @@ def audit_one(app, parent_id, path, reason, job=None):
                 fidh = hashlib.sha1(f"{app}|{it['fid']}|{code}".encode()).hexdigest()[:16]
                 if ignored(rules, code, it["label"], fidh): continue
                 upsert_finding(conn, fidh, app, it["fid"], code, sev, it["label"], it["path"], detail, started)
-                out.append((sev, code, it["label"], detail))
+                out.append((sev, code, it["label"], detail)); said_.add((it["fid"], code))
         flush_hardsub(conn)
         for it in targets:   # an import re-check also clears this file's earlier findings that are gone now (a replaced or re-tagged file), instead of leaving them until the night
-            still = {c for _, c, l, _ in out if l == it["label"]}
+            still = {c for f_, c in said_ if f_ == it["fid"]}
             for old_id, old_code, old_path in conn.execute("SELECT id, check_code, path FROM finding WHERE resolved_at IS NULL AND app=? AND fid=?", (app, it["fid"])).fetchall():
                 if old_code not in still and sweep_may_close("import", old_code, old_path, it.get("path")): resolve_finding(conn, old_id, "cleared by the import re-check")
         conn.commit(); label = targets[0]["label"] if targets else str(parent_id)
@@ -3847,13 +3870,13 @@ def audit_one(app, parent_id, path, reason, job=None):
         log(f"import hook: {label} -> {len(out)} finding(s), {len(bad)} serious")
         mins = int(setting("AUTO_WHISPER_IMPORT_MINUTES") or 0)   # F14: give Bazarr a short head start, then make AI subtitles the same day
         if mins > 0 and gate(setting("AUTO_WHISPER"), "AUTO_WHISPER") == "on" and any(c in ("NO_SUBS", "UND_AUDIO_NO_SUBS") for _, c, _, _ in out):
-            bare = {l for _, c, l, _ in out if c in ("NO_SUBS", "UND_AUDIO_NO_SUBS")}
+            bare = {f_ for f_, c in said_ if c in ("NO_SUBS", "UND_AUDIO_NO_SUBS")}   # QA r7 L9: by file, not by row title
             # #140: each file of a pack that has no subtitles, not only the first one listed. Only files a message named: when none of them is listed
             # (the arr still renaming) the check falls back to every file of the title, and a follow-up for each would queue AI subtitles for the whole show.
             # QA r5 L4: a message that named no file makes the check one of the whole title (paths None). The first file listed is not the imported one,
             # so it gets no follow-up; the files the title's other messages named still do.
             asked = paths or {os.path.normpath(p_) for p_ in (job or {}).get("paths") or [] if p_}
-            later = [it for it in items if os.path.normpath(it.get("path") or "") in asked and it["label"] in bare] if job is not None else targets[:1]
+            later = [it for it in items if os.path.normpath(it.get("path") or "") in asked and it["fid"] in bare] if job is not None else targets[:1]
             for it0 in later:
                 t_ = threading.Timer(mins * 60, whisper_followup, (app, it0["fid"], it0["path"], it0["label"], mins, time.time())); t_.daemon = True; t_.start()
             if later: log(f"import hook: {label} has no subtitles - AI subtitles in {mins} min unless Bazarr finds some")

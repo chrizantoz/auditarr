@@ -6,6 +6,10 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 KEY = "test"
+MEDIA_MANAGEMENT = {"id": 1, "autoUnmonitorPreviouslyDownloadedEpisodes": False, "recycleBin": "/data/media/.recycle", "recycleBinCleanupDays": 7, "downloadPropersAndRepacks": "preferAndUpgrade",
+                    "createEmptySeriesFolders": False, "deleteEmptyFolders": False, "fileDate": "none", "rescanAfterRefresh": "always", "setPermissionsLinux": False, "chmodFolder": "755",
+                    "chownGroup": "", "episodeTitleRequired": "always", "skipFreeSpaceCheckWhenImporting": False, "minimumFreeSpaceWhenImporting": 100, "copyUsingHardlinks": True,
+                    "useScriptImport": False, "scriptImportPath": "", "importExtraFiles": False, "extraFileExtensions": "srt", "enableMediaInfo": True}   # loss guard: the fields Sonarr's own answer has
 SHAPES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shapes")
 def shape(name, default=None):
     """A recorded, sanitised answer of the real service (tests/shapes/<service>/<name>.json, made by scripts/record_shapes.py), or `default` when none is recorded."""
@@ -209,7 +213,11 @@ class Handler(BaseHTTPRequestHandler):
                 for r in recs: r.pop("episode", None)
             return self._send(200, {"page": 1, "pageSize": 1000, "totalRecords": len(recs), "records": recs})
         if p == "health": return self._send(200, (W.get("health") or {}).get(app, []))
-        if p.startswith("history"): return self._send(200, [] if "since" in p else {"records": []})
+        if p == "history/since":   # loss guard: W["history"] = {app: [records shaped like the recorded history/since answer]}, only those on or after ?date=
+            cut = (q.get("date") or [""])[0]; return self._send(200, [r for r in (W.get("history") or {}).get(app, []) if str(r.get("date") or "") >= cut])
+        if p.startswith("history"): return self._send(200, {"records": []})
+        if p == "config/mediamanagement":   # loss guard: W["mediamanagement"] = {app: answer, or None for a build without it}; by default the recycling bin is set
+            mm = (W.get("mediamanagement") or {}).get(app, MEDIA_MANAGEMENT); return self._send(404, {}) if mm is None else self._send(200, mm)
         if p.startswith("blocklist"): return self._send(200, {"records": []})
         if p in ("series/editor", "movie/editor"): return self._send(202, body)
         if app == "radarr":

@@ -2,6 +2,11 @@
 
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
+## v0.16.0 — unreleased
+- New: **Many files gone at once.** When one audit finds more than `NIGHT_LOSS_FILES` files (50 by default, 0 = off, a whole number on the Settings tab) gone from one show or movie since the audit before, Today says so first thing, and so does the morning message: the title, how many of its files went, and what the app's History shows (the app no longer lists the title, the app deleted the files, it found them missing from disk, or nothing). Files Auditarr's own archive or re-download moved do not count, and a night on which the app broke off partway says nothing; the next full answer compares with the last audit that saw the files. It reads only the apps' answers and Auditarr's own state, is never a row in the list and never a push of its own (medium, so the morning message does not turn high). Why: Sonarr once deleted two whole series with their files (576 episodes) in one evening, and nothing said so the next morning.
+- New: **No recycling bin.** Once a day Auditarr asks each connected Sonarr, Radarr, Whisparr and Sportarr whether its recycling bin is set. Where it is not, a low Today line says that deleting there removes files for good and where to set it (Settings → Media Management → Recycling Bin). An app without the setting is left out.
+- Tests: `tests/loss_guard.py` is new (whole audits against the fake stack, which now answers the recycling-bin setting and the history of deleted files); the page bot checks both Today lines and the setting; 5 new mutants.
+
 ## v0.15.0 — unreleased
 - Fixed (review of #143): when an imported file was not listed by the arr yet, the import check fell back to every file of the title and queued an AI-subtitle follow-up for each of them that had no subtitles. Follow-ups are now only for the files the import messages named.
 - Fix: a Prowlarr answer that cannot be read no longer closes Prowlarr's rows. It counts as a failed look, like a Prowlarr that is down: the open "Indexer not working" rows stay, and Prowlarr shows as not reachable until the next good answer.

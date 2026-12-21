@@ -40,6 +40,9 @@ Checks (code -> meaning):
                                   -> 'Take off the queue' (arr queue only: removeFromClient=false, blocklist=false; the download stays in the client)
   INDEXER_DOWN      F16: the arr's own health warning that indexers keep failing or none can search
 
+Today-page notices (never rows): NIGHT_LOSS: more than NIGHT_LOSS_FILES files gone from one title between two audits, with what the
+app's History says; RECYCLE_BIN: an app whose recycling bin is not set, asked at most once a day.
+
 v2.3 additions: Plex folder refresh after every action, Plex-vs-arr reconciliation, tracked re-grabs (verify the replacement,
 auto-restore the original after REGRAB_WAIT_DAYS), Bazarr subtitle search button, UI-saved settings (kv), run history, /health 503 when stale.
 """
@@ -365,6 +368,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "PLEX_REFRESH": ("onoff", "on", "tell Plex to rescan the folder after every file action"), "PLEX_CHECK": ("onoff", "on", "flag arr files that Plex has not indexed (PLEX_MISSING)"),
  "PLEX_MIN_AGE_HOURS": ("num", "12", "ignore files newer than this for PLEX_MISSING"),
  "MISSING_MIN_DAYS": ("int", "3", "flag monitored episodes/movies released at least this many days ago that still have no file (0 = off)"),
+ "NIGHT_LOSS_FILES": ("int", "50", "when one audit finds more than this many files gone from one show or movie since the audit before (the title deleted in the app, or emptied), Today names it with the count and what the app's History says. Never a row, never a push of its own (0 = off)"),
  "ORPHAN_SKIP": ("paths", "", "folders the check for unknown files leaves alone, as full paths the way Auditarr sees them (comma list, e.g. /data/media/tv/Anime): files below them never become an Unknown file or Duplicate file row and the walk does not go into them; every other folder is still checked. A comma inside a folder name is fine (a new folder starts only where ',/' follows)"),
  "STUCK_DOWNLOAD_DAYS": ("num", "3", "F16: a download still not finished this many days after it was grabbed becomes a finding with a 'Take off the queue' button (0 = off)"),
  "STUCK_IMPORT_HOURS": ("num", "24", "F16: a finished download the app could not bring into the library, or one the download client reports as failed, becomes a finding this many hours after it was grabbed (0 = off)"),
@@ -543,7 +547,7 @@ CHECK_NAMES = {"WRONG_LANGUAGE": "Wrong language", "DUB_NOT_WANTED": "Not the la
  "DUPLICATE_VIDEO": "Duplicate file", "ORPHAN_FILE": "Unknown file", "BAD_DURATION_HEADER": "Wrong time bar", "AUDIO_OFFSET": "Audio starts late", "SUBS_OUT_OF_SYNC": "Subtitles out of sync", "JOBFAIL": "A job failed", "PLEX_MISSING": "Not in Plex",
  "RES_MISLABELED": "Lower resolution than labelled", "HI10P": "10-bit video (some players transcode)", "AV1": "AV1 video (some players transcode)", "INTERLACED": "Interlaced video", "MP4_IN_MKV": "File type does not match its name", "CONTAINER_MISNAMED": "File name hides its real type",
  "TRUEHD_ONLY": "Lossless-only audio", "DV_PROFILE5": "Dolby Vision without fallback", "DV_PROFILE7": "Dolby Vision dual layer", "SPACE": "Space to free", "GAVEUP": "The night gave up on a fix", "UNFOUND": "Nothing found for weeks",
- "TRASH": "Trash purges soon", "SELFTEST": "Self-test failing", "HEALTH": "Audit not running",
+ "TRASH": "Trash purges soon", "SELFTEST": "Self-test failing", "HEALTH": "Audit not running", "NIGHT_LOSS": "Many files gone at once", "RECYCLE_BIN": "No recycling bin",
  "DOWNLOAD_STUCK": "Download stuck", "IMPORT_STUCK": "Download not imported", "INDEXER_DOWN": "Indexer not working"}
 SEV_NAMES = {"critical": "Won't play", "high": "Wrong", "medium": "Waiting", "low": "FYI"}
 # F4: what common players can direct-play. True = plays as-is, False = Plex has to transcode (or it fails). Edit freely; this is a best-effort table.
@@ -1048,7 +1052,7 @@ ARR_FOLDERS = {}  # series/movie folder an arr lists -> (app, title), files or n
 def search_evidence(base, key, now, app=""):
     """What the arr has actually done about its missing items: queue, grabs / failed downloads in the last 30 days, blocklist. 3 calls per app.
     An app that answers one of these with something that is not JSON does not have that endpoint: skipped, said once in one line (#60)."""
-    ev = {"queue": {}, "grab": {}, "fail": {}, "block": {}, "cmd": {}, "records": None, "health": None}; absent = []   # records/health stay None when the app could not be asked (F16: its rows are then kept open, not closed)
+    ev = {"queue": {}, "grab": {}, "fail": {}, "block": {}, "cmd": {}, "deleted": {}, "records": None, "health": None}; absent = []   # records/health stay None when the app could not be asked (F16: its rows are then kept open, not closed)
     real = globals()["api"]
     def api(b_, k_, path):
         try: return real(b_, k_, path)
@@ -1074,6 +1078,8 @@ def search_evidence(base, key, now, app=""):
         since = (now - datetime.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
         for r in api(base, key, f"history/since?date={since}") or []:
             k = r.get("episodeId") or r.get("movieId"); d = (r.get("date") or "")[:10]
+            if r.get("eventType") in LOSS_EVENTS and (r.get("seriesId") or r.get("movieId")):   # loss guard: which title's files the app itself deleted, when, and why
+                ev["deleted"].setdefault(r.get("seriesId") or r.get("movieId"), []).append((_when(r.get("date")) or 0, str((r.get("data") or {}).get("reason") or "")))
             if not k: continue
             if r.get("eventType") == "grabbed": ev["grab"][k] = max(ev["grab"].get(k, ""), d)
             elif r.get("eventType") == "downloadFailed": ev["fail"][k] = max(ev["fail"].get(k, ""), d)
@@ -1640,6 +1646,103 @@ def file_gone_rows(gone, missing, nights=None):
                 rows.append((app, file_gone_fid(app, folder, night), "low" if queued else "medium", f"{title} - {os.path.basename(folder)}", folder,
                              f"{len(grp_)} files gone from this folder since {when(seen)} ({', '.join(names[:8])}{f' and {len(names) - 8} more' if len(names) > 8 else ''}), none now: {folder} | {status} - {tail}"))
     return rows, covered
+# ---------- loss guard: what the apps delete themselves ----------
+# 2026-12: Sonarr deleted two whole series with their files (576 episodes) in one evening; its recycling bin was off, so they were gone for good,
+# and nothing said so the next morning. Two Today notices, read only from the apps' own answers and Auditarr's own state (no other database, no
+# new look at the media folders): never a row in the finding table, never a push of their own (the morning message carries them, below high).
+LOSS_EVENTS = {"episodeFileDeleted", "movieFileDeleted"}   # history events of a file the app deleted; data.reason says why (Manual, MissingFromDisk, Upgrade, ...)
+LOSS_KEEP_DAYS = 14   # how long a noted loss stays in Auditarr's state; Today shows the ones since the last morning
+SAY_RECYCLE_TITLE = "{app} keeps no copy of what it deletes"
+SAY_RECYCLE_OFF = "Deleting something in {app} removes its files for good. Set a folder under Settings → Media Management → Recycling Bin (Show Advanced), and deleted files wait there first. Auditarr looks again once a day."
+SAY_LOSS_TITLE = "{title} ({app}): {n:,} of its {had:,} files gone since the audit on {when}"
+SAY_LOSS_HOW = {"removed": "{app} no longer lists this title, so it was removed there after that audit.",
+                "deleted": "{app}'s History shows that {app} deleted {k:,} of these files.",
+                "missing": "{app}'s History says {k:,} of these files went missing from disk, so something outside {app} removed them.",
+                "": "{app}'s History does not say what removed them."}
+SAY_LOSS_BIN = {"off": "Its recycling bin is off, so deleted files can only come back from a backup.", "on": "Files {app} deleted wait in its recycling bin for now."}
+def _kv(conn, k, default):
+    """A JSON value Auditarr keeps in its kv table, or `default` when it is missing, unreadable or of another kind."""
+    try: v = json.loads((conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone() or ["null"])[0])
+    except (ValueError, TypeError): return default
+    return v if isinstance(v, type(default)) else default
+def recycle_bin_pass(conn, apps, answered, now=None):
+    """loss guard: is each connected app's recycling bin set (config/mediamanagement -> recycleBin)? One read-only question per app, at most once a
+    day: another audit on the same day reuses that day's answer. -> {app: folder, "" = not set}. An app that could not be asked keeps its last
+    answer; one without the setting (another build) and one no longer connected drop out."""
+    now = now or time.time(); st = _kv(conn, "recycle_bin", {}); day = datetime.date.fromtimestamp(now).isoformat()
+    bins = {a: v for a, v in (st.get("apps") if isinstance(st.get("apps"), dict) else {}).items() if a in apps and isinstance(v, str)}
+    if st.get("day") == day: return bins
+    for app in sorted(set(apps) & set(answered)):
+        try: mm = api(apps[app][0], apps[app][1], "config/mediamanagement")
+        except (urllib.error.HTTPError, ValueError) as e:
+            if isinstance(e, ValueError) or e.code in (404, 405): bins.pop(app, None); log(f"recycling bin: {app} has no such setting - not mentioned"); continue
+            log(f"recycling bin: {app} did not say ({e!r}) - its last answer stays, asked again tomorrow"); continue
+        except Exception as e: log(f"recycling bin: {app} did not answer ({e!r}) - its last answer stays, asked again tomorrow"); continue
+        if isinstance(mm, dict) and "recycleBin" in mm: bins[app] = str(mm.get("recycleBin") or "").strip()
+        else: bins.pop(app, None); log(f"recycling bin: {app} has no such setting - not mentioned")
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('recycle_bin', ?)", (json.dumps(dict(day=day, apps=bins)),)); conn.commit()
+    off = sorted(a for a, v in bins.items() if not v)
+    if off: log(f"recycling bin: not set in {', '.join(off)} - deleting there removes files for good (Today says so)")
+    return bins
+def recycle_bin_notices(conn):
+    """The Today lines for the apps whose recycling bin is not set, from the last daily answer (recycle_bin_pass)."""
+    st = _kv(conn, "recycle_bin", {}); bins = st.get("apps") if isinstance(st.get("apps"), dict) else {}; out = []
+    for app, v in sorted(bins.items()):
+        if not isinstance(v, str) or v.strip(): continue
+        nm = SERVICE_NAMES.get(app, str(app).capitalize()); out.append(dict(kind="recycle", sev="low", check="RECYCLE_BIN", title=SAY_RECYCLE_TITLE.format(app=nm), why=SAY_RECYCLE_OFF.format(app=nm)))
+    return out
+def night_loss_pass(conn, items, answered, started, bins=None):
+    """loss guard: more than NIGHT_LOSS_FILES files gone from ONE series or movie since the audit before. Each audit keeps, for every app that answered
+    in full, how many files each title had (kv loss_snapshot: {app: {"ts", "titles": {id: [name, files, folder]}}}) and the next one compares.
+    A title the app no longer lists was removed there; for one it still lists, the history the audit already reads (search_evidence) says
+    whether the app deleted the files or found them missing from disk. Files Auditarr itself moved to its trash since then (the archive, a
+    re-download) do not count. An app that did not answer in full keeps its old counts, so the next good audit compares with the last one that
+    saw the files. The losses go to kv night_loss for the Today page. -> the losses this audit noted."""
+    snap = _kv(conn, "loss_snapshot", {}); limit = int(setting("NIGHT_LOSS_FILES")); counts = {}; new = []; tlog = None
+    for it in items:
+        if it["app"] in answered: c_ = counts.setdefault(it["app"], {}); c_[it["parent_id"]] = c_.get(it["parent_id"], 0) + 1
+    for app in sorted(answered):
+        prev = snap.get(app) if isinstance(snap.get(app), dict) else {}; was = prev.get("titles") if isinstance(prev.get("titles"), dict) else {}
+        since = float(prev.get("ts") or 0); listed = ARR_TITLES.get(app, {}); cur = counts.get(app, {})
+        for pid, rec in (was.items() if limit else ()):
+            try: name, had, folder, pid_ = str(rec[0]), int(rec[1]), rec[2], int(pid)
+            except (TypeError, ValueError, IndexError, KeyError): continue
+            left = cur.get(pid_, 0)
+            if had - left <= limit: continue
+            if tlog is None: tlog = trash_log()   # Auditarr's own trash log, which file_gone_pass reads on every audit too
+            ours = 0
+            for e in tlog.values():   # what Auditarr itself moved out of this title's folder since that audit
+                try: t_ = datetime.datetime.fromisoformat(e["ts"]).timestamp()
+                except (ValueError, TypeError, KeyError): continue
+                if t_ >= since - 60 and not e.get("main") and folder and under(os.path.normpath(e.get("orig") or ""), os.path.normpath(folder)) and os.path.splitext(e.get("orig") or "")[1].lower() in VIDEO_EXT: ours += 1
+            lost = had - left - ours
+            if lost <= limit: continue
+            dels = [r_ for t_, r_ in ((MISSING_EV.get(app) or {}).get("deleted") or {}).get(pid_, []) if t_ >= since - 60 and r_ != "Upgrade"]
+            by_app = sum(1 for r_ in dels if r_ != "MissingFromDisk"); from_disk = len(dels) - by_app
+            how, k = ("removed", 0) if pid_ not in listed else ("deleted", by_app) if by_app else ("missing", from_disk) if from_disk else ("", 0)
+            name = (listed.get(pid_) or (name,))[0] or name
+            new.append(dict(ts=started, app=app, id=pid_, title=name, files=lost, had=had, left=left, how=how, k=k, since=since, bin="" if not bins or app not in bins else "on" if bins[app] else "off"))
+            log(f"night loss: {name} ({app}) has {lost} file(s) fewer than at the audit on {datetime.datetime.fromtimestamp(since):%Y-%m-%d %H:%M} ({how or 'the history does not say why'}) - Today says so")
+    for app in answered:
+        titles = ARR_TITLES.get(app, {})
+        snap[app] = {"ts": started, "titles": {str(pid): [(titles.get(pid) or ("",))[0] or "?", n, (titles.get(pid) or ("", None))[1]] for pid, n in counts.get(app, {}).items()}}
+    kept = [x for x in _kv(conn, "night_loss", []) if isinstance(x, dict) and isinstance(x.get("ts"), (int, float)) and x["ts"] > started - LOSS_KEEP_DAYS * 86400]
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('night_loss', ?)", (json.dumps(kept + new),))
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (json.dumps(snap),)); conn.commit()
+    return new
+def night_loss_notices(conn, since):
+    """The Today lines for the losses audits noted since `since` (night_loss_pass), the biggest first."""
+    out = []
+    for x in _kv(conn, "night_loss", []):
+        try:
+            if not isinstance(x, dict) or not isinstance(x.get("ts"), (int, float)) or x["ts"] < since: continue
+            nm = SERVICE_NAMES.get(x.get("app"), str(x.get("app") or "").capitalize()); how = x.get("how") if x.get("how") in SAY_LOSS_HOW else ""
+            why = SAY_LOSS_HOW[how].format(app=nm, k=int(x.get("k") or 0))
+            if how != "missing" and x.get("bin") in SAY_LOSS_BIN: why += " " + SAY_LOSS_BIN[x["bin"]].format(app=nm)
+            out.append(dict(kind="loss", sev="medium", check="NIGHT_LOSS", title=SAY_LOSS_TITLE.format(title=x.get("title") or "?", app=nm, n=int(x["files"]), had=int(x["had"]),
+                                                                                                     when=datetime.datetime.fromtimestamp(float(x.get("since") or 0)).strftime("%Y-%m-%d %H:%M")), why=why, files=int(x["files"])))
+        except (TypeError, ValueError, KeyError, OverflowError, OSError): continue   # a damaged entry is skipped, never the Today page
+    return sorted(out, key=lambda n: (-n["files"], n["title"]))
 def external_subs(path):
     d, base = os.path.split(path); stem = os.path.splitext(base)[0].lower(); out = set()
     try: names = os.listdir(d)
@@ -2937,6 +3040,8 @@ def run_once():
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone_),)); conn.commit()   # M5: with each title's name, as file_gone_titles left it   # #139: a file that was here on the last run is its own kind, not "may not exist on your indexers"
     for app_, fid_, sev_, label_, path_, detail_ in gone_rows: upsert(app_, fid_, "FILE_GONE", sev_, label_, path_, detail_)
     if gone_rows: log(f"file gone: {len(gone_ids)} title(s) had a file on the last run and have none now ({len(gone_rows)} row(s))")
+    try: night_loss_pass(conn, items, set(roots) & set(apps), started, recycle_bin_pass(conn, apps, set(roots) & set(apps)))   # loss guard: Today notices, never rows
+    except Exception as e: note_error("loss guard failed:", repr(e))
     for mi_ in MISSING:
         if mi_["app"] in SKIP_MISSING_APPS or (mi_["app"], mi_["id"]) in gone_ids: continue
         code = "MISSING_SCENE" if mi_["app"] == "whisparr" else "MISSING_EPISODE" if mi_["kind"] == "series" else "MISSING_MOVIE"
@@ -3176,7 +3281,7 @@ ROW_MAKER = {**{c: "check" for c in ("AUDIO_OFFSET", "BAD_DURATION_HEADER", "COR
                                      "UND_AUDIO_NO_SUBS", "WRONG_LANGUAGE", "ZERO_SIZE", "MP4_IN_MKV", "CONTAINER_MISNAMED", "HI10P", "AV1", "DV_PROFILE5", "DV_PROFILE7")},
              **{c: "audit" for c in ("PLEX_MISSING", "FILE_GONE", "MISSING_EPISODE", "MISSING_MOVIE", "MISSING_SCENE", "ORPHAN_FILE", "DUPLICATE_VIDEO", "DOWNLOAD_STUCK", "IMPORT_STUCK", "INDEXER_DOWN")},
              **{c: "job" for c in JOB_MADE}}
-TODAY_ONLY = {"HEALTH", "JOBFAIL", "SELFTEST", "SPACE", "TRASH", "UNFOUND", "GAVEUP"}   # notices on the Today page, never rows in the finding table
+TODAY_ONLY = {"HEALTH", "JOBFAIL", "SELFTEST", "SPACE", "TRASH", "UNFOUND", "GAVEUP", "NIGHT_LOSS", "RECYCLE_BIN"}   # notices on the Today page, never rows in the finding table
 SWEEPS = {"check": {"audit", "import", "gone"}, "audit": {"audit", "gone"}}
 def sweep_may_close(sweep, code, f_path=None, cur_path=None):
     """May the blanket clean-up `sweep` ('audit' | 'import' | 'gone') close an open row of kind `code`? An unknown kind is never closed by a sweep."""
@@ -5628,7 +5733,7 @@ def today_summary(conn, since=None):
     for (st_,) in conn.execute("SELECT status FROM regrab WHERE checked_at>=?", (since,)): outcomes[st_] = outcomes.get(st_, 0) + 1
     err_rows = [a for a in raw if str(a[2]).startswith("ERROR")][-5:]
     errors = [f"{k}: {l[:40]} - {str(r)[:80]}" for k, m, r, l, ts_ in err_rows]; error_at = [datetime.datetime.fromtimestamp(ts_).strftime("%a %H:%M") for *_, ts_ in err_rows]
-    needs = []; up = upcoming_set(conn); seen_ids = set()
+    needs = night_loss_notices(conn, since); up = upcoming_set(conn); seen_ids = set()   # loss guard: many files gone from one title between two audits comes first, so the morning message always shows it
     if up:   # F2: what someone is about to watch comes first, down to medium
         for sev, code, label, detail, fid, app_, afid_ in conn.execute("SELECT severity, check_code, label, detail, id, app, fid FROM finding WHERE resolved_at IS NULL AND severity IN ('medium','high','critical') AND detail NOT LIKE '[working:%' ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END LIMIT 400"):
             if (app_, afid_) in up and len([n for n in needs if n.get("upcoming")]) < 8: needs.append(dict(kind="finding", sev=sev, check=code, name=check_name(code), title=label, why="Up next in Plex. " + plain_sentence(code, sev, label, detail), id=fid, upcoming=True)); seen_ids.add(fid)
@@ -5646,6 +5751,7 @@ def today_summary(conn, since=None):
     if gu:
         ex = "; ".join(f"{os.path.basename(p_)[:60]} ({FIX_WORDS.get(k_, k_)}: {(e_ or '').strip()[:80]})" for k_, p_, t_, e_ in gu[:3])
         needs.append(dict(kind="gaveup", sev="low", check="GAVEUP", title=f"{len(gu)} file(s): the night gave up after {GIVE_UP_AFTER} failed tries", why=f"{ex}{' …' if len(gu) > 3 else ''}. It tries again by itself once the file changes; Actions has each error"))
+    needs += recycle_bin_notices(conn)   # loss guard: deleting in that app removes files for good
     t_soon = [t for t in trash_list() if t["purge_on"] <= (datetime.date.today() + datetime.timedelta(days=1)).isoformat()]
     if t_soon: needs.append(dict(kind="trash", sev="low", check="TRASH", title=f"{len(t_soon)} file(s) purge within 24 h ({sum(t['size'] for t in t_soon)/1e9:.1f} GB)", why="restore anything you still want from the Trash tab"))
     ts_ = tests_status()

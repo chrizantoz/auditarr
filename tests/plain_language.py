@@ -182,5 +182,23 @@ if me: lint("tour nothing-listed sentence", me.group(1), max_words=22)
 for b in re.findall(r'<button class="tb[^"]*" id="tour-[a-z]+">([^<]+)</button>', ui): lint(f"tour button '{b}'", b + ".", max_words=5)
 check("tour: Skip, Back, Next and Show the tour again are on the page", set(re.findall(r'<button class="tb[^"]*" id="(tour-[a-z]+)">', ui)) == {"tour-skip", "tour-back", "tour-next", "tour-again"})
 
+# loss guard: the two Today notices about what the apps delete themselves, pinned word for word with sample values filled in, and linted
+LOSS_GOLDEN = [
+ ("recycling bin off: title", audit.SAY_RECYCLE_TITLE.format(app="Sonarr"), "Sonarr keeps no copy of what it deletes"),
+ ("recycling bin off", audit.SAY_RECYCLE_OFF.format(app="Radarr"), "Deleting something in Radarr removes its files for good. Set a folder under Settings → Media Management → Recycling Bin (Show Advanced), and deleted files wait there first. Auditarr looks again once a day."),
+ ("many files gone: title", audit.SAY_LOSS_TITLE.format(title="Harbour Lights", app="Sonarr", n=576, had=576, when="2026-12-20 05:00"), "Harbour Lights (Sonarr): 576 of its 576 files gone since the audit on 2026-12-20 05:00"),
+ ("many files gone: removed in the app", audit.SAY_LOSS_HOW["removed"].format(app="Sonarr", k=0), "Sonarr no longer lists this title, so it was removed there after that audit."),
+ ("many files gone: the app deleted them", audit.SAY_LOSS_HOW["deleted"].format(app="Sonarr", k=1200), "Sonarr's History shows that Sonarr deleted 1,200 of these files."),
+ ("many files gone: missing from disk", audit.SAY_LOSS_HOW["missing"].format(app="Radarr", k=60), "Radarr's History says 60 of these files went missing from disk, so something outside Radarr removed them."),
+ ("many files gone: the History does not say", audit.SAY_LOSS_HOW[""].format(app="Sonarr", k=0), "Sonarr's History does not say what removed them."),
+ ("many files gone: recycling bin off", audit.SAY_LOSS_BIN["off"].format(app="Sonarr"), "Its recycling bin is off, so deleted files can only come back from a backup."),
+ ("many files gone: recycling bin set", audit.SAY_LOSS_BIN["on"].format(app="Sonarr"), "Files Sonarr deleted wait in its recycling bin for now."),
+]
+for where, got, want in LOSS_GOLDEN:
+    check(f"golden {where}", got == want, f"got: {got}"); lint(where, got if got.endswith(".") else got + ".")
+for how in ("removed", "deleted", ""):   # the longest line Today can show: what happened, then where deleted files are
+    for b in ("off", "on"): lint(f"many files gone: {how or 'unknown'} + bin {b}", audit.SAY_LOSS_HOW[how].format(app="Whisparr", k=99999) + " " + audit.SAY_LOSS_BIN[b].format(app="Whisparr"))
+for code in ("NIGHT_LOSS", "RECYCLE_BIN"): lint(f"name {code}", audit.CHECK_NAMES[code] + ".", max_words=8)
+
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

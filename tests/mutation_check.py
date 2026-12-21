@@ -88,6 +88,11 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("Re-time is retired by the video file, so another subtitle file with the same lateness stays 'tried' (QA r4 L6)", "    if m: return m.group(1)   # L6: the subtitle file", "    if False: return m.group(1)   # L6: the subtitle file", "fix_tries.py"),
     ("a re-download whose app did not answer gets its original put back all the same (QA r4 L11)", "and cur is None and app not in NOFILE:   # QA r4 L11", "and False:   # QA r4 L11", "regressions.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
+    ("an app that broke off partway counts as 'every title emptied' (loss guard)", "night_loss_pass(conn, items, set(roots) & set(apps), started,", "night_loss_pass(conn, items, set(apps), started,", "loss_guard.py"),
+    ("files Auditarr's own archive moved count as a loss (loss guard)", "            lost = had - left - ours\n", "            lost = had - left\n", "loss_guard.py"),
+    ("an upgrade in the History counts as the app deleting files (loss guard)", 'if t_ >= since - 60 and r_ != "Upgrade"]', "if t_ >= since - 60]", "loss_guard.py"),
+    ("the recycling bin is asked on every audit, not once a day (loss guard)", '    if st.get("day") == day: return bins\n', "    pass\n", "loss_guard.py"),
+    ("the many-files-gone line is high and raises the morning message to high (loss guard)", 'out.append(dict(kind="loss", sev="medium", check="NIGHT_LOSS"', 'out.append(dict(kind="loss", sev="high", check="NIGHT_LOSS"', "loss_guard.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

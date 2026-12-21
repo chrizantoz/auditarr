@@ -73,7 +73,7 @@ ROWS = [
     ("about", " is missing from the container",                      "shutil.which(tool)",                             {"tool_missing"}),
 ]
 STATUS_KINDS = {"tests", "health"}   # Today lines that speak about the state of the app itself: each needs a row above
-ITEM_KINDS = {"finding", "regrab", "unfound", "gaveup", "trash", "job", "space"}   # Today lines that list things from the library or the job list; their text is the item
+ITEM_KINDS = {"finding", "regrab", "unfound", "gaveup", "trash", "job", "space", "loss", "recycle"}   # Today lines that list things from the library, the job list or an app's own setting; their text is the item
 # the page's own all-clear sentences: (page, sentence, the condition in ui.html it must be the empty branch of, the worlds it speaks about)
 ALL_CLEAR = [
     ("today", "Nothing. Everything serious is handled, no re-download is about to roll back, nothing purges today, the self-tests pass.", "needs.length?",
@@ -114,7 +114,7 @@ def units(fn, lst, key):
             if isinstance(a, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in a.targets):
                 out += [(a.lineno, kind, [s]) for s in strs(a.value)]
     return out
-today_units = units(fns["today_summary"], "needs", "title"); about_units = units(fns["about_info"], "msgs", "text")
+today_units = units(fns["today_summary"], "needs", "title") + units(fns["night_loss_notices"], "out", "title") + units(fns["recycle_bin_notices"], "out", "title"); about_units = units(fns["about_info"], "msgs", "text")   # loss guard: two Today kinds are made by helpers
 unclassified = sorted({f"line {ln}: kind={k!r}" for ln, k, _ in today_units if k not in STATUS_KINDS | ITEM_KINDS})
 check("every kind of Today line is listed as a status kind or an item kind", not unclassified, unclassified)
 src = dict(today=[(ln, fr) for ln, k, fr in today_units if k in STATUS_KINDS], about=[(ln, fr) for ln, _, fr in about_units])

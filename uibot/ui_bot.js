@@ -256,14 +256,14 @@ async function edgeChecks(S) {
 }
 // U11 the guided first visit. Every other check in this file runs on a page that has seen the tour already (the storage line above); this persona opens fresh pages of its own:
 // a first open, the walk through the steps pointing at real elements, Skip on every step, never again on the next load, Show the tour again, Escape, and the cases where it must stay away.
-async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false, slow = 0, full = false, setup = null } = {}) {   // slow: the state answers that late; full: about/hooks/setup answered from the fixtures too
+async function openPage({ state = data.state, settings = data.settings, seen = null, storage = true, hash = "", demo = false, slow = 0, full = false, setup = null } = {}) {   // slow: the state answers that late; full: about/hooks/setup answered from the fixtures too; settings: a world's own Settings answer
   const errs = [], sent = []; const vc2 = new VirtualConsole(); vc2.on("jsdomError", e => errs.push(String(e.message || e))); vc2.on("error", m => errs.push(String(m)));
   const dm = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true, url: "http://auditarr.test/" + hash, virtualConsole: vc2, beforeParse(pw) {
     pw.fetch = async (url, opts) => {
       const u = String(url); const body = (t) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(t), text: async () => t });
       if (opts && opts.method === "POST") { sent.push({ url: u, body: opts.body }); return body(u.includes("api/tryone") ? JSON.stringify({ ok: true, title: "Harbour Lights", files: 18 }) : "{}"); }
       if (setup && u.includes("api/setup")) return body(JSON.stringify(setup));   // a world that brings its own Setup answer
-      if (u.includes("api/state")) { if (slow) await sleep(slow); return body(state); } if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
+      if (u.includes("api/state")) { if (slow) await sleep(slow); return body(state); } if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(settings); if (u.includes("api/trash")) return body(data.trash);
       for (const n of full ? ["about", "hooks", "setup"] : []) if (u.includes("api/" + n)) return body(fixture(n));
       if (u.includes("api/setup")) return body(JSON.stringify({ services: [], first_run_done: true, runs: 1, complete: true, roots: [] }));
       return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
@@ -277,6 +277,28 @@ async function openPage({ state = data.state, seen = null, storage = true, hash 
   await sleep(250);
   return { w: pw, d: pd, q: sel => pd.querySelector(sel), errs, sent, on: () => !!pd.querySelector("#tour"), step: () => (pd.querySelector("#tour") || { dataset: {} }).dataset.step || "", n: () => (pd.querySelector("#tour-n") || {}).textContent || "",
     press: async sel => { pd.querySelector(sel).click(); await sleep(40); }, stored: () => { try { return pw.localStorage.getItem("auditarr.tour"); } catch (e) { return null; } }, close: () => pw.close() };
+}
+async function lossGuardPersona() {   // loss guard: the two Today notices about what the apps delete themselves, and the setting that sizes one of them
+  const loss = { kind: "loss", sev: "medium", check: "NIGHT_LOSS", files: 576, title: "Harbour Lights (Sonarr): 576 of its 576 files gone since the audit on 2026-12-20 05:00",
+                 why: "Sonarr no longer lists this title, so it was removed there after that audit. Its recycling bin is off, so deleted files can only come back from a backup." };
+  const bin = { kind: "recycle", sev: "low", check: "RECYCLE_BIN", title: "Sonarr keeps no copy of what it deletes",
+                why: "Deleting something in Sonarr removes its files for good. Set a folder under Settings → Media Management → Recycling Bin (Show Advanced), and deleted files wait there first. Auditarr looks again once a day." };
+  const o = JSON.parse(data.state); o.today = Object.assign({}, o.today || {}, { needs: [loss].concat((o.today && o.today.needs) || [], [bin]) });
+  o.names = Object.assign({}, o.names || {}, { NIGHT_LOSS: "Many files gone at once", RECYCLE_BIN: "No recycling bin" });
+  const set = JSON.parse(data.settings);   // the fixture may come from a copy older than the setting: the item as the server lists it
+  if (!set.items.some(i => i.name === "NIGHT_LOSS_FILES")) set.items.push({ name: "NIGHT_LOSS_FILES", kind: "int", default: "50", env: null, saved: null, value: "50", source: "default", help: "when one audit finds more than this many files gone from one show or movie since the audit before, Today names it (0 = off)" });
+  const p = await openPage({ state: JSON.stringify(o), settings: JSON.stringify(set) }); const txt = sel => (p.q(sel) || { textContent: "" }).textContent;
+  const items = [...p.d.querySelectorAll("#today-body li")].filter(l => l.querySelector(".chip")), li = items.find(l => /Harbour Lights/.test(l.textContent)), lb = items.find(l => /keeps no copy/.test(l.textContent));
+  check("loss guard: Today lists 'Many files gone at once' first under Needs you, with the title, how many files went and what Sonarr's History says", !!li && items[0] === li && /^Waiting Many files gone at once Harbour Lights \(Sonarr\): 576 of its 576 files gone since the audit on 2026-12-20 05:00/.test(li.textContent.trim()) && /no longer lists this title/.test(li.textContent) && /only come back from a backup/.test(li.textContent), items.map(l => l.textContent.slice(0, 90)).join(" | "));
+  check("loss guard: the recycling-bin line is FYI, names the app and says where to set it", !!lb && /^FYI No recycling bin Sonarr keeps no copy of what it deletes/.test(lb.textContent.trim()) && /removes its files for good/.test(lb.textContent) && /Settings → Media Management → Recycling Bin/.test(lb.textContent), lb ? lb.textContent.slice(0, 200) : "no line");
+  check("loss guard: neither line has a button (the fix is in the app itself), and both count in the summary", !!li && !!lb && !li.querySelector("button") && !lb.querySelector("button") && new RegExp("^" + items.length + " need you").test(txt("#today-sum")), txt("#today-sum").slice(0, 80));
+  await p.press("nav button[data-tab=settings]"); await sleep(150);
+  const inp = p.q("#settings [data-set=NIGHT_LOSS_FILES]"), tr = inp && inp.closest("tr"), grp = tr && tr.closest("details");
+  check("loss guard: Settings shows NIGHT_LOSS_FILES in the simple view under 'What counts as a problem', with a plain label and its value", !!inp && inp.value === "50" && !tr.classList.contains("adv-only") && /What counts as a problem/.test(grp.querySelector("summary").textContent) && /more than this many files go from one show or movie between two audits \(0 = never\)/.test(tr.cells[0].textContent), tr ? tr.textContent.slice(0, 200) : "no control");
+  if (inp) { inp.value = "200"; await p.press("#save-settings"); await sleep(100); }
+  const sent = p.sent.find(x => x.url.includes("api/settings")); let sb = null; try { sb = JSON.parse(sent.body); } catch (e) {}
+  check("loss guard: Save posts the new number, and nothing else", !!sb && sb.set && sb.set.NIGHT_LOSS_FILES === "200" && Object.keys(sb.set).length === 1, JSON.stringify(sb).slice(0, 200));
+  check("loss guard: no JavaScript error on the way", p.errs.length === 0, p.errs.slice(0, 2).join(" | ")); p.close();
 }
 async function tryOnePersona() {   // #19: one show before the whole library, and progress in words on the first page
   const world = f => { const o = JSON.parse(data.state); f(o); return JSON.stringify(o); };
@@ -368,6 +390,7 @@ async function tourPersona() {
   await sleep(400);
   await tourPersona();
   if (!EDGE) await tryOnePersona();
+  if (!EDGE) await lossGuardPersona();
   const S = JSON.parse(data.state), F = S.findings;
   const FL = F.filter(f => !(f.busy || /^\[working: .+? \d\d:\d\d\]/.test(f.detail || "")));   // rows in the list: being-fixed rows sit in their own box (2026-11-13: 8 AI-subtitle redos running made the live check fail)
   if (EDGE && !["tidy", "livebusy", "agreed"].includes(EDGE)) return edgeChecks(S);   // tidy = a clean library, livebusy = every row of some kinds being fixed (seen live 2026-11-13), agreed = a re-grab hidden because two releases agree (seen live 2026-11-24): all must pass the full suite

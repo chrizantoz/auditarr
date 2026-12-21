@@ -311,9 +311,84 @@ check("M3: six movies Radarr emptied itself: one line for Radarr, with what its 
       and [n["why"] for n in r26] == ["Among them: Granite Bay (2002), Hollow Pine (2004) and Ivory Reef (2006). Radarr's History shows that Radarr deleted 6 of these files. Its recycling bin is off, so deleted files can only come back from a backup."],
       [(n["title"], n["why"]) for n in r26])
 
+# ---- QA r8: what a real library does between two audits. The walk of the root folders is on from here.
+def noted(after): return sorted((x["title"], x["files"], x["how"]) for x in kv("night_loss", []) if x.get("ts", 0) > after and x.get("kind") == "title")
+def trash_at(name, days):   # Auditarr's own trash log, as if the move was made `days` into the audit clock (the log is written on the real clock)
+    lines_ = open(log_, encoding="utf-8").readlines(); at = (datetime.datetime.now() + datetime.timedelta(days=days)).isoformat(timespec="seconds")
+    open(log_, "w", encoding="utf-8").write("".join((at + ln[ln.index("\t"):]) if name in ln else ln for ln in lines_))
+audit.ORPHAN_SCAN = True
+alder = show(16, "Alder Bank", 2010, 24)   # M2: 6 unknown files sat in its folder long before; Sonarr deletes 8 episodes
+for i in range(6): stand_in(os.path.join(T, "tv", "Alder Bank (2010)", "Season 01", f"Alder Bank (2010) - S01E{i + 1:02d} [HDTV-720p]-old.mkv"))
+brook = show(17, "Brook Hall", 2011, 24)   # N3: 8 archived while Sonarr has not caught up, 8 others go missing from disk the same evening
+cove = show(18, "Cove Street", 2012, 9)    # N4: retitled and moved to another root folder on the same evening
+t28, _ = night(28); night28 = stamp(); s28 = kv("loss_snapshot", {}).get("sonarr", {}).get("titles", {})
+check("QA r8 M2: each title's snapshot keeps how many unknown files the walk found in its folder (Alder Bank: 6, Brook Hall: 0)", s28.get("16", [])[3:4] == [6] and s28.get("17", [])[3:4] == [0], (s28.get("16"), s28.get("17")))
+c = audit.db()
+for e in range(1701, 1709): audit.quarantine(c, brook[e][1], "archive Brook Hall S01 by test", "archive")
+c.commit(); c.close(); trash_at("Brook Hall", 28.6); behind.add(17)
+for e in range(1601, 1609): lose(e, alder); deleted("sonarr", 16, e, "Manual", days_ago=today_ago() - 0.5)
+for e in range(1709, 1717): lose(e, brook); deleted("sonarr", 17, e, "MissingFromDisk", days_ago=today_ago() - 0.5)
+W["files"][:] = [f for f in W["files"] if f["seriesId"] != 17 or f["id"] not in {brook[e][0] for e in range(1709, 1717)}]
+for x in W["series"]:
+    if x["id"] == 18:
+        nf_ = os.path.join(T, "tv2", "Cove Street (2012)"); os.makedirs(os.path.dirname(nf_), exist_ok=True); os.rename(x["path"], nf_); x.update(title="Cove Street (US)", path=nf_)
+        for f in W["files"]:
+            if f["seriesId"] == 18: f["path"] = f["path"].replace(os.path.join(T, "tv", "Cove Street (2012)"), nf_)
+a29 = clock.time() + 86400 - 60; t29, _ = night(29); n29 = noted(a29)
+check("QA r8 M2: Sonarr deleted 8 of Alder Bank's files: said, though 6 unknown files sit in its folder from before (they were there at the audit before too)",
+      ("Alder Bank", 8, "deleted") in n29, n29)
+check("QA r8 N3: Brook Hall lost 8 files from disk the evening 8 others were archived, which Sonarr still lists: the 8 are said, the archive hides nothing",
+      ("Brook Hall", 8, "missing") in n29, n29)
+check("QA r8 N4: Cove Street, retitled 'Cove Street (US)' and moved to another root folder, is found by its folder name: not 'no longer listed'", "Cove Street" not in str(n29), n29)
+check("...and the next snapshot keeps it under its new name and folder", kv("loss_snapshot", {}).get("sonarr", {}).get("titles", {}).get("18", [None])[0] == "Cove Street (US)")
+behind.discard(17); W["files"][:] = [f for f in W["files"] if f["id"] not in {brook[e][0] for e in range(1701, 1709)}]   # Sonarr catches up with the archive
+a295 = clock.time() + 43200 - 60; night(29.5); n295 = noted(a295)
+check("QA r8 N3: Sonarr catches up with the archive: no loss (Auditarr moved those 8)", n295 == [], n295)
+for e in range(1717, 1723): lose(e, brook); deleted("sonarr", 17, e, "Manual", days_ago=today_ago() - 0.25)
+a30 = clock.time() + 43200 - 60; night(30); n30 = noted(a30)
+check("QA r8 N3: Sonarr then deletes 6 more of Brook Hall: said; the archive was taken off once already, not again (was hidden for a day)", n30 == [("Brook Hall", 6, "deleted")], n30)
+for e in range(1609, 1615): lose(e, alder); deleted("sonarr", 16, e, "Manual", days_ago=today_ago() - 0.5)
+c = audit.db(); sn_ = audit._kv(c, "loss_snapshot", {})
+for rec_ in sn_["sonarr"]["titles"].values(): del rec_[3:]   # a snapshot written before r8: no count of unknown files, no archive list
+c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (audit.json.dumps(sn_),)); c.commit(); c.close()
+a31 = clock.time() + 86400 - 60; night(31); n31 = noted(a31)
+check("QA r8 M2: after the update (a snapshot with no count): the 6 unknown files the walk already knew are still not taken for Alder Bank's, so its 6 deleted files are said",
+      n31 == [("Alder Bank", 6, "deleted")], n31)
+drop_show(16, files=False); c = audit.db(); sn_ = audit._kv(c, "loss_snapshot", {})
+for rec_ in sn_["sonarr"]["titles"].values(): del rec_[3:]
+c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (audit.json.dumps(sn_),)); c.commit(); c.close()
+a32 = clock.time() + 86400 - 60; night(32); n32 = noted(a32)
+check("...and a title removed with its files kept is still no loss then (its files are new unknown files)", n32 == [], n32)
+audit.ORPHAN_SCAN = False
+
+# ---- QA r8 N4: a show moved from Sonarr to another app in its own folder is no loss; a moved show is found once, never two by one
+c = audit.db(); keep_ = (dict(audit.ARR_TITLES), audit._kv(c, "loss_snapshot", {})); s_ = clock.time() + 40 * 86400; fold = os.path.join(T, "sports", "Motor Weekly")
+c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (audit.json.dumps({"sonarr": {"ts": s_ - 86400, "titles": {"77": ["Motor Weekly", 9, fold, 0, []]}}}),))
+audit.ARR_TITLES = {"sonarr": {}, "sportarr": {5: ("Motor Weekly", fold)}}
+its = [dict(app="sportarr", parent_id=5, path=os.path.join(fold, f"Motor Weekly - {i}.mkv")) for i in range(9)]
+moved = audit.night_loss_pass(c, its, {"sonarr", "sportarr"}, s_, None, None, None)
+check("QA r8 N4: a show Sonarr no longer lists whose folder Sportarr lists with its files now: not a loss", moved == [], moved)
+c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (audit.json.dumps({"sonarr": {"ts": s_ - 86400, "titles": {"81": ["Pine Hill", 9, "/tv/Pine Hill (2001)", 0, []], "82": ["Pine Hill", 9, "/tv/Pine Hill (2002)", 0, []]}}}),))
+audit.ARR_TITLES = {"sonarr": {90: ("Pine Hill", "/tv2/Pine Hill (2001)"), 91: ("Pine Hill (2002)", "/tv3/Other Name")}}
+its = [dict(app="sonarr", parent_id=90, path=f"/tv2/Pine Hill (2001)/e{i}.mkv") for i in range(9)] + [dict(app="sonarr", parent_id=91, path=f"/tv3/Other Name/e{i}.mkv") for i in range(9)]
+one = audit.night_loss_pass(c, its, {"sonarr"}, s_ + 86400, None, None, None)
+check("...two old titles of one name, one moved under a new id: the folder name finds it; the other is not matched to the same show twice", [(x["title"], x["how"]) for x in one] == [("Pine Hill", "unlisted")], one)
+c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (audit.json.dumps({"sonarr": {"ts": s_, "titles": {"60": ["Reed Isle", 9, "/tv/Reed Isle", 0, []], "61": ["Reed Isle (Anime)", 9, "/anime/Reed Isle", 0, []]}}}),))
+audit.ARR_TITLES = {"sonarr": {70: ("Reed Isle", "/tv/Reed Isle"), 71: ("Reed Isle (Anime)", "/anime/Reed Isle")}}
+its = [dict(app="sonarr", parent_id=p_, path=f"{d_}/e{i}.mkv") for p_, d_ in ((70, "/tv/Reed Isle"), (71, "/anime/Reed Isle")) for i in range(9)]
+two = audit.night_loss_pass(c, its, {"sonarr"}, s_ + 2 * 86400, None, None, None)
+check("...two shows with one folder name in two root folders, both added again under new ids: each is found by its own folder, no loss", two == [], two)
+audit.ARR_TITLES = keep_[0]; c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (audit.json.dumps(keep_[1]),)); c.execute("DELETE FROM kv WHERE k='night_loss'"); c.commit(); c.close()
+
 # ---- an app taken out of Setup leaves no old counts behind; a damaged entry in the state never breaks Today
-c = audit.db(); audit.night_loss_pass(c, [], set(), clock.time(), None, {"sonarr": None}, None); left_ = sorted(audit._kv(c, "loss_snapshot", {})); c.close()
-check("M2: an app no longer in Setup loses its old counts, so adding one again later never compares with them", left_ == ["sonarr"], left_)
+c = audit.db(); now_ = clock.time(); audit.night_loss_pass(c, [], set(), now_, None, {"sonarr": None}, None); first_ = sorted(audit._kv(c, "loss_snapshot", {}))
+audit.night_loss_pass(c, [], set(), now_ + audit.UNSET_GONE_S, None, {"sonarr": None}, None); left_ = sorted(audit._kv(c, "loss_snapshot", {})); c.close()
+check("QA r8 N5: an app missing from Setup on one audit (its key file not readable yet at boot) keeps its counts", first_ == ["radarr", "sonarr"], first_)
+check("M2: an app no longer in Setup on the next day's audit loses its old counts, so adding one again later never compares with them", left_ == ["sonarr"], left_)
+c = audit.db(); c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('recycle_bin_ok', ?)", ('{"radarr": "test"}',)); c.execute("DELETE FROM kv WHERE k='bin_unset_since'")
+d0 = clock.time() + 3 * 86400; audit.recycle_bin_pass(c, {"sonarr": None}, set(), now=d0); ok1 = audit._kv(c, "recycle_bin_ok", {})
+audit.recycle_bin_pass(c, {"sonarr": None}, set(), now=d0 + 86400 - 3); ok2 = audit._kv(c, "recycle_bin_ok", {}); c.close()
+check("QA r8 N5: Radarr missing from Setup on one audit keeps its recycling-bin 'Got it'; still missing on the next day's audit, it is cleared", ok1 == {"radarr": "test"} and ok2 == {}, (ok1, ok2))
 c = audit.db(); c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('night_loss', ?)", ('[{"ts": %f, "app": "sonarr", "title": "X", "files": "many"}, {"ts": %f, "kind": "app", "app": "radarr", "files": 9}, 7, null]' % (clock.time(), clock.time()),)); c.commit()
 try: t8 = audit.today_summary(c); ok8 = not of(t8, "NIGHT_LOSS")
 except Exception as e: ok8 = repr(e)

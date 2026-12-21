@@ -158,6 +158,9 @@ for e_, why_ in ((audit.WhisperDown(TimeoutError("timed out")), "That address di
     finally: audit.subtitle_sync_check = real_ssc
     check(f"a timing check where Whisper was busy past the limit ({type(e_).__name__}): did not answer in time, runs again later, skipped, not on Today (QA r7 L7)",
           last("subsync") == f"Whisper did not answer: {why_} {audit.SAY_WHISPER_LATER}" and res == "skipped" and no_traceback(n0) and not [j for j in audit.failed_jobs(conn) if j["kind"] == "subsync"], (last("subsync"), res))
+res = audit._subsync_job(dict(JOB, actor="test", pressed=True, prio=3))
+check("QA r8 N7: a pressed timing check Whisper did not answer says to press again: nothing runs it again by itself", last("subsync") == "Whisper did not answer: That host name cannot be found. " + audit.SAY_WHISPER_PRESS_AGAIN
+      and "runs again" not in last("subsync") and res == "skipped", last("subsync"))
 LJOB = dict(type="langdetect", finding="nofinding", app="sonarr", fid=11, path=MEDIA, label="Example Show S01E01", actor="nightly")
 save(""); n0 = len(audit.ERRORS)
 res = audit._langdetect_job(dict(LJOB))
@@ -165,6 +168,8 @@ check("spoken-language check, Whisper not set up: the sentence, skipped, no trac
 save("http://whisper-nowhere.invalid:9000"); n0 = len(audit.ERRORS)
 res = audit._langdetect_job(dict(LJOB))
 check("spoken-language check, the address cannot be found: in words, no Python error, no traceback, skipped", last("langdetect") == NOANSWER and res == "skipped" and no_traceback(n0), (last("langdetect"), res, audit.ERRORS[n0:]))
+res = audit._langdetect_job(dict(LJOB, actor="test", pressed=True, prio=3))
+check("QA r8 N7: ...a pressed spoken-language check: the same, press again", last("langdetect").endswith(audit.SAY_WHISPER_PRESS_AGAIN) and res == "skipped", last("langdetect"))
 save(WHISPER); a0 = W["asr"]
 check("an address saved in Settings is the one the checks listen through", audit.detect_audio_language(MEDIA) == ("jpn", "Whisper heard Japanese") and W["asr"] == a0 + 1, W["asr"] - a0)
 save("")
@@ -223,10 +228,32 @@ check("...the jobs list too, with no engine named in the header", eng["down"] an
 audit._WS_MEM["saver"].join(10); audit._WS_MEM.update(loaded=False, urls=[], source="", ts=0.0)   # a restart
 check("...also after a restart: read back from the database", audit.whisper_setup() == (audit.SUBGEN_DEFAULT, "earlier"), audit.whisper_setup())
 check("...a press is not refused as 'not set up'", audit.ui_act(conn, {"id": "w1", "action": "langdetect"}, "test")[0] == 200)
+pressed = conn.execute("SELECT count(*) FROM jobs WHERE status='queued' AND job LIKE '%\"finding\": \"w1\"%'").fetchone()[0]
+audit.SETTINGS["AUTO_AUDIO_LANG"] = "on"; pl = []; audit.do_auto_audiolang(conn, plan=pl)
+check("QA r8 M1: the press queued a spoken-language check, so the night does not queue a second one for that row (nor plan it)", pressed == 1 and pl == [], (pressed, pl))
+conn.execute("UPDATE jobs SET status='skipped' WHERE status='queued'"); conn.commit()   # the press ran (the worker marks it)
 q0 = conn.execute("SELECT count(*) FROM jobs").fetchone()[0]
 n_sync = audit.do_auto_subsync(conn, {}, [ITEM]); n_lang = audit.do_auto_audiolang(conn)
 check("the night still queues its timing and spoken-language checks (the earlier 'Whisper did not answer' and 'not set up' results did not count as checked)",
       n_sync == 1 and n_lang == 1 and conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == q0 + 2, (n_sync, n_lang))
+def waiting(): return sorted((j["type"], j.get("actor")) for j in audit.jobs_waiting(conn, "subsync") + audit.jobs_waiting(conn, "langdetect"))
+for night_ in range(3): more_ = (audit.do_auto_subsync(conn, {}, [ITEM]), audit.do_auto_audiolang(conn))
+check("QA r8 M1: Whisper stays down three more nights: the checks already waiting are not queued again (was 4 more a night, held for ever)",
+      more_ == (0, 0) and conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == q0 + 2 and waiting() == [("langdetect", "nightly"), ("subsync", "nightly")], (more_, waiting()))
+conn.execute("UPDATE jobs SET status='running' WHERE status='queued' AND job LIKE '%\"type\": \"subsync\"%'"); conn.commit()
+check("...nor while one of them is running", audit.do_auto_subsync(conn, {}, [ITEM]) == 0)
+conn.execute("UPDATE jobs SET status='queued' WHERE status='running'"); conn.commit()
+pile = [dict(type="subsync", app="sonarr", fid=12, path=MEDIA, label="Example Show S01E02", actor="nightly")] * 3 + [dict(type="langdetect", finding="w1", app="sonarr", fid=11, path=MEDIA, label="Example Show S01E01", actor="nightly")] * 3 \
+    + [dict(type="subsync", app="sonarr", fid=12, path=MEDIA, label="Example Show S01E02", actor="test", pressed=True, prio=3), dict(type="subsync", app="sonarr", fid=13, path=MEDIA, label="Example Show S01E03", actor="nightly")]
+for j_ in pile: conn.execute("INSERT INTO jobs(ts, job, status) VALUES(?,?,'queued')", (time.time(), json.dumps(j_)))
+conn.execute("INSERT INTO jobs(ts, job, status) VALUES(?,?,'done')", (time.time(), json.dumps(pile[0]))); conn.commit()
+audit.requeue_jobs(); left_ = conn.execute("SELECT job FROM jobs WHERE status='queued' ORDER BY id").fetchall()
+left_ = sorted((j["type"], j.get("fid"), j.get("actor"), j.get("prio", 5)) for j in (json.loads(r[0]) for r in left_))
+check("QA r8 M1: on start, a pile-up the night queued before the update shrinks to one check per file (the press kept as the most urgent), other files untouched",
+      left_ == [("langdetect", 11, "nightly", 5), ("subsync", 12, "test", 3), ("subsync", 13, "nightly", 5)], left_)
+check("...done jobs and their history are left alone", conn.execute("SELECT count(*) FROM jobs WHERE status='done'").fetchone()[0] >= 1)
+check("...and a second start changes nothing", (audit.requeue_jobs(), conn.execute("SELECT count(*) FROM jobs WHERE status='queued'").fetchone()[0])[1] == 3)
+conn.execute("UPDATE jobs SET status='skipped' WHERE status='queued'"); conn.commit()   # as if the worker had run them all (Whisper down: skipped)
 check("...and they wait in line until Whisper is back; a press, a content check and a retry do not wait", audit.job_waits(dict(type="subsync")) == audit.SAY_WHISPER_WAIT and audit.job_waits(dict(type="langdetect", prio=5)) == audit.SAY_WHISPER_WAIT
       and audit.job_waits(dict(type="subsync", pressed=True)) == "" and audit.job_waits(dict(type="verify")) == "" and audit.job_waits(dict(type="langdetect", prio=2)) == "")
 n0 = len(audit.ERRORS); res = audit._subsync_job(dict(JOB, fid=12, label="Example Show S01E02"))
@@ -263,8 +290,20 @@ check("...once Whisper is set up, the night checks it again", audit.fix_wait(con
 save(""); audit.whisper_wait(conn, "verify", MEDIA, "inconclusive - Whisper did not answer")
 check("...when Whisper did not answer, it waits a day and then runs again, still never 'gave up'", audit.fix_wait(conn, "verify", MEDIA) == "waiting for Whisper"
       and audit.fix_wait(conn, "verify", MEDIA, now=time.time() + 86401) is None and not audit.gave_up(conn))
-audit.fix_failed(conn, "verify", MEDIA, "ERROR x"); audit.fix_failed(conn, "verify", MEDIA, "ERROR x"); audit.whisper_wait(conn, "verify", MEDIA, "inconclusive - Whisper did not answer")
+t1 = time.time(); audit.fix_failed(conn, "verify", MEDIA, "ERROR x", now=t1 - 3 * 86400); audit.fix_failed(conn, "verify", MEDIA, "ERROR x", now=t1 - 86400); audit.whisper_wait(conn, "verify", MEDIA, "inconclusive - Whisper did not answer", now=t1)
 check("...and its earlier failed tries are kept as they were", conn.execute("SELECT tries FROM fixfail WHERE kind='verify' AND path=?", (MEDIA,)).fetchone()[0] == 2)
+w1_, w2_ = audit.fix_wait(conn, "verify", MEDIA, now=t1 + 3600), audit.fix_wait(conn, "verify", MEDIA, now=t1 + 86401)
+r_ = conn.execute("SELECT tries, last, error FROM fixfail WHERE kind='verify' AND path=?", (MEDIA,)).fetchone()
+check("QA r8 N6: the Whisper day is over: the two failed tries and their back-off go on (3 days after the second one), not a fresh start at 0",
+      w1_ == "waiting for Whisper" and w2_ == "waiting after 2 failed tries" and r_ and r_[0] == 2 and abs(r_[1] - (t1 - 86400)) < 1 and r_[2] == audit.AFTER_WHISPER_WAIT, (w1_, w2_, r_))
+check("...it runs once that back-off is over, and one more failure is the third: gave up", audit.fix_wait(conn, "verify", MEDIA, now=t1 + 2 * 86400 + 1) is None
+      and audit.fix_failed(conn, "verify", MEDIA, "ERROR x", now=t1 + 2 * 86400) == audit.GIVE_UP_AFTER and [g[0] for g in audit.gave_up(conn)] == ["verify"], audit.gave_up(conn))
+conn.execute("DELETE FROM fixfail"); audit.fix_failed(conn, "verify", MEDIA, "ERROR x", now=t1 - 2 * 86400)
+audit.whisper_wait(conn, "verify", MEDIA, "inconclusive - Whisper did not answer", now=t1); audit.whisper_wait(conn, "verify", MEDIA, "inconclusive - Whisper did not answer", now=t1 + 86401)
+check("...a second wait keeps the time of the real try too (not the time of the wait)", conn.execute("SELECT tries, last FROM fixfail WHERE kind='verify' AND path=?", (MEDIA,)).fetchone() == (1, t1 - 2 * 86400))
+conn.execute("UPDATE fixfail SET error='inconclusive - Whisper did not answer', tries=0, last=?", (t1,))   # a row from before r8: no ' @time', no failed tries
+check("...a waiting row written before this update still waits its day from the time it was written, then goes", audit.fix_wait(conn, "verify", MEDIA, now=t1 + 3600) == "waiting for Whisper"
+      and audit.fix_wait(conn, "verify", MEDIA, now=t1 + 86401) is None and not conn.execute("SELECT 1 FROM fixfail").fetchone())
 conn.execute("DELETE FROM fixfail"); conn.commit()
 check("nothing in this test wrote a traceback", no_traceback(0), audit.ERRORS[:2])
 # last, because it writes to Recent errors on purpose: QA r7 L7 - a missing ffmpeg is not "the file could not be read", nor Whisper's fault

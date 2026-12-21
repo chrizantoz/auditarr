@@ -1381,7 +1381,18 @@ SAY_REGRAB_WAITING = "waiting on {app}: it did not answer on the last audit, so 
 SAY_REGRAB_UNSET_NOW = ("waiting on {app}: it is not set up in Auditarr right now, so nobody could ask whether a new copy arrived. The original stays safe "
                         "in the trash. If {app} is still not set up on an audit a day from now, the re-download is given up and the original stays in the trash for Put back.")
 def regrab_waiting_on(app, status, note): return app.capitalize() if status == "pending" and note in (SAY_REGRAB_WAITING.format(app=app.capitalize()), SAY_REGRAB_UNSET_NOW.format(app=app.capitalize())) else ""
-REGRAB_UNSET_GIVE_UP_S = 86400   # QA r7 L5: missing from Setup on two audits at least this far apart
+UNSET_GONE_S = 20 * 3600   # QA r8 N8: an app missing from Setup on two audits at least this far apart is gone. Not 24 h: two nightly runs start
+                           # 86400 s apart give or take a few milliseconds (and 23 h on a daylight-saving night), so "a day" was missed about half the time
+REGRAB_UNSET_GIVE_UP_S = UNSET_GONE_S   # QA r7 L5: a re-download whose app is gone that long is given up
+def absent_since(conn, k, want, apps, now):
+    """{app: when an audit first found it missing from Setup} for the apps in `want` that are missing now, kept in kv `k`. An app that is set up
+    again, or no longer in `want`, drops out, so a later absence starts counting afresh (QA r7 L5, QA r8 N5). A time ahead of `now` (a clock
+    that was set back) counts from now."""
+    try: seen = json.loads((conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone() or ["{}"])[0])
+    except (ValueError, TypeError): seen = {}
+    seen = seen if isinstance(seen, dict) else {}
+    out = {a: (seen[a] if isinstance(seen.get(a), (int, float)) and seen[a] <= now else now) for a in sorted(want) if a not in apps}
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES(?, ?)", (k, json.dumps(out))); return out
 # QA r5 L1: the wait is over and the app is no longer in Setup, so it will never be asked. The re-download is given up (no longer pending): nothing is
 # put back and nothing is deleted by this step; the original stays in the trash with its usual clean-up date, like any decided re-download.
 SAY_REGRAB_NOT_SET_UP = ("{app} is no longer set up in Auditarr, so nobody can ask it whether a new copy arrived. Nothing was put back and nothing was deleted: "
@@ -1485,14 +1496,10 @@ def regrab_waits(conn, rid, app, fid, label, code, note0, started, unset=False):
 def regrab_unset_since(conn, apps, started):
     """QA r7 L5: {app: start of the first audit that found it missing from Setup}, kept in kv for the apps of pending re-downloads. An app that is
     set up again, or has nothing pending any more, drops out, so a later absence starts counting afresh."""
-    try: seen = json.loads((conn.execute("SELECT v FROM kv WHERE k='regrab_unset_since'").fetchone() or ["{}"])[0])
-    except ValueError: seen = {}
-    seen = seen if isinstance(seen, dict) else {}
-    want = {a for (a,) in conn.execute("SELECT DISTINCT app FROM regrab WHERE status='pending'")}
-    now_ = {a: (seen[a] if isinstance(seen.get(a), (int, float)) and seen[a] <= started else started) for a in sorted(want) if a not in apps}
-    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('regrab_unset_since', ?)", (json.dumps(now_),)); return now_
+    return absent_since(conn, "regrab_unset_since", {a for (a,) in conn.execute("SELECT DISTINCT app FROM regrab WHERE status='pending'")}, apps, started)
 def regrab_unset(conn, rid, app, fid, label, code, note0, started, unset):
-    """QA r7 L5: the wait is over and the app is not set up. Given up once it was already missing on an audit a day or more ago, else it waits. -> line or None"""
+    """QA r7 L5: the wait is over and the app is not set up. Given up once it was already missing on an audit UNSET_GONE_S or more ago (the day
+    before), else it waits. -> line or None"""
     if started - unset.get(app, started) >= REGRAB_UNSET_GIVE_UP_S: return regrab_given_up(conn, rid, app, fid, label, code, started)
     regrab_waits(conn, rid, app, fid, label, code, note0, started, unset=True)
 def regrab_given_up(conn, rid, app, fid, label, code, started):
@@ -1748,7 +1755,8 @@ def recycle_bin_pass(conn, apps, answered, now=None):
     """loss guard: is each connected app's recycling bin set (config/mediamanagement -> recycleBin)? One read-only question per app, at most once a
     day: another audit on the same day reuses that day's answer. -> {app: folder, "" = not set}. An app that could not be asked keeps its last
     answer; one without the setting (another build) and one no longer connected drop out. A 'Got it' (kv recycle_bin_ok) lasts while the answer
-    stays "not set": a bin set there, or the app gone, clears it, so a later "not set" is said again."""
+    stays "not set": a bin set there, or the app gone, clears it, so a later "not set" is said again. QA r8 N5: gone means missing from Setup on
+    audits UNSET_GONE_S apart; missing on one audit only (its key file not readable yet at boot) keeps the 'Got it'."""
     now = now or time.time(); st = _kv(conn, "recycle_bin", {}); day = datetime.date.fromtimestamp(now).isoformat()
     bins = {a: v for a, v in (st.get("apps") if isinstance(st.get("apps"), dict) else {}).items() if a in apps and isinstance(v, str)}
     if st.get("day") == day: return bins
@@ -1761,7 +1769,8 @@ def recycle_bin_pass(conn, apps, answered, now=None):
         if isinstance(mm, dict) and "recycleBin" in mm: bins[app] = str(mm.get("recycleBin") or "").strip()
         else: bins.pop(app, None); log(f"recycling bin: {app} has no such setting - not mentioned")
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('recycle_bin', ?)", (json.dumps(dict(day=day, apps=bins)),))
-    ok = _kv(conn, "recycle_bin_ok", {}); still = {a: v for a, v in ok.items() if bins.get(a) == ""}
+    ok = _kv(conn, "recycle_bin_ok", {}); away = absent_since(conn, "bin_unset_since", set(ok), apps, now)   # QA r8 N5: missing from Setup for one audit keeps it
+    still = {a: v for a, v in ok.items() if bins.get(a) == "" or (a not in apps and now - away.get(a, now) < UNSET_GONE_S)}
     if still != ok: conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('recycle_bin_ok', ?)", (json.dumps(still),)); log(f"recycling bin: 'Got it' cleared for {', '.join(sorted(set(ok) - set(still)))} - its setting changed")
     conn.commit()
     off = sorted(a for a, v in bins.items() if not v)
@@ -1796,43 +1805,99 @@ def _own_moves():
     return out
 def _and_list(xs):
     xs = [str(x) for x in xs]; return " and ".join(xs) if len(xs) < 3 else ", ".join(xs[:-1]) + " and " + xs[-1]
+def _below(paths):
+    """{folder: the paths below it} for every folder above each path, so each title's folder is one look, not a pass over every path (QA r8)."""
+    out = {}
+    for p_ in paths:
+        d_ = os.path.dirname(p_)
+        while True:
+            out.setdefault(d_, []).append(p_); up_ = os.path.dirname(d_)
+            if up_ == d_: break
+            d_ = up_
+    return out
+def _loose_new(conn, paths, since):
+    """QA r8 M2, for a title whose earlier audit kept no count of the unknown files in its folder (a count from before r8, or that audit did not
+    walk the root folders): of these unknown files, the ones that had no Unknown/Duplicate file row yet at that audit (first seen after `since`)."""
+    old = set(); q = ",".join("?" * len(WALK_CODES))
+    for i in range(0, len(paths), 400):
+        part = paths[i:i + 400]
+        old.update(p for (p,) in conn.execute(f"SELECT path FROM finding WHERE app='disk' AND check_code IN ({q}) AND first_seen <= ? AND path IN ({','.join('?' * len(part))})", (*WALK_CODES, since + 1, *part)))
+    return [p for p in paths if p not in old]
 def night_loss_pass(conn, items, answered, started, bins=None, apps=None, unmanaged=None):
-    """loss guard: files gone between two audits, from the apps' own lists. Each audit keeps, for every app that answered in full, how many files
-    each title had and its folder (kv loss_snapshot: {app: {"ts", "titles": {id: [name, files, folder]}}}); the next audit compares.
+    """loss guard: files gone between two audits, from the apps' own lists. Each audit keeps, for every app that answered in full, per title: its
+    name, how many files it had, its folder, how many unknown files the walk found below that folder, and Auditarr's own trash moves from there the
+    app had already let go of (kv loss_snapshot: {app: {"ts", "titles": {id: [name, files, folder, loose, done]}}}); the next audit compares.
     QA r7 M1/M2: a title is found again by its folder first (any id: deleted and re-added, renumbered, a rebuilt app), else by its id under the same
-    name; the name said is always the one from that audit. A title the app no longer lists is never called gone: its files are gone only if the
-    app deleted them. Not counted: video files the audit's own walk of the root folders (`unmanaged`, the unknown files) still found in its folder;
-    files Auditarr itself moved to its trash, from LOSS_OWN_DAYS before the audit compared with (L2); and upgrades that replaced several files with
-    fewer (History: Upgrade), never below the deletions the History gives another reason for (L3).
+    name; QA r8 N4: else, once, by the same folder name in another root folder (under its id, or the one title that has it), else the one title of
+    the same name. The name said is always the one from that audit. A title the app no longer lists is never called gone: its files are gone only
+    if the app deleted them. Not counted: unknown files new below its folder since that audit (QA r8 M2: the ones that were there already are not
+    its files; a count from before r8 is taken from the rows the walk made), and for a title no longer listed, files another app lists in its folder;
+    files Auditarr itself moved to its trash from LOSS_OWN_DAYS before that audit (L2) that the app no longer lists and had not let go of by then
+    (QA r8 N3: counted once); and upgrades that replaced several files with fewer (History: Upgrade), never below the deletions the History gives
+    another reason for (L3).
     What is said, per app: one line per title with more than NIGHT_LOSS_FILES files gone; one line for the app when the titles below that lose more
     together (a movie has one file, M3); and when most titles vanish at once (an empty list, a rebuilt or other app at that address) one line that
     the library changed as a whole instead, never a title under another's name (M2). An empty list keeps the old counts for the next audit.
     An app that did not answer in full keeps its old counts too, so the next good audit compares with the last one that saw the files; an app
-    taken out of Setup loses them (`apps`). The losses go to kv night_loss for Today. -> the losses this audit noted."""
-    snap = _kv(conn, "loss_snapshot", {}); limit = int(setting("NIGHT_LOSS_FILES")); counts = {}; new = []; moves = None
-    if apps is not None: snap = {a: v for a, v in snap.items() if a in apps}
-    loose = [os.path.normpath(p) for p in (unmanaged or ()) if isinstance(p, str)]
+    taken out of Setup loses them once it is missing on audits UNSET_GONE_S apart (`apps`, QA r8 N5). The losses go to kv night_loss for Today.
+    -> the losses this audit noted."""
+    snap = _kv(conn, "loss_snapshot", {}); limit = int(setting("NIGHT_LOSS_FILES")); counts = {}; paths = {}; new = []
+    if apps is not None:   # QA r8 N5: missing from Setup on one audit (a key file not readable yet at boot) keeps the counts
+        away = absent_since(conn, "loss_unset_since", set(snap), apps, started)
+        snap = {a: v for a, v in snap.items() if a in apps or started - away.get(a, started) < UNSET_GONE_S}
+    walked = unmanaged is not None; loose = [os.path.normpath(p) for p in (unmanaged or ()) if isinstance(p, str)]; loose_at = _below(loose)
     for it in items:
-        if it["app"] in answered: c_ = counts.setdefault(it["app"], {}); c_[it["parent_id"]] = c_.get(it["parent_id"], 0) + 1
+        if it["app"] in answered:
+            c_ = counts.setdefault(it["app"], {}); c_[it["parent_id"]] = c_.get(it["parent_id"], 0) + 1
+            if it.get("path"): paths.setdefault(it["app"], set()).add(os.path.normpath(it["path"]))
+    moves = _own_moves()
     for app in sorted(answered):
         prev = snap.get(app) if isinstance(snap.get(app), dict) else {}; was = prev.get("titles") if isinstance(prev.get("titles"), dict) else {}
         if not limit or not was: continue
         since = float(prev.get("ts") or 0); listed = ARR_TITLES.get(app, {}); cur = counts.get(app, {}); hist = (MISSING_EV.get(app) or {}).get("deleted") or {}
+        now_ = paths.get(app, set())
         at = {}   # folder -> [files the app lists there now, the ids that use it]
         for pid_, (_, f_) in listed.items():
             if f_: e_ = at.setdefault(os.path.normpath(f_), [0, []]); e_[0] += cur.get(pid_, 0); e_[1].append(pid_)
-        losses = []; old = unmatched = 0
+        there = {}   # QA r8 N4: folder -> files another app lists there now (a show moved from Sonarr to Sportarr in its folder)
+        for a2 in answered:
+            if a2 == app: continue
+            for pid2, (_, f2) in ARR_TITLES.get(a2, {}).items():
+                if f2: k2 = os.path.normpath(f2); there[k2] = there.get(k2, 0) + counts.get(a2, {}).get(pid2, 0)
+        recs = []; taken = set()
         for pid, rec in was.items():
             try: name, had, folder, pid_ = str(rec[0]), int(rec[1]), rec[2], int(pid)
             except (TypeError, ValueError, IndexError, KeyError): continue
-            nf = os.path.normpath(folder) if isinstance(folder, str) and folder else ""; old += 1
-            if nf in at: left, ids = at[nf]
-            elif pid_ in listed and (listed[pid_][0] == name or not nf): left, ids = cur.get(pid_, 0), [pid_]
-            else: left, ids = 0, None; unmatched += 1
+            nf = os.path.normpath(folder) if isinstance(folder, str) and folder else ""
+            if nf in at: hit = at[nf]
+            elif pid_ in listed and (listed[pid_][0] == name or not nf): hit = [cur.get(pid_, 0), [pid_]]
+            else: hit = None
+            if hit: taken.update(hit[1])
+            recs.append([pid_, name, had, nf, rec, hit])
+        by_dir = {}; by_name = {}   # QA r8 N4: folder name and title -> the listed ids, for the titles not found above
+        for i, (t_, f_) in listed.items():
+            if f_: by_dir.setdefault(os.path.basename(os.path.normpath(f_)).casefold(), []).append(i)
+            by_name.setdefault(str(t_).casefold(), []).append(i)
+        for r_ in recs:   # QA r8 N4: moved to another root folder (its title changed too), or added again there under a new id: found by its folder name, else its name
+            if r_[5] is not None: continue
+            pid_, name, nf = r_[0], r_[1], r_[3]
+            same_dir = [i for i in by_dir.get(os.path.basename(nf).casefold(), ()) if i not in taken] if nf else []
+            same_name = [i for i in by_name.get(name.casefold(), ()) if i not in taken] if name not in ("", "?") else []
+            pick = [pid_] if pid_ in same_dir else same_dir if len(same_dir) == 1 else same_name if not same_dir and len(same_name) == 1 else []
+            if pick: r_[5] = [cur.get(pick[0], 0), pick]; taken.add(pick[0])
+        losses = []; old = unmatched = 0
+        for pid_, name, had, nf, rec, hit in recs:
+            old += 1; left, ids = hit if hit else (0, None)
+            if ids is None: unmatched += 1
             if had - left <= 0: continue
-            if moves is None: moves = _own_moves()
-            ours = sum(1 for t_, o_ in moves if nf and t_ >= since - LOSS_OWN_DAYS * 86400 and under(o_, nf))
-            kept = sum(1 for p_ in loose if nf and under(p_, nf))
+            done = {x for x in rec[4] if isinstance(x, str)} if len(rec) > 4 and isinstance(rec[4], list) else None   # QA r8 N3: own moves the app had already let go of at that audit
+            mine = {o_ for t_, o_ in moves if nf and t_ >= since - LOSS_OWN_DAYS * 86400 and under(o_, nf) and o_ not in now_}   # ...and never one it still lists
+            ours = len(mine - done) if done is not None else len(mine)
+            then = rec[3] if len(rec) > 3 and type(rec[3]) is int else None   # QA r8 M2: the unknown files below its folder at that audit
+            if not walked or not nf: kept = 0
+            elif then is not None: kept = max(0, len(loose_at.get(nf, ())) - then)
+            else: kept = len(_loose_new(conn, loose_at.get(nf, []), since))   # no count kept then: only the unknown files the walk had not found by then
+            if ids is None: kept += there.get(nf, 0)
             lost = had - left - ours - kept
             dels = [r_ for i_ in ids or () for t_, r_ in hist.get(i_, []) if t_ >= since - 60]
             upg = dels.count("Upgrade"); from_disk = dels.count("MissingFromDisk"); by_app = len(dels) - upg - from_disk
@@ -1855,10 +1920,16 @@ def night_loss_pass(conn, items, answered, started, bins=None, apps=None, unmana
             new.append(dict(base, kind="app", files=n_rest, titles=len(rest), other=bool(big), examples=[x["title"] for x in rest[:3]], unlisted=sum(1 for x in rest if x["how"] == "unlisted"),
                             deleted=sum(x["k"] for x in rest if x["how"] == "deleted"), missing=sum(x["k"] for x in rest if x["how"] == "missing")))
             log(f"night loss: {app} has {n_rest} file(s) fewer across {len(rest)} title(s) than at the audit on {when}, none over the limit alone - Today says so for the app")
+    gone_at = _below([o_ for t_, o_ in moves if t_ >= started - LOSS_OWN_DAYS * 86400])   # QA r8 N3: the own moves the next audit looks at
     for app in answered:
         titles = ARR_TITLES.get(app, {})
         if not titles and isinstance(snap.get(app), dict) and snap[app].get("titles"): continue   # M2: an empty list keeps the old counts, so the next audit compares with the last list that had titles
-        snap[app] = {"ts": started, "titles": {str(pid): [(titles.get(pid) or ("",))[0] or "?", n, (titles.get(pid) or ("", None))[1]] for pid, n in counts.get(app, {}).items()}}
+        now_ = paths.get(app, set()); out_ = {}
+        for pid, n in counts.get(app, {}).items():
+            t_ = titles.get(pid) or ("", None); f_ = os.path.normpath(t_[1]) if isinstance(t_[1], str) and t_[1] else ""
+            out_[str(pid)] = [t_[0] or "?", n, t_[1], len(loose_at.get(f_, ())) if walked and f_ else None,   # QA r8 M2: unknown files below its folder now (None: not walked)
+                              sorted({o_ for o_ in gone_at.get(f_, ()) if o_ not in now_}) if f_ else []]   # QA r8 N3: own moves the app no longer lists: in this count already
+        snap[app] = {"ts": started, "titles": out_}
     kept_ = [x for x in _kv(conn, "night_loss", []) if isinstance(x, dict) and isinstance(x.get("ts"), (int, float)) and x["ts"] > started - LOSS_KEEP_DAYS * 86400]
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('night_loss', ?)", (json.dumps(kept_ + new),))
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (json.dumps(snap),)); conn.commit()
@@ -2573,14 +2644,18 @@ def _mt(path, mtime=None):
     try: return os.stat(path).st_mtime
     except OSError: return 0.0
 WHISPER_WAITS = "inconclusive - Whisper"   # #150 QA r7 L4: a content check that stopped at Whisper: not the file's fault
+AFTER_WHISPER_WAIT = "the last try waited for Whisper; the failed tries before it still count"   # QA r8 N6: the reason kept once that wait is over (internal: never shown, the next failure replaces it)
 def fix_wait(conn, kind, path, mtime=None, now=None):
     """None = go ahead; else why this file waits. A changed file (other mtime) starts over."""
     r = conn.execute("SELECT mtime, tries, last, error FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone()
     if not r: return None
     if abs((r[0] or 0) - _mt(path, mtime)) >= 1: conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); return None
     if str(r[3] or "").startswith(WHISPER_WAITS):   # never a give-up: waits until Whisper is set up, or a day after it did not answer
-        if (bool(whisper_setup()[0]) if "not set up" in r[3] else (now or time.time()) >= r[2] + 86400): conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); return None
-        return "waiting for Whisper"
+        m_ = re.search(r" @(\d+)$", r[3]); began = float(m_.group(1)) if m_ else (r[2] or 0)   # when the wait began (rows from before r8: the time of the try)
+        if not (bool(whisper_setup()[0]) if "not set up" in r[3] else (now or time.time()) >= began + 86400): return "waiting for Whisper"
+        if not r[1]: conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); return None
+        conn.execute("UPDATE fixfail SET error=? WHERE kind=? AND path=?", (AFTER_WHISPER_WAIT, kind, path))   # QA r8 N6: the earlier failed tries and their
+        # back-off go on from where they were (a pressed check can meet Whisper down while the file still waits after its failed tries)
     if r[1] >= GIVE_UP_AFTER: return f"gave up after {r[1]} tries"
     due = r[2] + BACKOFF_DAYS[min(r[1], len(BACKOFF_DAYS)) - 1] * 86400
     return None if (now or time.time()) >= due else f"waiting after {r[1]} failed {'try' if r[1] == 1 else 'tries'}"
@@ -2590,10 +2665,11 @@ def fix_failed(conn, kind, path, error, mtime=None, now=None):
     conn.execute("INSERT OR REPLACE INTO fixfail VALUES(?,?,?,?,?,?)", (kind, path, m, tries, now or time.time(), str(error)[-200:])); return tries
 def fix_ok(conn, kind, path): conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path))
 def whisper_wait(conn, kind, path, why, now=None):
-    """QA r7 L4: the file waits for Whisper (see fix_wait); its count of failed tries stays as it was."""
-    r = conn.execute("SELECT mtime, tries FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone(); m = _mt(path)
-    tries = min(r[1], GIVE_UP_AFTER - 1) if r and abs((r[0] or 0) - m) < 1 else 0
-    conn.execute("INSERT OR REPLACE INTO fixfail VALUES(?,?,?,?,?,?)", (kind, path, m, tries, now or time.time(), str(why)[:200]))
+    """QA r7 L4: the file waits for Whisper (see fix_wait). QA r8 N6: its count of failed tries and the time of the last one stay as they were, so
+    once Whisper is back the back-off goes on from there; when the wait began rides along at the end of the reason (' @<time>')."""
+    now = now or time.time(); r = conn.execute("SELECT mtime, tries, last FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone(); m = _mt(path)
+    same = bool(r) and abs((r[0] or 0) - m) < 1; tries = min(r[1], GIVE_UP_AFTER - 1) if same else 0
+    conn.execute("INSERT OR REPLACE INTO fixfail VALUES(?,?,?,?,?,?)", (kind, path, m, tries, r[2] if same and tries else now, f"{str(why)[:180]} @{now:.0f}"))
 def gave_up(conn):
     """Files the night stopped trying: [(kind, path, tries, error)], newest first. Rows for files that are gone are dropped."""
     out = []
@@ -4639,6 +4715,7 @@ SAY_WHISPER_FROM = {"settings": "saved in Settings", "container": "set on the co
                     "earlier": "found here before"}
 SAY_WHISPER_NO_ANSWER = "Whisper did not answer: {why}"
 SAY_WHISPER_LATER = "The check runs again later. If this keeps happening, check the Whisper address in Settings and press Test."
+SAY_WHISPER_PRESS_AGAIN = "Press the check again once Whisper answers. If this keeps happening, check the Whisper address in Settings and press Test."   # QA r8 N7: nothing asks again by itself
 SAY_WHISPER_CHECK = "Check its address in Settings and press Test."
 SAY_WHISPER_DOWN_NOW = "Whisper did not answer at {urls} just now. It worked here before, so the checks that need it wait and run when it is back."
 SAY_WHISPER_WAIT = "Whisper cannot be reached right now"
@@ -4658,10 +4735,11 @@ def whisper_why(e):
     if isinstance(e, ValueError): return "it answered something Auditarr cannot read."
     return "it stopped with an unexpected error."
 WHISPER_TROUBLE = (WhisperOff, WhisperDown, urllib.error.URLError, ConnectionError, TimeoutError)   # QA r7 L7: Whisper's trouble only; a missing ffmpeg is not one
-def trouble_words(e):
-    """#150: Whisper not set up, or not answering (an outage, a wrong address, or busy past the time limit), in words for a job's result: never the Python error."""
+def trouble_words(e, night=True):
+    """#150: Whisper not set up, or not answering (an outage, a wrong address, or busy past the time limit), in words for a job's result: never the Python error.
+    night: the night queued the check, so it picks the file again; anything else (a press, a re-check after a fix) is never asked again by itself (QA r8 N7)."""
     if isinstance(e, WhisperOff): return str(e)
-    return f"{e if isinstance(e, WhisperDown) else SAY_WHISPER_NO_ANSWER.format(why=whisper_why(e))} {SAY_WHISPER_LATER}"
+    return f"{e if isinstance(e, WhisperDown) else SAY_WHISPER_NO_ANSWER.format(why=whisper_why(e))} {SAY_WHISPER_LATER if night else SAY_WHISPER_PRESS_AGAIN}"
 _RESOLVES = {}; _BZ_WHISPER = {}   # #150: host -> (when, resolves?); (Bazarr address, key) -> (when, Whisper address or "", seconds it is kept)
 def resolves(url, fresh=False):
     """Does the host in `url` have an address here? A Docker container name only has one on its own network. Kept 10 minutes, 1 when it did not."""
@@ -5098,6 +5176,27 @@ def enqueue(job):
     try: cur = conn.execute("INSERT INTO jobs(ts, job, status) VALUES(?,?,'queued')", (time.time(), json.dumps(job))); conn.commit(); job["_id"] = cur.lastrowid
     finally: conn.close()
     _put(job)
+def jobs_waiting(conn, type_):
+    """QA r8 M1: the jobs of one kind that are queued or running now (Auditarr's jobs table) -> [job dict]."""
+    return [j for j in (_jload(raw) for (raw,) in conn.execute("SELECT job FROM jobs WHERE status IN ('queued','running') AND job LIKE ?", (f'%"type": "{type_}"%',))) if j.get("type") == type_]
+def check_key(job):
+    """QA r8 M1: what a timing or spoken-language check is about: one file (subsync), one row (langdetect)."""
+    return (job.get("type"), job.get("app"), job.get("fid")) if job.get("type") == "subsync" else (job.get("type"), job.get("finding"))
+def drop_twin_checks(conn):
+    """QA r8 M1: while a Whisper that was down held them, every night queued the same timing and spoken-language checks again. Of the queued
+    checks for one file (or one row), the most urgent stays (lowest priority number, then the oldest); the night's own copies of it go, never a
+    press or a re-check. Run at every start, so a pile-up from before this fix is gone after the update. -> how many went"""
+    rows = conn.execute("SELECT id, job FROM jobs WHERE status='queued' AND (job LIKE ? OR job LIKE ?) ORDER BY id", ('%"type": "subsync"%', '%"type": "langdetect"%')).fetchall()
+    groups = {}
+    for jid, raw in rows:
+        j = _jload(raw)
+        if j.get("type") not in ("subsync", "langdetect"): continue
+        try: pr = int(j.get("prio", 5))
+        except (TypeError, ValueError): pr = 5
+        groups.setdefault(check_key(j), []).append((pr, jid, j))
+    drop = [jid for g in groups.values() for _, jid, j in sorted(g)[1:] if j.get("actor") == "nightly"]
+    for i in range(0, len(drop), 400): conn.execute(f"DELETE FROM jobs WHERE status='queued' AND id IN ({','.join('?' * len(drop[i:i + 400]))})", drop[i:i + 400])
+    return len(drop)
 def requeue_jobs():
     if E("JOBS", "on") == "off": log("JOBS=off: queued subtitle/verify jobs are left for production (staging never talks to Bazarr/Whisper)"); return
     conn = db()
@@ -5110,6 +5209,8 @@ def requeue_jobs():
             conn.execute("UPDATE jobs SET job=?, status=?, done_at=? WHERE id=?", (json.dumps(j), "failed" if gave_up else "running", time.time() if gave_up else None, jid))
             if gave_up: log(f"import hook: the check of {j.get('label')} was running at {j['restarts']} restarts - left to the nightly run")
         conn.execute("UPDATE jobs SET status='queued', started_at=NULL WHERE status='running'"); conn.commit()
+        twins = drop_twin_checks(conn); conn.commit()   # QA r8 M1
+        if twins: log(f"{twins} timing or spoken-language check(s) the night had queued again for the same file dropped - one of each still waits")
         rows = conn.execute("SELECT id, job FROM jobs WHERE status='queued' ORDER BY id").fetchall()
     finally: conn.close()
     n = 0
@@ -5550,8 +5651,8 @@ def _subsync_job(job):
     try:
         try: r = subtitle_sync_check(job["path"])
         except WHISPER_TROUBLE as e:   # #150: Whisper not set up, or it did not answer (down, wrong address, busy past the limit): one sentence, skipped, never a traceback;
-            log("subtitle timing check:", job["label"], "-", trouble_words(e))   # QA r7 L7: not a failed job on Today, and not 'checked': the night picks the file again
-            record_action(conn, "on", "subsync", job["app"], job["fid"], job["label"], f"subtitle timing check by {job['actor']} ({time.time() - t0:.0f}s)", trouble_words(e)[:300])
+            log("subtitle timing check:", job["label"], "-", trouble_words(e, job.get("actor") == "nightly"))   # QA r7 L7: not a failed job on Today, and not 'checked': the night picks the file again
+            record_action(conn, "on", "subsync", job["app"], job["fid"], job["label"], f"subtitle timing check by {job['actor']} ({time.time() - t0:.0f}s)", trouble_words(e, job.get("actor") == "nightly")[:300])
             conn.commit(); refresh_reports(conn); return "skipped"
         except Exception as e:
             ok_, pr_ = ffprobe(job["path"]); r = dict(status="unknown", note=err_result(e), source=find_subtitle_source(job["path"], pr_) if ok_ else None)
@@ -5712,7 +5813,9 @@ def do_auto_subsync(conn, apps, items, plan=None):
         return 0
     recent = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='subsync' AND ts > ? AND result NOT LIKE 'Whisper %'", (time.time() - 30 * 86400,))}   # QA r7 M4: a check Whisper was not there for did not look
     open_ = {(a, f) for a, f in conn.execute("SELECT app, fid FROM finding WHERE resolved_at IS NULL AND check_code='SUBS_OUT_OF_SYNC'")}
-    cands = [it for it in items if it.get("path") and it["app"] in ("sonarr", "radarr") and not it.get("missing") and it["label"] not in recent and (it["app"], it["fid"]) not in open_]
+    busy = {check_key(j) for j in jobs_waiting(conn, "subsync")}   # QA r8 M1: a check already queued or running (one Whisper being down holds) is not queued again
+    cands = [it for it in items if it.get("path") and it["app"] in ("sonarr", "radarr") and not it.get("missing") and it["label"] not in recent and (it["app"], it["fid"]) not in open_
+             and ("subsync", it["app"], it["fid"]) not in busy]
     up = upcoming_map(conn); fresh = recent_subtitle_paths([it["path"] for it in cands], days)
     picks = [it for it in cands if (it["app"], it["fid"]) in up] + [it for it in cands if it["path"] in fresh and (it["app"], it["fid"]) not in up]
     n = 0
@@ -5791,7 +5894,7 @@ def _langdetect_job(job):
         f = finding_row(conn, job["finding"]); what = f"spoken language check by {job['actor']}"
         try: code, note = detect_audio_language(job["path"])
         except WHISPER_TROUBLE as e:   # #150: not set up, or did not answer: said once on the job, no traceback, skipped; the night asks again (QA r7 M4)
-            record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"{what} ({time.time() - t0:.0f}s)", trouble_words(e)[:300]); conn.commit(); refresh_reports(conn); return "skipped"
+            record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"{what} ({time.time() - t0:.0f}s)", trouble_words(e, job.get("actor") == "nightly")[:300]); conn.commit(); refresh_reports(conn); return "skipped"
         if not code or not f: record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"spoken language check by {job['actor']} ({time.time() - t0:.0f}s)", f"could not label it: {note}"); conn.commit(); refresh_reports(conn); return
         st, res = ui_act(conn, {"id": job["finding"], "action": "fixtag", "lang": code}, f"{job['actor']} (Whisper heard {LANG_WORDS.get(code, code)})")
         if st != 200: record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"spoken language check by {job['actor']}: {note}", f"label not written: {res.get('error', res)}"[:300]); conn.commit(); refresh_reports(conn); return
@@ -5810,9 +5913,10 @@ def do_auto_audiolang(conn, plan=None):
     mx = int(setting("AUTO_AUDIO_LANG_MAX")); tried = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='langdetect' AND ts > ? AND result NOT LIKE 'Whisper %'", (time.time() - 30 * 86400,))}   # QA r7 M4
     rows = conn.execute("SELECT id, app, fid, label, path FROM finding WHERE resolved_at IS NULL AND check_code='UND_AUDIO_NO_SUBS' AND app IN ('sonarr','radarr','whisparr') AND detail NOT LIKE '[working:%' ORDER BY first_seen").fetchall()
     n = 0
+    busy = {check_key(j) for j in jobs_waiting(conn, "langdetect")}   # QA r8 M1: a check already queued or running is not queued again
     for fid_, app_, afid_, label_, path_ in rows:
         if n >= mx: break
-        if label_ in tried or not path_ or not os.path.exists(path_): continue
+        if label_ in tried or ("langdetect", fid_) in busy or not path_ or not os.path.exists(path_): continue
         if path_.lower().endswith(".mkv") and shared_with_download(path_): continue   # the label is an in-place edit of a file the download client still seeds: not tonight (looked at again each night)
         if plan is not None: plan.append(dict(label=label_, why="the audio has no language label - listen and label it")); n += 1; continue
         if mode == "dryrun": record_action(conn, "dryrun", "langdetect", app_, afid_, label_, "would detect the spoken language", "dryrun"); n += 1; continue

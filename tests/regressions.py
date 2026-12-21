@@ -736,6 +736,11 @@ try:
     check("r7 L5: an audit that stops early waits the same way on a first absence, and touches nothing", st_of(dw2) == ("pending", now_w) and os.path.exists(dw2) and not os.path.exists(pw2), st_of(dw2))
     audit.regrabs_unasked(conn, t0 + D, only_sonarr)
     check("r5 L1: ...and gives it up the same way a day later, and touches nothing", st_of(dw2) == ("given_up", said_w) and os.path.exists(dw2) and not os.path.exists(pw2), st_of(dw2))
+    conn.execute("DELETE FROM kv WHERE k='regrab_unset_since'"); conn.commit()
+    pw3, dw3 = gone_app(3); audit.check_regrabs(conn, only_sonarr, [], {}, t0); audit.check_regrabs(conn, only_sonarr, [], {}, t0 + 19 * 3600)
+    check("QA r8 N8: missing again on an audit 19 hours later (the same day's evening): still waiting", st_of(dw3) == ("pending", now_w), st_of(dw3))
+    audit.check_regrabs(conn, only_sonarr, [], {}, t0 + D - 0.4)
+    check("QA r8 N8: the next nightly audit, which started 0.4 s earlier in the day than the first: given up (24 h to the second missed it half the time)", st_of(dw3) == ("given_up", said_w), st_of(dw3))
     back(); audit.NOFILE.clear()
 except Exception as e:
     import traceback; traceback.print_exc(); check("r5 L1 / r7 L5: app-not-set-up case runs", False, repr(e))

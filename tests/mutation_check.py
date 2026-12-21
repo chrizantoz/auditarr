@@ -107,7 +107,7 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("an upgrade in the History counts as the app deleting files (loss guard)", "by_app = len(dels) - upg - from_disk", "by_app = len(dels) - from_disk", "loss_guard.py"),
     ("the recycling bin is asked on every audit, not once a day (loss guard)", '    if st.get("day") == day: return bins\n', "    pass\n", "loss_guard.py"),
     ("the many-files-gone line is high and raises the morning message to high (loss guard)", 'out.append(dict(kind="loss", sev="medium", check="NIGHT_LOSS", title=title', 'out.append(dict(kind="loss", sev="high", check="NIGHT_LOSS", title=title', "loss_guard.py"),
-    ("titles are not found again by their folder: a show added again or renumbered is a loss (loss guard, QA r7 M1/M2)", "            if nf in at: left, ids = at[nf]\n", "            if False: left, ids = at[nf]\n", "loss_guard.py"),
+    ("titles are not found again by their folder: a show added again or renumbered is a loss (loss guard, QA r7 M1/M2)", "            if nf in at: hit = at[nf]\n", "            if False: hit = at[nf]\n", "loss_guard.py"),
     ("an old id now used by another show counts as the same title, under the new name (loss guard, QA r7 M2)", "(listed[pid_][0] == name or not nf)", "True", "loss_guard.py"),
     ("files still in the folder of a title the app no longer lists count as gone (loss guard, QA r7 M1)", "            lost = had - left - ours - kept\n", "            lost = had - left - ours\n", "loss_guard.py"),
     ("upgrades that left fewer files count as a loss (loss guard, QA r7 L3)", "lost = max(lost - upg, min(lost, by_app + from_disk))", "lost = max(lost, min(lost, by_app + from_disk))", "loss_guard.py"),
@@ -117,7 +117,15 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("the morning message repeats yesterday's losses (loss guard, QA r7 L1)", "loss_since=float(told_) + 1 if isinstance(told_, (int, float)) else None)", "loss_since=None)", "loss_guard.py"),
     ("the recycling-bin line counts in 'need you' (loss guard, QA r7 L6)", 'NOT_COUNTED = {"recycle"}', "NOT_COUNTED = set()", "loss_guard.py"),
     ("'Got it' does not hide the recycling-bin line (loss guard, QA r7 L6)", "if not isinstance(v, str) or v.strip() or ok.get(app): continue", "if not isinstance(v, str) or v.strip(): continue", "loss_guard.py"),
-    ("a recycling bin set in the app does not clear 'Got it' (loss guard, QA r7 L6)", 'still = {a: v for a, v in ok.items() if bins.get(a) == ""}', "still = ok", "loss_guard.py"),
+    ("a recycling bin set in the app does not clear 'Got it' (loss guard, QA r7 L6)", 'still = {a: v for a, v in ok.items() if bins.get(a) == "" or (a not in apps and now - away.get(a, now) < UNSET_GONE_S)}', "still = ok", "loss_guard.py"),
+    ("the night queues a timing check again for a file whose check already waits for Whisper (QA r8 M1)", '             and ("subsync", it["app"], it["fid"]) not in busy]', "             and True]", "whisper_setup.py"),
+    ("the night queues a spoken-language check again for a row whose check already waits (QA r8 M1)", 'if label_ in tried or ("langdetect", fid_) in busy or not path_', "if label_ in tried or not path_", "whisper_setup.py"),
+    ("a pile-up of the same checks queued before the update stays after a restart (QA r8 M1)", "        twins = drop_twin_checks(conn); conn.commit()   # QA r8 M1", "        twins = 0; conn.commit()   # QA r8 M1", "whisper_setup.py"),
+    ("unknown files that sat in a title's folder before hide the files the app deleted (loss guard, QA r8 M2)", "            elif then is not None: kept = max(0, len(loose_at.get(nf, ())) - then)", "            elif then is not None: kept = len(loose_at.get(nf, ()))", "loss_guard.py"),
+    ("after the update (a snapshot with no count), every unknown file in a title's folder hides a loss (loss guard, QA r8 M2)", "            else: kept = len(_loose_new(conn, loose_at.get(nf, []), since))", "            else: kept = len(loose_at.get(nf, ()))", "loss_guard.py"),
+    ("Auditarr's own archive is taken off a title's loss on every audit in its window, not once (loss guard, QA r8 N3)", "            ours = len(mine - done) if done is not None else len(mine)", "            ours = len(mine)", "loss_guard.py"),
+    ("a show retitled and moved to another root folder is 'no longer listed' (loss guard, QA r8 N4)", "            if pick: r_[5] = [cur.get(pick[0], 0), pick]; taken.add(pick[0])", "            if False: r_[5] = [cur.get(pick[0], 0), pick]; taken.add(pick[0])", "loss_guard.py"),
+    ("an app missing from Setup on one audit loses its loss counts (loss guard, QA r8 N5)", "snap = {a: v for a, v in snap.items() if a in apps or started - away.get(a, started) < UNSET_GONE_S}", "snap = {a: v for a, v in snap.items() if a in apps}", "loss_guard.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

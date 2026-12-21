@@ -144,5 +144,98 @@ check("M7: the log says so once per setting, in one plain line", len(lines) == 1
 code, ans = post("/api/settings", {"reset": "all"})
 check("M7: 'reset all' clears them", code == 200 and audit.SETTINGS == {} and audit.TRASH_DAYS == 14, (code, ans))
 
+# ---- QA round 4, the low ones (L2, L3, L4, L7, L8, L10)
+def get(path):
+    try:
+        with urllib.request.urlopen(U + path, timeout=60) as r: return r.status, r.read()
+    except urllib.error.HTTPError as e: return e.code, e.read()
+    except Exception as e: return 0, repr(e).encode()
+def send(path, raw):   # like post(), and a dropped connection is an answer too: (0, what happened)
+    try: return post(path, raw=raw)
+    except Exception as e: return 0, {"dropped": repr(e)}
+def plant(fid_h, app, code, label, path):
+    c_ = audit.db(); c_.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,'medium',?,?,'planted',?,?,NULL,0,1,0)",
+                                (fid_h, app, -1, code, label, path, 1.0, 1.0)); c_.commit(); c_.close()
+def is_open(fid_h): return bool(db_rows("SELECT 1 FROM finding WHERE id=? AND resolved_at IS NULL", fid_h))
+
+# L2: Test says "ok" only to the app itself
+import http.server  # noqa: E402
+class Hello(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        raw = b"<html>hello</html>"; self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def log_message(self, *a): pass
+hello = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hello); threading.Thread(target=hello.serve_forever, daemon=True).start(); HU = f"http://127.0.0.1:{hello.server_address[1]}"
+bad = []
+for kind, name in (("plex", "Plex"), ("bazarr", "Bazarr"), ("sonarr", "Sonarr"), ("radarr", "Radarr"), ("prowlarr", "Prowlarr")):
+    code, ans = post("/api/test_connection", {"kind": kind, "url": HU, "key": "k"})
+    if code != 200 or ans.get("ok") is not False or ans.get("error") != f"The address answers, but not as {name}." or not ans.get("fix") or PYTHON.search(json.dumps(ans)): bad.append((kind, code, ans))
+check("L2: Test against a web page that answers 200 to everything says 'The address answers, but not as <App>', for Plex, Bazarr and the others", not bad, bad[:3])
+local = os.path.join(T, "local.json"); open(local, "w").write('{"MediaContainer": {"machineIdentifier": "x", "version": "1"}, "data": {"bazarr_version": "1"}}'); bad = []
+for kind in ("plex", "bazarr", "sonarr", "prowlarr"):
+    for url in (f"file://{local}#", f"FILE://{local}?", "ftp://127.0.0.1/x"):
+        code, ans = post("/api/test_connection", {"kind": kind, "url": url, "key": "k"})
+        if code != 200 or ans.get("ok") is not False or ans.get("error") != "That is not a web address." or "http://" not in ans.get("fix", ""): bad.append((kind, url, code, ans))
+check("L2: an address that is no web address (a file on the machine) is refused in plain words, and never read", not bad, bad[:3])
+tb = post("/api/test_connection", {"kind": "bazarr", "url": f"{M}/bazarr", "key": "test"}); tp = post("/api/test_connection", {"kind": "plex", "url": f"{M}/plex", "key": "test"}); ts_ = post("/api/test_connection", {"kind": "sonarr", "url": f"{M}/sonarr", "key": "test"})
+check("L2: the real Bazarr, Plex and Sonarr still test as ok, with their version", all(a[0] == 200 and a[1].get("ok") is True and a[1].get("version") for a in (tb, tp, ts_)) and tp[1].get("machine") == "mock-plex", (tb, tp, ts_))
+hello.shutdown()
+
+# L3: 'Move to trash' sent for a row that is not about a file closes nothing
+plant("aaaa000000000001", "prowlarr", "INDEXER_DOWN", "Made Up Indexer", ""); plant("aaaa000000000002", "sonarr", "FILE_GONE", "Alpha Show S01E09", os.path.join(T, "tv", "nothing-here.mkv"))
+plant("aaaa000000000003", "radarr", "IMPORT_STUCK", "Gamma Movie (2022)", None); plant("aaaa000000000004", "disk", "ORPHAN_FILE", "left-over.mkv", os.path.join(T, "tv", "left-over.mkv"))
+a1, a2, a3, a0 = (post("/api/act", {"id": f"aaaa00000000000{n}", "action": "quarantine"}) for n in (1, 2, 3, 4)); ab = post("/api/act_bulk", {"ids": ["aaaa000000000001", "aaaa000000000002"], "action": "quarantine"})
+check("L3: 'Move to trash' on an indexer row, a 'file gone' row and a stuck-download row is a 400 in plain words", all(a[0] == 400 and plain(a[1]) and "not about a file" in a[1]["error"] for a in (a1, a2, a3)), (a1, a2, a3))
+check("L3: …and those rows stay open, also when sent as a group", all(is_open(f"aaaa00000000000{n}") for n in (1, 2, 3)) and not ab[1].get("already_gone"), ab)
+check("L3: a row about a file nobody manages, whose file is already gone, is still cleared", a0[0] == 200 and a0[1].get("already_gone") and not is_open("aaaa000000000004"), a0)
+code, ans = post("/api/act", {"id": row, "action": "quarantine"})
+check("L3: the 'Episode missing' row is refused and stays open too", code == 400 and plain(ans) and is_open(row), (code, ans))
+
+# L4: a message to the import hook with the right token and the wrong shape gets an answer
+c = audit.db(); tok = audit.hook_token(c); c.close(); HOOK = f"/webhook/sonarr?token={tok}"; bad = []; out = io.StringIO(); err = io.StringIO(); errs0 = len(audit.errors_recent(hours=1))
+with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    for raw in (b"[]", b"null", b"5", b'"x"', b"true", b'{"eventType":["Download"]}', b'{"eventType":"Download","series":"x"}', b'{"eventType":"Download","series":[1]}', b'{"eventType":"Download","movie":5}',
+                b'{"eventType":"Download","series":{"id":1},"episodeFile":"x"}', b'{"eventType":"Download","series":{"id":1},"episodeFile":[1]}', b'{"eventType":"Download","series":{"id":"abc"}}',
+                b'{"eventType":"Download","series":{"id":[1]}}', b'{"eventType":"Download","series":{"id":{"a":1}}}', b'{"eventType":"Download","series":{"id":true}}', b'{"eventType":"Download","series":{"id":1.5}}',
+                b'{"eventType":"Upgrade","movie":{"id":-4}}', b'{"eventType":"Download","series":{"id":99999999999999999999}}', b'{"eventType":"Download","series":{"id":1},"episodeFile":{"path":5}}',
+                b'{"eventType":"Download","series":{"id":1},"episodeFile":{"path":["a"]}}'):
+        code, ans = send(HOOK, raw)
+        if code != 400 or not plain(ans): bad.append((raw, code, ans))
+    t1 = send(HOOK, b'{"eventType":"Test"}'); t2 = send(HOOK, b'{"eventType":"Grab","series":"x"}'); t3 = send("/webhook/sonarr?token=nope", b"[]")
+check("L4: a list, null, a number, or a series, file or id of the wrong kind is a 400 with a plain sentence; the connection is never dropped", not bad, bad[:3])
+check("L4: nothing of that lands in the log as a Python error or in Recent errors", "Traceback" not in out.getvalue() + err.getvalue() and len(audit.errors_recent(hours=1)) == errs0, ((out.getvalue() + err.getvalue())[-400:], audit.errors_recent(hours=1)[-2:]))
+check("L4: the app's Test message and other kinds of message are answered as before, and a wrong token is still a 403", t1[0] == 200 and t1[1].get("ok") and t2 == (200, {"ok": True, "ignored": "Grab"}) and t3[0] == 403, (t1, t2, t3))
+
+# L7: the archive of a season that does not exist writes nothing
+srv.calls.clear(); acts0 = len(db_rows("SELECT 1 FROM action WHERE kind='archive'")); bad = []
+for sid in ("sonarr|1|99", "sonarr|1|0", "sonarr|1|7"):
+    code, ans = post("/api/archive", {"id": sid})
+    if code != 404 or not plain(ans) or "Alpha Show has no season" not in ans["error"]: bad.append((sid, code, ans))
+check("L7: the archive of a season the show does not have is a 404 that names the show and the season", not bad, bad[:3])
+check("L7: …nothing was sent to Sonarr and no action was recorded", not [c_ for c_ in srv.calls if c_["app"] == "sonarr"] and len(db_rows("SELECT 1 FROM action WHERE kind='archive'")) == acts0, srv.calls)
+
+# L8: what the page's ignore and skip-folder requests may write
+IGN = audit.IGNORE_FILE; ign0 = open(IGN).read() if os.path.exists(IGN) else ""; skip0 = list(audit.ORPHAN_SKIP); bad = []
+for body in ({"code": "BOGUS_CODE_QA"}, {"code": "BOGUS_CODE_QA", "show": "Alpha"}, {"code": "QA1\nNO_SUBS", "show": "x"}, {"code": "NO_SUBS", "show": "line1\nline2"}, {"code": "NO_SUBS", "show": "line1\rline2"},
+             {"code": "NO_SUBS", "show": "a\tb"}, {"code": "NO_SUBS", "show": "A" * 5000}, {"code": "A" * 2_000_000}, {"code": "*"}, {"code": "NO_SUBS: ^Alpha"}, {"code": "NO_SUBS   # x\nAV1"}):
+    code, ans = post("/api/ignore", body)
+    if code != 400 or not plain(ans): bad.append((str(body)[:80], code, ans))
+check("L8: an ignore rule for a check that does not exist, or with a line break or an endless title in it, is a 400 in plain words", not bad, bad[:3])
+check("L8: …and ignore.txt is left as it was", (open(IGN).read() if os.path.exists(IGN) else "") == ign0, open(IGN).read()[-300:] if os.path.exists(IGN) else "")
+code, ans = post("/api/ignore", {"code": " no_subs\n", "show": "Made Up Show: Part 2"}); added = (open(IGN).read() if os.path.exists(IGN) else "")[len(ign0):]
+check("L8: a real check and an ordinary title are still written, as one line", code == 200 and added == "NO_SUBS: ^Made\\ Up\\ Show:\\ Part\\ 2\n" and audit.ignored(audit.load_ignores(), "NO_SUBS", "Made Up Show: Part 2 S01E01", "x"), (code, ans, added))
+audit.add_ignore_rule("aaaa000000000009   # NO_SUBS A Title\nAV1"); last = open(IGN).read().splitlines()[-1]
+check("L8: a title with a line break in it can never start a second rule", last == "aaaa000000000009   # NO_SUBS A Title AV1" and not audit.ignored(audit.load_ignores(), "AV1", "Anything", "x"), last)
+bad = []
+for folder in ("/x\ny", "/x\r/y", "/a,/b", "/a, /b", "/x\x00y", "/x\ty"):
+    code, ans = post("/api/orphan_skip", {"folder": folder})
+    if code != 400 or not plain(ans): bad.append((folder, code, ans))
+check("L8: 'Skip this folder' with a line break in the folder, or with two folders in one, is a 400 and saves nothing", not bad and audit.ORPHAN_SKIP == skip0, (bad[:3], audit.ORPHAN_SKIP))
+code, ans = post("/api/orphan_skip", {"folder": os.path.join(T, "tv", "Made Up, Folder")})
+check("L8: one folder with a comma in its name is still saved as one folder", code == 200 and audit.ORPHAN_SKIP == skip0 + [os.path.join(T, "tv", "Made Up, Folder")], (code, ans, audit.ORPHAN_SKIP))
+
+# L10: a picture is only asked of a video file
+code, raw = get(f"/api/frame?id={row}"); other = os.path.join(T, "tv", "notes.txt"); open(other, "w").write("not a video"); plant("aaaa000000000005", "disk", "ORPHAN_FILE", "notes.txt", other); code2, raw2 = get("/api/frame?id=aaaa000000000005")
+check("L10: the frame of a row whose path is a folder, or a file that is no video, is a 404 'no file for that row', never a 500", (code, code2) == (404, 404) and b"no file for that row" in raw and b"no file for that row" in raw2, (code, raw[:200], code2, raw2[:200]))
+
 web.shutdown(); srv.shutdown(); shutil.rmtree(T, ignore_errors=True)
 bad = results.count(False); print(f"\n{len(results) - bad}/{len(results)} passed"); sys.exit(1 if bad else 0)

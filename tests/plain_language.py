@@ -129,6 +129,9 @@ for key, title in re.findall(r"(\w+):\['[^']+','([^']*)'", m.group(1) if m else 
 lint("trash: a sidecar stayed in the trash", audit.SAY_RESTORE_KEPT.format(names="Show - S01E01.en.srt") + ".")
 lint("trash: a later copy of a re-downloaded file", audit.SAY_LATER_COPY[0].upper() + audit.SAY_LATER_COPY[1:] + ".")
 lint("trash: Delete all now kept files", audit.SAY_PURGE_KEPT.format(n=2))
+w_ = audit.SAY_REGRAB_WAITING.format(app="Sonarr")   # QA r4 L11: a re-download whose app did not answer when its wait was over
+check("re-download waiting on an app: the sentence is the pinned one", w_ == "waiting on Sonarr: it did not answer on the last audit, so nobody could ask whether a new copy arrived. The original stays safe in the trash, and the next audit asks again.", w_)
+lint("re-download waiting on an app", w_[0].upper() + w_[1:])
 # #98: a content check that ran out of time, as Actions and the failed-jobs list say it
 check("content check out of time: the sentence is the pinned one", audit.say_verify_slow() == "The content check took over 30 minutes, so nothing was decided. A GPU or a smaller speech-to-text model makes it quick.", audit.say_verify_slow())
 lint("content check out of time (Actions)", audit.say_verify_slow()); lint("content check out of time (failed jobs)", audit.plain_failure("verify", "FAILED " + audit.say_verify_slow()) + " Retry runs it again once that is sorted.")

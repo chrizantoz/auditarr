@@ -465,6 +465,7 @@ def validate_setting(name, value):
         value = ",".join(folders)
     return value
 # ORPHAN_SKIP (#97): folders the walk for unknown files leaves alone. Plain sentences, linted and pinned in tests/plain_language.py.
+SAY_SKIP_ONE_FOLDER = "Send one folder at a time, on one line. A folder name with a line break, or with a comma right before a /, cannot be on this list."
 SAY_SKIP_FULL_PATH = "Write each folder as a full path that starts with /, for example /data/media/tv/Anime."
 SAY_SKIP_NO_UP = "A folder may not contain .. (one level up); write the full path to it instead."
 SAY_SKIP_NOT_ALL = "Skipping / would leave nothing to check; to stop looking for unknown files everywhere, switch the check off on the container."
@@ -1104,9 +1105,11 @@ def stuck_pass(conn, apps, upsert, now=None):
     if not p_key or setting("INDEXER_CHECK") != "on": asked.add(("prowlarr", "health"))   # not asked on purpose: rows from an earlier night close
     else:
         try:
-            ans = prowlarr_answers(p_url, p_key, now); asked.add(("prowlarr", "health")); dep_status("prowlarr", True)
+            ans = prowlarr_answers(p_url, p_key, now)
             named = arr_named_indexers([h for ev in MISSING_EV.values() for h in ev.get("health") or []])
-            for fid, code, sev, label, folder, detail in prowlarr_rows(*ans, now, named):
+            p_rows = prowlarr_rows(*ans, now, named)
+            asked.add(("prowlarr", "health")); dep_status("prowlarr", True)   # QA r4 L1: asked only once its answer was read to the end; one that cannot be read keeps the open rows, like a Prowlarr that is down
+            for fid, code, sev, label, folder, detail in p_rows:
                 upsert("prowlarr", fid, code, sev, label, folder, detail); links.append(("prowlarr", fid, None, p_url)); n += 1
         except Exception as e: log("prowlarr indexers:", repr(e)); dep_status("prowlarr", False, repr(e))
     conn.executemany("INSERT OR REPLACE INTO links VALUES(?,?,?,?)", links)
@@ -1345,9 +1348,14 @@ def db():
     c.execute("""CREATE TABLE IF NOT EXISTS regrab(id INTEGER PRIMARY KEY, ts REAL, app TEXT, kind TEXT, parent_id INTEGER, fid INTEGER, ep_ids TEXT, label TEXT,
         orig_path TEXT, trash_dest TEXT, code TEXT, status TEXT, note TEXT, checked_at REAL, actor TEXT)""")
     c.commit(); return c
+REGRAB_PENDING = "waiting for the arr to import a replacement"
+# QA r4 L11: the wait is over, but the app did not answer on this audit - nobody could ask it whether a new copy arrived. The re-download stays pending
+# (so its original stays in the trash, see regrab_keeps) with this as its note, and the page shows "waiting on <App>" until the app answers.
+SAY_REGRAB_WAITING = "waiting on {app}: it did not answer on the last audit, so nobody could ask whether a new copy arrived. The original stays safe in the trash, and the next audit asks again."
+def regrab_waiting_on(app, status, note): return app.capitalize() if status == "pending" and note == SAY_REGRAB_WAITING.format(app=app.capitalize()) else ""
 def record_regrab(conn, app, kind, parent_id, fid, ep_ids, label, orig_path, dest, code, actor):
-    conn.execute("INSERT INTO regrab(ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,status,note,actor) VALUES(?,?,?,?,?,?,?,?,?,?,'pending','waiting for the arr to import a replacement',?)",
-                 (time.time(), app, kind, parent_id, fid, json.dumps(ep_ids or []), label, orig_path, dest, code, actor)); conn.commit()
+    conn.execute("INSERT INTO regrab(ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,status,note,actor) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
+                 (time.time(), app, kind, parent_id, fid, json.dumps(ep_ids or []), label, orig_path, dest, code, REGRAB_PENDING, actor)); conn.commit()
 def sample_hash(path, chunk=4 << 20):
     """Cheap fingerprint of a large media file: size + sha256 of the first, middle and last 4 MB (the MP4 index lives at one end)."""
     h = hashlib.sha256(); size = os.path.getsize(path); h.update(str(size).encode())
@@ -1434,16 +1442,28 @@ def reopen_restored(conn, apps, app, kind, pid, old_fid, orig, ts, started):
     for code, sev, label, detail in old:
         upsert_finding(conn, hashlib.sha1(f"{app}|{fid}|{code}".encode()).hexdigest()[:16], app, fid, code, sev, label, orig, detail, started)
     conn.commit(); return len(old)
+def regrab_waits(conn, rid, app, fid, label, code, note0, started):
+    """L11: this pending re-download's wait is over and its app did not answer. Say so on the row (once in Actions, one log line a night); it stays pending."""
+    waiting = SAY_REGRAB_WAITING.format(app=app.capitalize())
+    if note0 != waiting:
+        conn.execute("UPDATE regrab SET note=?, checked_at=? WHERE id=?", (waiting, started, rid)); record_action(conn, "on", "regrab-check", app, fid, label, f"{code} re-grab outcome", waiting)
+    log(f"re-download of {label}: the wait is over, but {app} did not answer - nothing is put back tonight, asked again on the next audit")
+def regrabs_unasked(conn, started):
+    """L11, for an audit that stops because no app listed anything (check_regrabs never runs then): the re-downloads whose wait is over still say whom they wait on."""
+    wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
+    for rid, ts, app, fid, label, code, note0 in conn.execute("SELECT id,ts,app,fid,label,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall():
+        if (started - ts) > wait * 86400 and app not in NOFILE: regrab_waits(conn, rid, app, fid, label, code, note0, started)
+    conn.commit()
 def check_regrabs(conn, apps, items, found, started):
     """Close the loop on every pending re-grab: did the arr import a replacement, and is it actually better?
     found = {(app, fid): set(check codes)} from this run. Returns human lines for the notification."""
-    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
+    rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
     if not rows: return []
     by_parent = {}
     for it in items: by_parent.setdefault((it["app"], it["parent_id"]), []).append(it)
     out = []; wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
-    for rid, ts, app, kind, pid, fid, ep_ids, label, orig, dest, code in rows:
-        eps = set(json.loads(ep_ids or "[]")); cur = None
+    for rid, ts, app, kind, pid, fid, ep_ids, label, orig, dest, code, note0 in rows:
+        eps = set(json.loads(ep_ids or "[]")); cur = None; waiting = SAY_REGRAB_WAITING.format(app=app.capitalize())
         for it in by_parent.get((app, pid), []):
             if kind == "movie" or (eps & set(it["ep_ids"])): cur = it; break
         status = note = None; norm = os.path.normpath(orig or "")
@@ -1461,6 +1481,11 @@ def check_regrabs(conn, apps, items, found, started):
                 if code in codes: status, note = "same_defect", f"replacement {os.path.basename(cur['path'])} still has {code}{same_rel}; original stays in the trash until purge"
                 else: status, note = "imported", f"replacement {os.path.basename(cur['path'])} passes {code}" + (f" (other findings: {', '.join(sorted(codes))})" if codes else " - clean")
             elif same_path and os.path.exists(cur["path"]): status, note = "restored", "original is back in place (restored by hand or via the UI)"
+        if status is None and (started - ts) > wait * 86400 and cur is None and app not in NOFILE:   # QA r4 L11: the app did not answer for this title
+            # (it is down, or its list broke off partway: M4). "It lists no file" was not said by anyone, so nothing is put back tonight: a new copy
+            # imported under another name would end up next to the restored original. The next audit asks again.
+            regrab_waits(conn, rid, app, fid, label, code, note0, started); continue
+        if status is None and note0 == waiting: conn.execute("UPDATE regrab SET note=? WHERE id=?", (REGRAB_PENDING, rid))   # the app answers again and there is still time: an ordinary wait
         if status is None and (started - ts) > wait * 86400:
             if dest and os.path.isfile(dest) and not os.path.exists(orig):
                 try:
@@ -1522,7 +1547,14 @@ def probe_all(conn, items):
         if r: it["probe_ok"] = bool(r[0]); it["probe"] = json.loads(r[1])
     return len(todo)
 FILE_GONE_GROUP = 3   # #139: this many titles gone from one folder are one row about the folder
-def file_gone_fid(app, folder): return -(2_000_000_000 + int(hashlib.sha1(f"{app}|{folder}".encode()).hexdigest()[:7], 16))   # far below any -(episode id)
+def file_gone_fid(app, folder, night=None):
+    """The folder row's number, far below any -(episode id). QA r4 L5: it also carries the night the loss was first seen, so a row that was ignored
+    stands for that night's loss only; a later loss in the same folder is another row. No night = a loss noted before nights were kept: the old number."""
+    return -(2_000_000_000 + int(hashlib.sha1(f"{app}|{folder}|{night}".encode() if night else f"{app}|{folder}".encode()).hexdigest()[:7], 16))
+def file_gone_nights(conn):
+    """{"app|id": "YYYY-MM-DD"}: the day of the audit that first saw each loss. Set once, when the title joins the 'file gone' list, and kept as long as it is on it."""
+    try: v = json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone_night'").fetchone() or ["{}"])[0]); return v if isinstance(v, dict) else {}
+    except ValueError: return {}
 def file_gone_state(conn):
     try: return json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone'").fetchone() or ["{}"])[0]) or {}
     except ValueError: return {}
@@ -1570,6 +1602,9 @@ def file_gone_pass(conn, items, missing, started, apps=None):
         for i in ids.split(","):
             if i and int(i) in NOFILE.get(app, {}): gone.setdefault(f"{app}|{i}", [path, seen])
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone),))
+    nights = file_gone_nights(conn); night = datetime.datetime.fromtimestamp(started).strftime("%Y-%m-%d")   # L5: fixed per loss, not per run
+    nights = {k: (nights[k] if k in state else night) for k in gone if k not in state or k in nights}   # one already on the list without a night (from before the upgrade) stays without
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone_night', ?)", (json.dumps(nights),))
     stamp = [(started, f"{it['app']}|{','.join(str(i) for i in (it.get('ep_ids') or [])) if it['kind'] == 'series' else it['parent_id']}", it["path"]) for it in items if it.get("path")]
     for n in range(0, len(stamp), 2000): conn.executemany("UPDATE probe SET seen=?, owner=? WHERE path=?", stamp[n:n + 2000]); conn.commit()   # short bursts: a button pressed meanwhile gets through
     conn.commit(); return gone
@@ -1586,13 +1621,14 @@ def file_gone_titles(gone, missing):
         if m is None and len(g) >= 6 and app in NOFILE: m = dict(app=app, id=i, parent_id=g[2], label=g[3], path=g[4], unmonitored=g[5])
         if m: out.append(m)
     return sorted(out, key=lambda m: (m["app"], m["label"]))
-def file_gone_rows(gone, missing):
-    """-> ([(app, fid, severity, label, path, detail)], {(app, id)} these rows speak for). FILE_GONE_GROUP or more from one folder are one row about the folder."""
-    by = {}; rows = []; covered = set(); when = lambda ts: datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+def file_gone_rows(gone, missing, nights=None):
+    """-> ([(app, fid, severity, label, path, detail)], {(app, id)} these rows speak for). FILE_GONE_GROUP or more from one folder are one row about the folder.
+    L5: 'from one folder' means lost there on the same night (nights = file_gone_nights). What went on a later night is a loss of its own, with its own row."""
+    by = {}; nights = nights or {}; rows = []; covered = set(); when = lambda ts: datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
     for m in missing:
         g = gone.get(f"{m['app']}|{m['id']}")
-        if g and m["app"] not in SKIP_MISSING_APPS: by.setdefault((m["app"], m["parent_id"], os.path.dirname(g[0])), []).append((m, g)); covered.add((m["app"], m["id"]))
-    for (app, pid, folder), ms in by.items():
+        if g and m["app"] not in SKIP_MISSING_APPS: by.setdefault((m["app"], m["parent_id"], os.path.dirname(g[0]), nights.get(f"{m['app']}|{m['id']}")), []).append((m, g)); covered.add((m["app"], m["id"]))
+    for (app, pid, folder, night), ms in by.items():
         tail = f"{app.capitalize()}'s History says what removed it (look for 'missing from disk'); a search brings it back"
         own_tail = tail
         for grp_ in ([ms] if len(ms) >= FILE_GONE_GROUP else [[x] for x in ms]):
@@ -1601,7 +1637,7 @@ def file_gone_rows(gone, missing):
             if len(grp_) == 1: rows.append((app, -ids[0], "low" if queued else "medium", grp_[0][0]["label"], grp_[0][1][0], f"had a file until {when(seen)}, none now: {grp_[0][1][0]} | {status} - {tail}"))
             else:
                 names = [m["label"].split()[-1] for m, _ in grp_]; title = (ARR_TITLES.get(app, {}).get(pid) or [grp_[0][0]["label"].rsplit(" ", 1)[0]])[0]
-                rows.append((app, file_gone_fid(app, folder), "low" if queued else "medium", f"{title} - {os.path.basename(folder)}", folder,
+                rows.append((app, file_gone_fid(app, folder, night), "low" if queued else "medium", f"{title} - {os.path.basename(folder)}", folder,
                              f"{len(grp_)} files gone from this folder since {when(seen)} ({', '.join(names[:8])}{f' and {len(names) - 8} more' if len(names) > 8 else ''}), none now: {folder} | {status} - {tail}"))
     return rows, covered
 def external_subs(path):
@@ -2312,6 +2348,9 @@ def gave_up(conn):
 # before the press; the first time that check looks at the fixed file again, its answer is noted too. The same answer on the very file the fix left
 # (same size and mtime) retires that button for that file: the row says when it was tried and what to try next. A changed file brings it back.
 # Whatever cannot be measured (no detail, a file that cannot be read, a fix that only queued a job) changes nothing: the button stays as before.
+# QA r4 L6, Re-time: "the very file" is the subtitle file the row names (its size and mtime), not the video - another subtitle file is another try -
+# and "the same answer" compares the lateness rounded to the nearest half second (3.1 s and 3.2 s are both 3.0 s; a quarter rounds up, 3.25 s is 3.5 s),
+# because two measurements of the same subtitles differ by a tenth. A track built into the video is still the video file.
 RETIRE_NEXT = {"subsync_fix": "'Find subtitles' gets a different file, or 'Make AI subtitles' makes one from the audio.", "fixsync": "'Download a better copy' gets a different release.",
                "subtag": "'Find subtitles' gets a separate subtitle file, or 'Make AI subtitles' makes one.", "fixheader": "", "remuxmkv": "", "fixtag": "",
                ("fixtag", "UND_AUDIO_NO_SUBS"): "'Detect the language' listens to the audio and labels what it hears."}
@@ -2319,26 +2358,35 @@ def check_said(detail):
     """What a check said, without what may differ between two looks at the same file: the row's verdict/working prefix, sample counts in brackets."""
     d = re.sub(r"^\[[^\]]*\] \|\| ", "", str(detail or "")); d = re.sub(r"\s*\([^)]*\)", "", d); d = re.sub(r";[^|;]*second look", "", d)
     return " ".join(d.split())
+def tried_file(kind, f):
+    """The file a fix button's try is about: the row's file; for Re-time the subtitle file the row names (L6)."""
+    m = re.search(r"src=sidecar:(.+?)(?: \||$)", str(f.get("detail") or "")) if kind == "subsync_fix" else None
+    if m: return m.group(1)   # L6: the subtitle file
+    return f["path"]
+def tried_said(kind, detail):
+    """check_said for a fix button's before/after. Re-time: the lateness to the nearest half second (L6; halves of a half round up)."""
+    d = check_said(detail)
+    return re.sub(r"(\d+(?:\.\d+)?)s (late|early)", lambda m: f"{int(float(m.group(1)) * 2 + 0.5) / 2:.1f}s {m.group(2)}", d) if kind == "subsync_fix" else d
 def _size_mtime(path):
     try: st = os.stat(path); return (st.st_size, st.st_mtime)
     except OSError: return None
 def fix_tried(conn, kind, f, now=None):
     """A fix button finished on this file: note what its check said before the press, and which file (size, mtime) the fix left behind."""
     if kind not in RETIRE_NEXT or not f or not f.get("path") or not check_said(f.get("detail")): return
-    sm = _size_mtime(f["path"])
-    if sm: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", (kind, f["path"], f.get("check"), check_said(f["detail"]), sm[0], sm[1], now or time.time()))
+    sm = _size_mtime(tried_file(kind, f))
+    if sm: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", (kind, f["path"], f.get("check"), tried_said(kind, f["detail"]), sm[0], sm[1], now or time.time()))
 def fix_looked_again(conn, code, path, detail, started):
     """A check wrote its finding. Its first look after a fix, at the very file the fix left, is the 'after'. A changed file drops the note."""
     for kind, size, mt, ts in conn.execute("SELECT kind, size, mtime, ts FROM fixtry WHERE path=? AND check_code=? AND after IS NULL", (path, code)).fetchall():
         if float(started) <= ts: continue   # this look began before the fix was done: it may have read the old file
-        if _size_mtime(path) != (size, mt): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", (kind, path)); continue
-        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (check_said(detail), kind, path))
+        if _size_mtime(tried_file(kind, dict(path=path, detail=detail))) != (size, mt): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", (kind, path)); continue
+        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (tried_said(kind, detail), kind, path))
 def fix_retired(conn, f):
     """{kind: sentence} for the fix buttons this row no longer offers: tried on this very file, and its check said the same afterwards. Reads only."""
     out = {}
     if not f or not f.get("path"): return out
     for kind, size, mt, ts, after in conn.execute("SELECT kind, size, mtime, ts, after FROM fixtry WHERE path=? AND check_code=? AND after IS NOT NULL AND after=before", (f["path"], f.get("check"))).fetchall():
-        if after != check_said(f.get("detail")) or _size_mtime(f["path"]) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
+        if after != tried_said(kind, f.get("detail")) or _size_mtime(tried_file(kind, f)) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
         nxt = RETIRE_NEXT.get((kind, f.get("check"))) or RETIRE_NEXT.get(kind)
         out[kind] = f"Tried on {time.strftime('%Y-%m-%d', time.localtime(ts))}, no change." + (f" Next: {nxt}" if nxt else "")
     return out
@@ -2766,10 +2814,11 @@ def ui_archive(conn, body, actor):
     if kind == "series" and season is None: return 400, {"error": "which season? The id of a series needs one, for example sonarr|12|3"}   # before anything is sent to the app
     if kind == "series":
         srs = api(base, key, f"series/{pid}")
+        files = [f for f in api(base, key, f"episodefile?seriesId={pid}") if f.get("seasonNumber") == season]
+        if not files and not any(se.get("seasonNumber") == season for se in srs.get("seasons") or []): return 404, {"error": f"{srs.get('title') or 'That show'} has no season {season}. Nothing was changed."}   # QA r4 L7: before anything is written to the app
         for se in srs.get("seasons", []):
             if se.get("seasonNumber") == season: se["monitored"] = False
         api(base, key, f"series/{pid}", "PUT", srs)
-        files = [f for f in api(base, key, f"episodefile?seriesId={pid}") if f.get("seasonNumber") == season]
         label = f"{srs['title']} S{season:02d}"
     else:
         mv = api(base, key, f"movie/{pid}"); mv["monitored"] = False; api(base, key, f"movie/{pid}", "PUT", mv)
@@ -2849,7 +2898,7 @@ def run_once():
     log(f"run start (ARR_RESCAN={cfg('ARR_RESCAN',ARR_RESCAN)} DEDUPE={cfg('DEDUPE',DEDUPE)} REMEDIATE={cfg('REMEDIATE',REMEDIATE)} PAPERCLIP={cfg('PAPERCLIP',PAPERCLIP)} PLEX={setting('PLEX_CHECK')}/{setting('PLEX_REFRESH')} overrides={OVR} saved={SETTINGS})")
     PROGRESS["actions"] = []; PROGRESS["recent"] = []; PROGRESS["trial"] = None; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
     apps = arr_apps(); items, roots = collect(apps); remember_roots(conn, apps, roots)   # #97: Setup and Settings say when a skipped folder lies outside them
-    if not items: log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
+    if not items: regrabs_unasked(conn, started); log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
     if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
@@ -2884,7 +2933,7 @@ def run_once():
         n_sd += conn.execute("UPDATE finding SET severity='low', detail=? || ' || ' || detail WHERE app=? AND label=? AND check_code=? AND resolved_at IS NULL AND detail NOT LIKE '[two releases agree%'",
                              (f"[two releases agree: the re-grabbed replacement has the same {code_} - probably not a defect; re-grab hidden, ignore it if you agree]", app_, label_, code_)).rowcount
     if n_sd: conn.commit(); log(f"same-defect: {n_sd} finding(s) downgraded to low (two releases agree)")
-    gone_ = file_gone_pass(conn, items, MISSING, started, apps); gone_rows, gone_ids = file_gone_rows(gone_, file_gone_titles(gone_, MISSING))
+    gone_ = file_gone_pass(conn, items, MISSING, started, apps); gone_rows, gone_ids = file_gone_rows(gone_, file_gone_titles(gone_, MISSING), file_gone_nights(conn))
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone_),)); conn.commit()   # M5: with each title's name, as file_gone_titles left it   # #139: a file that was here on the last run is its own kind, not "may not exist on your indexers"
     for app_, fid_, sev_, label_, path_, detail_ in gone_rows: upsert(app_, fid_, "FILE_GONE", sev_, label_, path_, detail_)
     if gone_rows: log(f"file gone: {len(gone_ids)} title(s) had a file on the last run and have none now ({len(gone_rows)} row(s))")
@@ -3162,13 +3211,20 @@ def upsert_finding(conn, fidh, app, fid, code, sev, label, path, detail, started
     conn.execute(f"UPDATE finding SET last_seen=?, detail=?, severity=?, label=?, path=?{', seen_runs=seen_runs+1' if count_run else ''} WHERE id=?", (started, detail, sev, label, path, fidh)); return "kept"
 def resolve_finding(conn, fid, note=None):
     conn.execute("UPDATE finding SET resolved_at=? WHERE id=?", (time.time(), fid)); conn.commit()
+IGNORE_SHOW_MAX = 300   # characters of a title in an ignore rule sent by the page
 def add_ignore_rule(line):
+    line = " ".join(line.splitlines())   # QA r4 L8: one rule is one line, whatever a title or a request carries
     line = line.strip(); cut = line.find(" #"); key = (line[:cut] if cut >= 0 else line).strip()   # comment after the rule; plain split, no regex on user text
     if os.path.exists(IGNORE_FILE) and any(re.split(r"(?:^|\s+)#", l.strip(), maxsplit=1)[0].strip() == key for l in open(IGNORE_FILE)): return   # already there
     lead = "\n" if os.path.exists(IGNORE_FILE) and os.path.getsize(IGNORE_FILE) and open(IGNORE_FILE, "rb").read()[-1:] not in (b"\n", b"\r") else ""   # a file saved without a last newline: the rule must not glue onto its last line
     with open(IGNORE_FILE, "a") as f: f.write(lead + line.rstrip() + "\n")
 def ui_ignore(conn, body, actor):
     """{id} -> silence this finding; {code, show} -> silence that check for every title starting with show."""
+    if body.get("code") and not body.get("id"):   # QA r4 L8: what is written to ignore.txt is a check that exists and a title on one line
+        body = dict(body, code=body["code"].strip().upper())
+        if body["code"] not in CHECK_NAMES: return 400, {"error": "There is no check with that code. Nothing was written."}
+        show_ = body.get("show") or ""
+        if len(show_) > IGNORE_SHOW_MAX or any(ord(ch) < 32 or ord(ch) == 127 for ch in show_): return 400, {"error": f"The title must be one line of at most {IGNORE_SHOW_MAX} characters. Nothing was written."}
     if body.get("id"):
         f = finding_row(conn, body["id"])
         if not f: return 404, {"error": "finding not found"}
@@ -3284,6 +3340,7 @@ KEY_PLACE = {"plex": "Plex Web → open any item → ⋯ → Get info → View X
 def plain_error(kind, e):
     """U15: turn an exception from talking to a service into (what happened, what to do), in plain words."""
     name = SERVICE_NAMES.get(kind, kind); where = KEY_PLACE.get(kind, f"{name} → Settings → General → Security → API Key.")
+    if isinstance(e, NotThatApp): return f"The address answers, but not as {name}.", f"Check the port, and whether another app or a sign-in page sits at this address. Open it in your browser: it should show {name}."
     if isinstance(e, urllib.error.HTTPError):
         if e.code in (401, 403): return (f"{name} rejected the key." if kind != "plex" else "Plex rejected the token."), f"Copy it again from {where} Paste it here and press Test."
         if e.code == 404: return f"The address answers, but not as {name}.", f"Check the port, and whether {name} runs under a URL base (for example http://host:8989/sonarr)."
@@ -3357,26 +3414,36 @@ def discover_services(extra=None):
         else: key = bool(plex_token())
         out.append(dict(kind=kind, name=SERVICE_NAMES[kind], url=r["url"], key_found=bool(key)))
     return dict(found=out, scanned=len(cands), hosts=list(dict.fromkeys(hosts)))
+class NotThatApp(Exception):
+    """QA r4 L2: the address answered, but what came back is not what this app sends."""
 def test_connection(kind, url, key):
     """One real request to a service with the given address and key. Returns what a person needs to know: reachable?, version, root folders and whether this container can see them, and on failure what happened and what to do."""
     url = (url or "").rstrip("/"); out = {"kind": kind, "ok": False}
+    if url and kind in SERVICE_NAMES and url.split(":", 1)[0].lower() not in ("http", "https"):   # QA r4 L2: a web address only, never a file on this machine
+        out["error"] = "That is not a web address."; out["fix"] = f"Type the address you open {SERVICE_NAMES[kind]} at in your browser. It starts with http:// or https://."; return out
     if not url: out["error"] = "No address yet."; out["fix"] = f"Type the address you open {SERVICE_NAMES.get(kind, kind)} at in your browser, for example http://192.168.1.10:{ {'sonarr': 8989, 'radarr': 7878, 'whisparr': 6969, 'bazarr': 6767, 'plex': 32400}.get(kind, 9696) if kind in SERVICE_NAMES else 80}."; return out
     try:
         if kind in ARR_KINDS:
             if not key: out["error"] = "No API key yet."; out["fix"] = f"Copy it from {KEY_PLACE.get(kind, SERVICE_NAMES[kind] + ' → Settings → General → Security → API Key.')}"; return out
-            st = _probe(f"{url}/api/v3/system/status", {"X-Api-Key": key}); out.update(ok=True, version=st.get("version"), name=(st.get("instanceName") if kind == "sportarr" else None) or st.get("appName") or kind)   # Sportarr answers "Sonarr" as appName
+            st = _probe(f"{url}/api/v3/system/status", {"X-Api-Key": key})
+            if not isinstance(st, dict): raise NotThatApp()
+            out.update(ok=True, version=st.get("version"), name=(st.get("instanceName") if kind == "sportarr" else None) or st.get("appName") or kind)   # Sportarr answers "Sonarr" as appName
             roots = [r.get("path") for r in (_probe(f"{url}/api/v3/rootfolder", {"X-Api-Key": key}) or []) if isinstance(r, dict)]
             out["roots"] = [{"path": r, "visible": bool(r) and os.path.isdir(r)} for r in roots]
         elif kind == "bazarr":
             if not key: out["error"] = "No API key yet."; out["fix"] = f"Copy it from {KEY_PLACE['bazarr']}"; return out
             st = _probe(f"{url}/api/system/status", {"X-API-KEY": key}); d = st.get("data", st) if isinstance(st, dict) else {}
+            if not isinstance(d, dict) or not (d.get("bazarr_version") or d.get("version")): raise NotThatApp()   # QA r4 L2: any page that answers 200 is not Bazarr
             out.update(ok=True, version=d.get("bazarr_version") or d.get("version"), name="Bazarr")
         elif kind == "prowlarr":
             if not key: out["error"] = "No API key yet."; out["fix"] = "Copy it from Prowlarr → Settings → General → Security → API Key."; return out
-            st = _probe(f"{url}/api/v1/system/status", {"X-Api-Key": key}); out.update(ok=True, version=st.get("version"), name="Prowlarr")
+            st = _probe(f"{url}/api/v1/system/status", {"X-Api-Key": key})
+            if not isinstance(st, dict): raise NotThatApp()
+            out.update(ok=True, version=st.get("version"), name="Prowlarr")
         elif kind == "plex":
             if not key: out["error"] = "No token yet."; out["fix"] = KEY_PLACE["plex"]; return out
             idn = _probe(f"{url}/identity?X-Plex-Token={key}", {"Accept": "application/json"}); mc = idn.get("MediaContainer", {}) if isinstance(idn, dict) else {}
+            if not isinstance(mc, dict) or not mc.get("machineIdentifier"): raise NotThatApp()   # QA r4 L2: any page that answers 200 is not Plex
             out.update(ok=True, version=mc.get("version"), name="Plex", machine=mc.get("machineIdentifier"))
             secs = _probe(f"{url}/library/sections?X-Plex-Token={key}", {"Accept": "application/json"}); locs = []
             for sct in (secs.get("MediaContainer", {}).get("Directory", []) if isinstance(secs, dict) else []):
@@ -3596,7 +3663,8 @@ def audit_one(app, parent_id, path, reason, job=None):
         prev = dict(PROGRESS); probe_all(conn, items)
         for k_, v_ in prev.items(): PROGRESS[k_] = v_
         bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores(); load_hardsub(conn); profile = series_language_profile(items); rt_profile = season_runtime_profile(items); started = time.time(); out = []
-        targets = [it for it in items if not paths or os.path.normpath(it.get("path") or "") in paths] or items
+        named = [it for it in items if paths and os.path.normpath(it.get("path") or "") in paths]   # the files the messages named, as the arr lists them now
+        targets = named or items
         for it in targets:
             for code, sev, detail in check(it, bz_eps, bz_movs, profile, rt_profile):
                 fidh = hashlib.sha1(f"{app}|{it['fid']}|{code}".encode()).hexdigest()[:16]
@@ -3618,9 +3686,13 @@ def audit_one(app, parent_id, path, reason, job=None):
         mins = int(setting("AUTO_WHISPER_IMPORT_MINUTES") or 0)   # F14: give Bazarr a short head start, then make AI subtitles the same day
         if mins > 0 and gate(setting("AUTO_WHISPER"), "AUTO_WHISPER") == "on" and any(c in ("NO_SUBS", "UND_AUDIO_NO_SUBS") for _, c, _, _ in out):
             bare = {l for _, c, l, _ in out if c in ("NO_SUBS", "UND_AUDIO_NO_SUBS")}
-            for it0 in ([it for it in targets if it["label"] in bare] if job is not None else targets[:1]):   # #140: each file of a pack that has no subtitles, not only the first one listed
+            # #140: each file of a pack that has no subtitles, not only the first one listed. Only files a message named: when none of them is listed
+            # (the arr still renaming) the check falls back to every file of the title, and a follow-up for each would queue AI subtitles for the whole show.
+            later = [it for it in (named if paths else targets[:1]) if it["label"] in bare] if job is not None else targets[:1]
+            for it0 in later:
                 t_ = threading.Timer(mins * 60, whisper_followup, (app, it0["fid"], it0["path"], it0["label"], mins, time.time())); t_.daemon = True; t_.start()
-            log(f"import hook: {label} has no subtitles - AI subtitles in {mins} min unless Bazarr finds some")
+            if later: log(f"import hook: {label} has no subtitles - AI subtitles in {mins} min unless Bazarr finds some")
+            else: log(f"import hook: {label} - the imported file is not listed yet, so no AI subtitles are queued from here; the nightly run covers it")
         if job is not None: job["label"] = label; _job_save(job)   # the jobs table then names what was checked and finds its outcome
     except Exception as e: note_error("import hook failed:", repr(e)); return "failed"
     finally: conn.close()
@@ -3839,10 +3911,10 @@ def _ui_act(conn, body, actor):
     apps = arr_apps(); path = f["path"]
     if action == "quarantine":
         if f["check"] not in ("DUPLICATE_VIDEO", "ORPHAN_FILE", "SAMPLE_FILE") and f["app"] == "disk": return 400, {"error": "quarantine is for unmanaged files; use regrab for arr files"}
+        if f["app"] != "disk":   # QA r4 L3: before the 'already gone' answer below, which closes the row: a row about an indexer, a download or a missing episode has no file to move
+            return 400, {"error": "this file is managed by an arr - use regrab so the arr knows" if path and os.path.isfile(path) else "This row is not about a file, so there is nothing to move to the trash."}
         if not path or not os.path.exists(path):
             resolve_finding(conn, fid); refresh_reports(conn); return 200, {"ok": True, "already_gone": True, "note": "file was already moved/removed; finding cleared"}
-        if f["app"] != "disk":
-            return 400, {"error": "this file is managed by an arr - use regrab so the arr knows"}
         if f["check"] == "DUPLICATE_VIDEO":
             m = re.search(r"s(\d{1,2})e(\d{1,3})", os.path.basename(path).lower()); d = os.path.dirname(path)
             twins = [n_ for n_ in os.listdir(d) if n_ != os.path.basename(path) and m and re.search(rf"s0*{int(m.group(1))}e0*{int(m.group(2))}\b", n_.lower()) and os.path.splitext(n_)[1].lower() in VIDEO_EXT] if os.path.isdir(d) else []
@@ -3947,8 +4019,9 @@ def _ui_act(conn, body, actor):
     if action == "search":
         if f["check"] not in ("MISSING_EPISODE", "MISSING_MOVIE", "MISSING_SCENE", "FILE_GONE") or f["app"] not in apps: return 400, {"error": "search is for missing episodes/movies"}
         base, key, kind = apps[f["app"]]; tids = [-int(f["fid"])]
-        if f["check"] == "FILE_GONE" and int(f["fid"]) == file_gone_fid(f["app"], f["path"]):   # #139: a folder row searches every title it speaks for
-            tids = sorted(int(k.split("|")[1]) for k, v in file_gone_state(conn).items() if k.split("|")[0] == f["app"] and os.path.dirname(v[0]) == f["path"])[:100]
+        if f["check"] == "FILE_GONE" and int(f["fid"]) <= -2_000_000_000:   # #139: a folder row searches every title it speaks for (L5: the ones lost on its night)
+            nights_ = file_gone_nights(conn)
+            tids = sorted(int(k.split("|")[1]) for k, v in file_gone_state(conn).items() if k.split("|")[0] == f["app"] and os.path.dirname(v[0]) == f["path"] and file_gone_fid(f["app"], f["path"], nights_.get(k)) == int(f["fid"]))[:100]
             if not tids: return 409, {"error": "nothing left to search for in this folder - the next audit closes the row"}
         cmd = {"name": "EpisodeSearch", "episodeIds": tids} if kind == "series" else {"name": "MoviesSearch", "movieIds": tids}
         r = api(base, key, "command", "POST", cmd, timeout=60)
@@ -5465,7 +5538,7 @@ def ui_state(conn):
     n, tot = trash_stats(); latest["trash"] = dict(files=n, gb=round(tot / 1e9, 1), keep=TRASH_KEEP, dir=TRASH_DIR)
     latest["progress"] = dict(PROGRESS, say=progress_say(PROGRESS)); latest["gates"] = dict(ARR_RESCAN=ARR_RESCAN, DEDUPE=DEDUPE, REMEDIATE=REMEDIATE, PAPERCLIP=PAPERCLIP, PLEX_CHECK=PLEX_CHECK, PLEX_REFRESH=PLEX_REFRESH)
     latest["ignore_rules"] = open(IGNORE_FILE).read() if os.path.exists(IGNORE_FILE) else ""
-    latest["regrabs"] = [dict(ts=datetime.datetime.fromtimestamp(r[0]).isoformat(timespec="minutes"), app=r[1], label=r[2], code=r[3], status=r[4], note=r[5], actor=r[6],
+    latest["regrabs"] = [dict(ts=datetime.datetime.fromtimestamp(r[0]).isoformat(timespec="minutes"), app=r[1], label=r[2], code=r[3], status=r[4], note=r[5], actor=r[6], waiting_on=regrab_waiting_on(r[1], r[4], r[5]),
                               checked=datetime.datetime.fromtimestamp(r[7]).isoformat(timespec="minutes") if r[7] else "", orig=r[8], wait_days=float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)))
                          for r in conn.execute("SELECT ts,app,label,code,status,note,actor,checked_at,orig_path FROM regrab ORDER BY ts DESC LIMIT 100")]
     latest["health"] = health_info(); latest["sub_queue"] = SUB_Q.qsize()
@@ -5561,8 +5634,8 @@ def today_summary(conn, since=None):
             if (app_, afid_) in up and len([n for n in needs if n.get("upcoming")]) < 8: needs.append(dict(kind="finding", sev=sev, check=code, name=check_name(code), title=label, why="Up next in Plex. " + plain_sentence(code, sev, label, detail), id=fid, upcoming=True)); seen_ids.add(fid)
     for sev, code, label, detail, fid in conn.execute("SELECT severity, check_code, label, detail, id FROM finding WHERE resolved_at IS NULL AND severity IN ('high','critical') AND detail NOT LIKE '[working:%' ORDER BY first_seen DESC LIMIT 20"):
         if fid not in seen_ids: needs.append(dict(kind="finding", sev=sev, check=code, name=check_name(code), title=label, why=plain_sentence(code, sev, label, detail), id=fid))
-    for label, code, note in conn.execute("SELECT label, code, note FROM regrab WHERE status='pending' AND ts < ?", (now - (float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)) - 1) * 86400,)):
-        needs.append(dict(kind="regrab", sev="medium", check=code, title=label, why="re-grab has not produced a file; the original comes back automatically within a day"))
+    for label, code, note, app_ in conn.execute("SELECT label, code, note, app FROM regrab WHERE status='pending' AND ts < ?", (now - (float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)) - 1) * 86400,)):
+        needs.append(dict(kind="regrab", sev="medium", check=code, title=label, why=(note[0].upper() + note[1:]) if regrab_waiting_on(app_, "pending", note) else "re-grab has not produced a file; the original comes back automatically within a day"))   # L11: a dead app must not leave the original in the trash silently
     uf = {}
     for (l,) in conn.execute("SELECT label FROM finding WHERE resolved_at IS NULL AND check_code IN ('MISSING_EPISODE','MISSING_MOVIE') AND severity='medium' AND first_seen < ?", (now - 14 * 86400,)):
         s_ = l.rsplit(" S", 1)[0]; uf[s_] = uf.get(s_, 0) + 1
@@ -5696,6 +5769,7 @@ def ui_orphan_skip(conn, body, actor):
     """POST /api/orphan_skip {folder, remove}: put one folder on ORPHAN_SKIP (the 'Skip this folder' button) or take it off again (its Undo).
     Saved through ui_settings_post, so it is checked, stored and shown exactly like a change made on the Settings tab."""
     raw = str(body.get("folder") or "").strip(); remove = bool(body.get("remove"))
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or len(split_paths(raw)) > 1: return 400, {"error": SAY_SKIP_ONE_FOLDER}   # QA r4 L8: one folder on one line; the saved list is split at ',/' and must read back the same
     guard_write(f"{'unskip' if remove else 'skip'} folder {raw}")   # a read-only copy changes nothing, this list included
     try: folder = norm_skip(raw)
     except ValueError as e: return 400, {"error": str(e)}
@@ -5956,7 +6030,7 @@ class Handler(SimpleHTTPRequestHandler):
             m_ = re.search(r"[?&]id=([0-9a-f]{8,20})", self.path); c_ = db()
             try: row = c_.execute("SELECT path, detail FROM finding WHERE id=?", (m_.group(1) if m_ else "",)).fetchone()
             finally: c_.close()
-            if not row or not row[0] or not os.path.exists(row[0]): return self._json(404, {"error": "no file for that row"})
+            if not row or not row[0] or not os.path.isfile(row[0]) or os.path.splitext(row[0])[1].lower() not in VIDEO_EXT: return self._json(404, {"error": "no file for that row"})   # QA r4 L10: a folder or another kind of file has no picture to show
             t_ = re.search(r"seen at (\d+)s", row[1] or ""); at = t_.group(1) if t_ else "60"
             jpg = subprocess.run(["ffmpeg", "-v", "error", "-ss", at, "-i", row[0], "-frames:v", "1", "-vf", "crop=iw:ih*0.34:0:ih*0.66,scale=min(960\\,iw):-2", "-f", "image2", "-c:v", "mjpeg", "-q:v", "4", "-"], capture_output=True, timeout=60).stdout
             if not jpg: return self._json(500, {"error": "could not read a frame from the file"})
@@ -6003,11 +6077,17 @@ class Handler(SimpleHTTPRequestHandler):
             if not ok_tok: return self._json(403, {"error": "bad or missing token - connect the hook from the Setup page"})
             try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except Exception: return self._json(400, {"error": "bad json"})
+            if not isinstance(body, dict): return self._json(400, {"error": "Send one JSON object, the way Sonarr and Radarr do. This was something else."})   # QA r4 L4
             app = p.split("/")[2] if len(p.split("/")) > 2 else "sonarr"; ev = body.get("eventType") or ""
+            if not isinstance(ev, str): return self._json(400, {"error": '"eventType" must be text.'})
             if ev == "Test": return self._json(200, {"ok": True, "hook": HOOK_MARK, "note": "Auditarr hears you"})   # the marker lets the Setup page tell Auditarr from a sign-in page
             if ev not in ("Download", "Upgrade"): return self._json(200, {"ok": True, "ignored": ev})
-            ttl = body.get("series") or body.get("movie") or {}; pid = ttl.get("id"); path = (body.get("episodeFile") or body.get("movieFile") or {}).get("path")
+            ttl = body.get("series") or body.get("movie") or {}; fil = body.get("episodeFile") or body.get("movieFile") or {}
+            if not isinstance(ttl, dict) or not isinstance(fil, dict): return self._json(400, {"error": "The series, movie and file parts of the message must each be a JSON object."})   # QA r4 L4: an answer, never a dropped connection
+            pid = ttl.get("id"); path = fil.get("path")
             if not pid: return self._json(400, {"error": "no series/movie id in the payload"})
+            if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < 2 ** 31: return self._json(400, {"error": "The series or movie id in the message must be a whole number."})   # QA r4 L4: checked here, not found out later inside the check
+            if path is not None and not isinstance(path, str): return self._json(400, {"error": "The file path in the message must be text."})
             try: new_ = queue_import_check(app, pid, path, ev.lower(), str(ttl.get("title") or ""))   # #140: into the line, never a thread per message
             except Exception as e: note_error("import hook: could not queue the check:", repr(e)); return self._json(503, {"error": "could not queue the check - the nightly run covers this file"})
             return self._json(202, {"ok": True, "joined": not new_, "note": "checking the new file in a few seconds"})

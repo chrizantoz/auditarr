@@ -36,7 +36,8 @@ def fake_probe(c, items):
     with LOCK: SEEN["probed"] += len(items)
 def fake_check(it, *a, **k):
     with LOCK: SEEN["checked"].append(it["path"])
-    return [("NO_SUBS", "low", "no subtitles")] if it["label"].endswith("E03") and it["parent_id"] == 7 else []
+    return [("NO_SUBS", "low", "no subtitles")] if (it["label"].endswith("E03") or BARE["all"]) and it["parent_id"] == 7 else []
+BARE = {"all": False}   # section 8: every episode of the show has no subtitles
 def fake_reports(c, *a, **k):
     with LOCK: SEEN["reports"] += 1
 MINE = threading.local()
@@ -153,6 +154,23 @@ reset(); os.environ["JOBS"] = "off"
 try: post(event(LIB[120][0])); ran = wait(lambda: SEEN["reports"] >= 1, 10)
 finally: os.environ.pop("JOBS", None)
 check("with JOBS=off an import is still checked", ran and SEEN["checked"] == [LIB[120][0]["path"]], SEEN["checked"])
+
+# ---- 8. the AI-subtitle follow-up is for the files a message named, never for the whole show
+class FakeTimer:
+    made = []
+    def __init__(self, secs, fn, args=()): FakeTimer.made.append(args); self.daemon = True
+    def start(self): pass
+real_setting, real_gate, real_timer = audit.setting, audit.gate, audit.threading.Timer
+audit.setting = lambda name: 5 if name == "AUTO_WHISPER_IMPORT_MINUTES" else real_setting(name)
+audit.gate = lambda mode, name: "on" if name == "AUTO_WHISPER" else real_gate(mode, name)
+audit.threading.Timer = FakeTimer; BARE["all"] = True; show = LIB[7]
+try:
+    reset(); FakeTimer.made.clear(); burst([event(i) for i in show[:3]]); ran = wait(lambda: SEEN["reports"] >= 1, 15)
+    check("a pack of three files without subtitles gets three follow-ups, one per file", ran and sorted(a[2] for a in FakeTimer.made) == sorted(i["path"] for i in show[:3]), [a[2] for a in FakeTimer.made])
+    reset(); FakeTimer.made.clear(); gone = dict(show[0], path="/data/tv/Lantern Harbor/Season 01/still.being.renamed.mkv"); post(event(gone)); ran = wait(lambda: SEEN["reports"] >= 1, 15)
+    check("a named file the arr does not list yet: the whole show is checked, as before", ran and len(SEEN["checked"]) == 24, len(SEEN["checked"]))
+    check("…but no follow-up is queued for the show's other 24 files", FakeTimer.made == [], len(FakeTimer.made))
+finally: audit.setting, audit.gate, audit.threading.Timer = real_setting, real_gate, real_timer; BARE["all"] = False
 check("no error was logged on the way", not audit.ERRORS, audit.ERRORS[:2])
 
 bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed", flush=True)

@@ -208,5 +208,52 @@ check("a file re-downloaded a month ago (finished, same name) that goes now is a
 check("a file whose re-download ended with the original put back, and that goes now, is a 'file gone' row (the fourth of its folder)", d11.get("Harbour Lights - Season 02", "").startswith("4 files gone") and "S02E02" in d11.get("Harbour Lights - Season 02", ""), d11)
 check("a re-download still marked pending from before the app last listed the file does not hide it either (the third of its folder)", "S01E03" in d11.get("Quiet Coast - Season 01", ""), d11)
 
+# ---- QA r4 L5: the folder row's number was app + folder only, so ignoring it hid every later loss in that folder (and kept those episodes out of
+# 'missing' too). The number now also carries the night the loss was first seen: fixed per loss, the same on every later run, another one for a later loss.
+class Clock:   # the audit's clock, days ahead: these nights are real nights
+    ahead = 0
+    def time(self): return time.time() + self.ahead
+    def __getattr__(self, n): return getattr(time, n)
+clock = Clock(); audit.time = clock
+def night(days=None):
+    if days is None: time.sleep(1.2)   # again on the same night
+    else: clock.ahead = days * 86400
+    audit.run_once(); return rows()
+orch = show(6, "Glass Orchard", 2021, True, [(600 + n, 110 + n, 1, n, 100, True) for n in range(1, 9)]); ofolder = os.path.dirname(orch[601])
+def at_folder(rs): return [r for r in of(rs, "FILE_GONE") if r["path"] == ofolder]
+def about(rs, *eps): return [r["label"] for r in rs if r["label"] in [f"Glass Orchard S01E0{n}" for n in eps]] + [r["label"] for r in at_folder(rs) if any(f"S01E0{n}" in r["detail"] for n in eps)]
+night()
+for n in (1, 2, 3): os.remove(lose(110 + n)["path"])
+a1 = at_folder(night()); ida = a1[0]["id"] if a1 else ""
+check("L5: three files gone from one folder in one night are one folder row", len(a1) == 1 and a1[0]["detail"].startswith("3 files gone"), a1)
+a2 = at_folder(night())
+check("L5: the audit run again the same night gives the same row", [(r["id"], r["first"]) for r in a2] == [(r["id"], r["first"]) for r in a1], a2)
+a3 = at_folder(night(1))
+check("L5: the night after, with the same files still gone, it is still the same row", [(r["id"], r["first"]) for r in a3] == [(r["id"], r["first"]) for r in a1], a3)
+c = audit.db(); code, ans = audit.ui_ignore(c, {"id": ida}, "test"); c.close()
+for n in (4, 5, 6): os.remove(lose(110 + n)["path"])
+r_b = night(2); b1 = at_folder(r_b); idb = b1[0]["id"] if b1 else ""
+check("L5: the row was ignored and three more files go on a later night: a new row, about those three", code == 200 and len(b1) == 1 and idb != ida and b1[0]["detail"].startswith("3 files gone")
+      and all(f"S01E0{n}" in b1[0]["detail"] for n in (4, 5, 6)) and "S01E01" not in b1[0]["detail"], (code, ans, b1))
+check("L5: the ignored night's three episodes stay quiet, and the new three are no 'missing' rows either", not about(r_b, 1, 2, 3) and not [r for r in of(r_b, "MISSING_EPISODE") if r["label"].startswith("Glass Orchard")], [r["label"] for r in r_b])
+sent = []; audit.api = spy; c = audit.db(); audit.load_settings(c); code, ans = audit.ui_act(c, {"id": idb, "action": "search"}, "test"); c.close(); audit.api = real_api
+check("L5: 'Search now' on the new row asks for the episodes of its night only", code == 200 and sent == [{"name": "EpisodeSearch", "episodeIds": [604, 605, 606]}], (code, ans, sent))
+os.remove(lose(117)["path"]); r_c = night(3); b2 = at_folder(r_c)
+check("L5: one more file gone on a third night is a row of its own; the second night's row is the same row", b2 and [(r["id"], r["first"]) for r in b2] == [(r["id"], r["first"]) for r in b1] and b2[0]["detail"].startswith("3 files gone")
+      and [r["fid"] for r in of(r_c, "FILE_GONE") if r["label"] == "Glass Orchard S01E07"] == [-607] and not about(r_c, 1, 2, 3), [(r["label"], r["fid"]) for r in of(r_c, "FILE_GONE")])
+# a library whose losses were noted before nights were kept (the upgrade): the folder row keeps the number it had, open or ignored
+import hashlib  # noqa: E402
+old_fid = -(2_000_000_000 + int(hashlib.sha1(f"sonarr|{ofolder}".encode()).hexdigest()[:7], 16))
+c = audit.db(); c.execute("DELETE FROM kv WHERE k='file_gone_night'"); c.commit(); c.close()
+u1 = at_folder(night())
+check("L5: after the upgrade, losses noted before it are one folder row under the number it always had", len(u1) == 1 and u1[0]["fid"] == old_fid and u1[0]["detail"].startswith("7 files gone"), u1)
+u2 = at_folder(night(4))
+check("L5: ...and the nights after do not raise it again under a new number", [(r["id"], r["fid"], r["first"]) for r in u2] == [(r["id"], r["fid"], r["first"]) for r in u1], u2)
+c = audit.db(); audit.ui_ignore(c, {"id": u1[0]["id"] if u1 else ""}, "test"); c.close()
+os.remove(lose(118)["path"]); r_u = night(5)
+check("L5: ignored under its old number it stays ignored, and a file that goes later still gets its row", not at_folder(r_u) and not about(r_u, 1, 2, 3, 4, 5, 6, 7)
+      and [r["fid"] for r in of(r_u, "FILE_GONE") if r["label"] == "Glass Orchard S01E08"] == [-608], [(r["label"], r["fid"]) for r in of(r_u, "FILE_GONE")])
+audit.time = time
+
 srv.shutdown(); shutil.rmtree(T, ignore_errors=True)
 bad = results.count(False); print(f"\n{len(results) - bad}/{len(results)} passed"); sys.exit(1 if bad else 0)

@@ -57,7 +57,7 @@ check("a changed file (mtime) brings the button back", retired("fe") == {}, reti
 n = len(pressed); code, _ = audit.ui_act(conn, {"id": "fe", "action": "fixsync"}, "test")
 check("...and the server lets it run again", code == 200 and len(pressed) == n + 1)
 
-SYNC = "external 'c.en.srt': subtitles 2.4s late (3/3 samples agree) | fix: shift | lang=en | src=sidecar:/c.en.srt"
+srt_ = media("s.en.srt"); SYNC = f"external 's.en.srt': subtitles 2.4s late (3/3 samples agree) | fix: shift | lang=en | src=sidecar:{srt_}"
 s_ = media("s.mkv"); finding("fs", "SUBS_OUT_OF_SYNC", s_, SYNC, 6); audit.ui_act(conn, {"id": "fs", "action": "subsync_fix"}, "test")
 audit_looks("fs", "SUBS_OUT_OF_SYNC", s_, SYNC.replace("3/3 samples agree", "2/3 samples agree; after a second look"), 6)
 r = retired("fs").get("subsync_fix", "")
@@ -66,6 +66,30 @@ check("...and a new subtitle file that the check judges differently offers it ag
 
 q = media("q.mkv"); finding("fq", "SUBS_OUT_OF_SYNC", q, SYNC, 7); audit.ui_act(conn, {"id": "fq", "action": "subsync_fix", "queue": True}, "test")
 check("a fix that only queued a job (Bazarr's re-time) is not measured here: behaves as today", not conn.execute("SELECT 1 FROM fixtry WHERE path=?", (q,)).fetchone())
+# QA r4 L6: Re-time was retired by the video file and the exact seconds. A tenth of a second of difference between two measurements kept the button
+# for ever; another subtitle file with the same lateness was "tried" although nothing was tried on it. Now: the subtitle file the row names, and the
+# lateness to the nearest half second.
+def late(sub, secs, src=None): return f"external '{os.path.basename(sub)}': subtitles {secs}s late (3/3 samples agree) | fix: shift | lang=en | src={src or 'sidecar:' + sub}"
+v6 = media("l6.mkv"); sub6 = media("l6.en.srt"); finding("f6", "SUBS_OUT_OF_SYNC", v6, late(sub6, "3.1"), 31)
+audit.ui_act(conn, {"id": "f6", "action": "subsync_fix"}, "test"); audit_looks("f6", "SUBS_OUT_OF_SYNC", v6, late(sub6, "3.2"), 31)
+check("L6 Re-time: 3.1 s before and 3.2 s after are the same answer (both 3.0 s to the nearest half second): retired", "no change" in retired("f6").get("subsync_fix", ""), retired("f6"))
+check("L6 Re-time: the rule is the nearest half second, a quarter rounds up", [audit.tried_said("subsync_fix", late(sub6, x)).split("subtitles ")[1].split("s late")[0] for x in ("3.1", "3.2", "3.25", "3.3", "2.74", "2.75")] == ["3.0", "3.0", "3.5", "3.5", "2.5", "3.0"]
+      and "1.80s" in audit.tried_said("fixsync", OFF))
+check("L6 Re-time: a lateness that rounds to another half second offers the button again", audit.fix_retired(conn, dict(audit.finding_row(conn, "f6"), detail=late(sub6, "3.3"))) == {})
+os.utime(v6, (time.time(), time.time()))
+check("L6 Re-time: the video file changing does not bring the button back (the try was about the subtitle file)", "no change" in retired("f6").get("subsync_fix", ""), retired("f6"))
+open(sub6, "wb").write(b"another subtitle file under the same name")
+check("L6 Re-time: another subtitle file with the same lateness is not 'tried': the button is back", retired("f6") == {}, retired("f6"))
+n = len(pressed); code, _ = audit.ui_act(conn, {"id": "f6", "action": "subsync_fix"}, "test")
+check("L6 Re-time: ...and the server lets it run on that file", code == 200 and len(pressed) == n + 1, code)
+v7 = media("l7.mkv"); finding("f7", "SUBS_OUT_OF_SYNC", v7, late(v7, "3.1", "embedded:2"), 32)
+audit.ui_act(conn, {"id": "f7", "action": "subsync_fix"}, "test"); audit_looks("f7", "SUBS_OUT_OF_SYNC", v7, late(v7, "3.2", "embedded:2"), 32)
+check("L6 Re-time: a track built into the video is retired the same way", "no change" in retired("f7").get("subsync_fix", ""), retired("f7"))
+os.utime(v7, (time.time(), time.time()))
+check("L6 Re-time: ...and there the video is the subtitle file: a changed video brings the button back", retired("f7") == {}, retired("f7"))
+v8 = media("l8.mkv"); sub8 = media("l8.en.srt"); open(sub8, "ab").write(b"x"); finding("f8", "SUBS_OUT_OF_SYNC", v8, late(sub8, "3.0"), 33); sm8 = audit._size_mtime(v8)
+conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,?)", ("subsync_fix", v8, "SUBS_OUT_OF_SYNC", audit.check_said(late(sub8, "3.0")), sm8[0], sm8[1], time.time() - 60, audit.check_said(late(sub8, "3.0")))); conn.commit()
+check("L6 Re-time: a 'tried' note saved before this change (by the video file) no longer matches: the button comes back once", retired("f8") == {}, retired("f8"))
 z = media("z.mkv"); finding("fz", "BAD_DURATION_HEADER", z, "", 8); audit.ui_act(conn, {"id": "fz", "action": "fixheader"}, "test")
 check("a row with nothing recorded before the press is not measured: behaves as today", not conn.execute("SELECT 1 FROM fixtry WHERE path=?", (z,)).fetchone())
 os.remove(b); audit_looks("fb", "BAD_DURATION_HEADER", b, HDR, 2)

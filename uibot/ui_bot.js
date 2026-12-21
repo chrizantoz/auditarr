@@ -313,7 +313,7 @@ async function tryOnePersona() {   // #19: one show before the whole library, an
   check("progress: a step with nothing to count shows the step alone, never an empty count", !p.q("#today-run").classList.contains("hidden") && /Asking Sonarr/.test(txt(p, "#today-run")) && !p.q("#today-say") && !/ of |undefined|NaN/.test(txt(p, "#today-run")), txt(p, "#today-run")); p.close();
   p = await openPage({ state: world(o => { o.progress = { ...idle, phase: "checking", done: 5, total: 10, say: "<img src=x onerror=alert(1)>", trial: { title: "<b>Bold & Brash</b>", state: "running" } }; }) });
   check("progress: a title or sentence with markup in it is shown as text", !p.q("#today-run img") && !p.q("#today-run b b") && /<b>Bold & Brash<\/b>/.test(txt(p, "#today-run")) && p.errs.length === 0, p.q("#today-run").innerHTML.slice(0, 200)); p.close();
-  p = await openPage(); check("progress: with nothing running Today has no such line", p.q("#today-run").classList.contains("hidden") && txt(p, "#today-run") === ""); p.close();
+  p = await openPage({ state: world(o => { o.progress = { ...idle }; }) }); check("progress: with nothing running Today has no such line", p.q("#today-run").classList.contains("hidden") && txt(p, "#today-run") === ""); p.close();
 }
 async function tourPersona() {
   const S0 = JSON.parse(data.state), st = S0.setup || {}, viewer = !!(S0.auth && S0.auth.role === "viewer");

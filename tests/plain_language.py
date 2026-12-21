@@ -182,5 +182,19 @@ if me: lint("tour nothing-listed sentence", me.group(1), max_words=22)
 for b in re.findall(r'<button class="tb[^"]*" id="tour-[a-z]+">([^<]+)</button>', ui): lint(f"tour button '{b}'", b + ".", max_words=5)
 check("tour: Skip, Back, Next and Show the tour again are on the page", set(re.findall(r'<button class="tb[^"]*" id="(tour-[a-z]+)">', ui)) == {"tour-skip", "tour-back", "tour-next", "tour-again"})
 
+# #150 Whisper not set up, or not answering: what the jobs, the rows, the presses, Setup, Settings and About say, pinned word for word and linted
+WHISPER_GOLDEN = [
+ ("a job with no Whisper", audit.SAY_WHISPER_OFF, "Whisper is not set up, so nothing was listened to. Add its address in Settings, or turn on Whisper in Bazarr's providers."),
+ ("a press with no Whisper", audit.SAY_WHISPER_PRESS, "Whisper is not set up, so Auditarr cannot listen to this file. Add its address in Settings, or turn on Whisper in Bazarr's providers."),
+ ("Setup, Settings and About", audit.SAY_WHISPER_NOT_SET_UP, "Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers."),
+ ("the address in use", audit.SAY_WHISPER_IN_USE.format(urls="http://192.168.1.10:9000", source=audit.SAY_WHISPER_FROM["bazarr"]), "Auditarr uses Whisper at http://192.168.1.10:9000, taken from Bazarr's Whisper provider."),
+ ("an address that does not answer", str(audit.WhisperDown(audit.urllib.error.URLError(OSError("Name or service not known")))), "Whisper did not answer: That host name cannot be found. Check its address in Settings and press Test."),
+ ("Test with nothing typed", audit.SAY_WHISPER_HOW, "Type the address of your Whisper service, for example http://192.168.1.10:9000. Several go on one line with commas; the first that answers is used."),
+ ("content check row, no Whisper", audit.SAY_VERIFY_NO_WHISPER, "Not checked: the file has no subtitles to read and Whisper is not set up to listen. Add its address in Settings, then press 'Check the episode'."),
+ ("content check row, Whisper silent", audit.SAY_VERIFY_WHISPER_DOWN, "Not checked: Whisper did not answer when the check listened. The night tries again later, or press 'Check the episode'."),
+]
+for where, got, want in WHISPER_GOLDEN: check(f"golden Whisper: {where}", got == want, f"got: {got}"); lint(f"Whisper: {where}", got)
+for k, v in audit.SAY_WHISPER_FROM.items(): lint(f"Whisper: where the address came from ({k})", audit.SAY_WHISPER_IN_USE.format(urls="http://192.168.1.10:9000", source=v))
+
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed"); sys.exit(1 if failed else 0)

@@ -176,6 +176,9 @@ for kind in ("plex", "bazarr", "sonarr", "prowlarr"):
         code, ans = post("/api/test_connection", {"kind": kind, "url": url, "key": "k"})
         if code != 200 or ans.get("ok") is not False or ans.get("error") != "That is not a web address." or "http://" not in ans.get("fix", ""): bad.append((kind, url, code, ans))
 check("L2: an address that is no web address (a file on the machine) is refused in plain words, and never read", not bad, bad[:3])
+wh = post("/api/test_connection", {"kind": "whisper", "url": HU}); wf = post("/api/test_connection", {"kind": "whisper", "url": f"file://{local}"})
+check("#150: Test on the Whisper address box goes through the same door: a page that is no Whisper, and a file address, are said in words", wh[0] == 200 and wh[1].get("ok") is False and wh[1].get("error") == "The address answers, but not as Whisper."
+      and wf[0] == 200 and wf[1].get("ok") is False and wf[1].get("error") == "That is not a web address." and not PYTHON.search(json.dumps([wh, wf])), (wh, wf))
 tb = post("/api/test_connection", {"kind": "bazarr", "url": f"{M}/bazarr", "key": "test"}); tp = post("/api/test_connection", {"kind": "plex", "url": f"{M}/plex", "key": "test"}); ts_ = post("/api/test_connection", {"kind": "sonarr", "url": f"{M}/sonarr", "key": "test"})
 check("L2: the real Bazarr, Plex and Sonarr still test as ok, with their version", all(a[0] == 200 and a[1].get("ok") is True and a[1].get("version") for a in (tb, tp, ts_)) and tp[1].get("machine") == "mock-plex", (tb, tp, ts_))
 hello.shutdown()

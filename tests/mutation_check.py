@@ -94,6 +94,9 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("Re-time compares latenesses rounded to half seconds, so a tenth keeps the button (QA r5 L3)", "round(abs(float(x[0]) - float(y[0])), 3) < SAME_LATENESS_S", "int(float(x[0]) * 2 + 0.5) == int(float(y[0]) * 2 + 0.5)", "fix_tries.py"),
     ("an import message with no file queues AI subtitles for the first file the show lists (QA r5 L4)", 'later = [it for it in items if os.path.normpath(it.get("path") or "") in asked and it["label"] in bare] if job is not None else targets[:1]', 'later = [it for it in (named if paths else targets[:1]) if it["label"] in bare] if job is not None else targets[:1]', "import_queue.py"),
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
+    ("the usual Whisper container names are tried where they do not resolve (#150)", "    named = [u for u in SUBGEN_DEFAULT if resolves(u, fresh)]", "    named = list(SUBGEN_DEFAULT)", "whisper_setup.py"),
+    ("Bazarr's own Whisper address is never used (#150)", "    bz = bazarr_whisper(fresh)\n", '    bz = ""\n', "whisper_setup.py"),
+    ("a timing check with no Whisper, or a Whisper that does not answer, ends in a traceback (#150)", "        except (WhisperOff, WhisperDown, urllib.error.URLError, OSError) as e:   # #150: Whisper not set up", "        except ZeroDivisionError as e:   # #150: Whisper not set up", "whisper_setup.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

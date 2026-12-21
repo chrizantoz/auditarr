@@ -462,7 +462,7 @@ def validate_setting(name, value):
     if kind == "url" and value and not re.match(r"^https?://[^\s/]+", value): raise ValueError(f"{name}: must start with http:// or https:// and name a host")
     if kind == "url": value = value.rstrip("/")
     if kind == "urls":   # #150: one or more web addresses, comma list (spaces between them are fine)
-        urls = split_urls(value); bad = [u for u in urls if not re.fullmatch(r"https?://[^\s/?#,]+(/[^\s?#,]*)?", u)]
+        urls = split_urls(value); bad = [u for u in urls if not web_address(u)]
         if bad: raise ValueError(f"{name}: {bad[0][:80]} is not a web address; write it like http://192.168.1.10:9000 (several: separate them with commas)")
         value = ",".join(dict.fromkeys(urls))
     if kind == "paths":
@@ -470,6 +470,12 @@ def validate_setting(name, value):
         if bad: raise ValueError(f"{name}: {bad[0]}")
         value = ",".join(folders)
     return value
+def web_address(u):
+    """#150: http(s)://host[:port][/path] with a real host (QA r7 L8: 'http://:9000' is no address) and a port that is a number."""
+    if not re.fullmatch(r"https?://[^\s/?#,]+(/[^\s?#,]*)?", str(u or "")): return False
+    try: sp = urllib.parse.urlsplit(u); sp.port
+    except ValueError: return False
+    return bool(sp.hostname)
 def split_urls(value):
     """'http://a:9000, http://b:9000/' -> ['http://a:9000', 'http://b:9000']: a comma or a space between addresses, no slash at the end."""
     return [u.strip().rstrip("/") for u in re.split(r"[,\s]+", str(value or "")) if u.strip().rstrip("/")]
@@ -2334,11 +2340,15 @@ def _mt(path, mtime=None):
     if mtime is not None: return float(mtime)
     try: return os.stat(path).st_mtime
     except OSError: return 0.0
+WHISPER_WAITS = "inconclusive - Whisper"   # #150 QA r7 L4: a content check that stopped at Whisper: not the file's fault
 def fix_wait(conn, kind, path, mtime=None, now=None):
     """None = go ahead; else why this file waits. A changed file (other mtime) starts over."""
-    r = conn.execute("SELECT mtime, tries, last FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone()
+    r = conn.execute("SELECT mtime, tries, last, error FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone()
     if not r: return None
     if abs((r[0] or 0) - _mt(path, mtime)) >= 1: conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); return None
+    if str(r[3] or "").startswith(WHISPER_WAITS):   # never a give-up: waits until Whisper is set up, or a day after it did not answer
+        if (bool(whisper_setup()[0]) if "not set up" in r[3] else (now or time.time()) >= r[2] + 86400): conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); return None
+        return "waiting for Whisper"
     if r[1] >= GIVE_UP_AFTER: return f"gave up after {r[1]} tries"
     due = r[2] + BACKOFF_DAYS[min(r[1], len(BACKOFF_DAYS)) - 1] * 86400
     return None if (now or time.time()) >= due else f"waiting after {r[1]} failed {'try' if r[1] == 1 else 'tries'}"
@@ -2347,6 +2357,11 @@ def fix_failed(conn, kind, path, error, mtime=None, now=None):
     tries = (r[1] if r and abs((r[0] or 0) - m) < 1 else 0) + 1
     conn.execute("INSERT OR REPLACE INTO fixfail VALUES(?,?,?,?,?,?)", (kind, path, m, tries, now or time.time(), str(error)[-200:])); return tries
 def fix_ok(conn, kind, path): conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path))
+def whisper_wait(conn, kind, path, why, now=None):
+    """QA r7 L4: the file waits for Whisper (see fix_wait); its count of failed tries stays as it was."""
+    r = conn.execute("SELECT mtime, tries FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone(); m = _mt(path)
+    tries = min(r[1], GIVE_UP_AFTER - 1) if r and abs((r[0] or 0) - m) < 1 else 0
+    conn.execute("INSERT OR REPLACE INTO fixfail VALUES(?,?,?,?,?,?)", (kind, path, m, tries, now or time.time(), str(why)[:200]))
 def gave_up(conn):
     """Files the night stopped trying: [(kind, path, tries, error)], newest first. Rows for files that are gone are dropped."""
     out = []
@@ -4248,7 +4263,7 @@ def quiet_reason(now=None):
 def job_waits(job, now=None):
     """Background heavy work waits in quiet hours or while Plex streams; a press on the page, a retry and subtitles for what someone is watching never wait."""
     if job.get("type") not in HEAVY_JOBS or job.get("pressed") or int(job.get("prio", 5)) <= 2: return ""
-    return quiet_reason(now)
+    return quiet_reason(now) or (SAY_WHISPER_WAIT if job.get("type") in ("subsync", "langdetect") and whisper_down() else "")   # QA r7 M4: run when Whisper is back
 HELD = {}   # job id -> why it is waiting (shown on the Actions tab)
 def _lane(job): return {"verify": VERIFY_Q, "whisper": WHISPER_Q, "subsync": VERIFY_Q, "langdetect": VERIFY_Q, "followup": FOLLOW_Q, "import-check": IMPORT_Q}.get(job.get("type"), SUB_Q)   # follow-ups wait on their own lane, so their pauses hold nothing else up   # three lanes: Bazarr searches never wait behind Whisper
 import itertools; _SEQ = itertools.count()
@@ -4344,12 +4359,21 @@ def job_original_lang(job):
 # Settings → Whisper address (WHISPER_URLS, also on the container) > SUBGEN_URLS on the container > the usual container names, when they resolve
 # here (an install that relies on them keeps working with nothing set) > Bazarr's own Whisper provider. None of these: Whisper is not set up,
 # a quiet state the job, the row, Setup, Settings and About say in words - never an error, never a traceback.
+# QA r7 M4: Docker's name service only knows running containers, so the usual names stop resolving while Whisper is stopped for a backup or an
+# update. Addresses that were found here once are kept in Auditarr's own database: when they cannot be found later, Whisper "did not answer"
+# (down for now: the night's checks wait in line and run when it is back, nothing is marked checked), never "not set up". Only an install that
+# never had a working address is "not set up". After WHISPER_FORGET_DAYS without finding them, they are forgotten.
 SAY_WHISPER_OFF = "Whisper is not set up, so nothing was listened to. Add its address in Settings, or turn on Whisper in Bazarr's providers."
 SAY_WHISPER_PRESS = "Whisper is not set up, so Auditarr cannot listen to this file. Add its address in Settings, or turn on Whisper in Bazarr's providers."
 SAY_WHISPER_NOT_SET_UP = "Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers."
 SAY_WHISPER_IN_USE = "Auditarr uses Whisper at {urls}, {source}."
-SAY_WHISPER_FROM = {"settings": "saved in Settings", "container": "set on the container", "names": "found on this Docker network under the usual container names", "bazarr": "taken from Bazarr's Whisper provider"}
-SAY_WHISPER_NO_ANSWER = "Whisper did not answer: {why} Check its address in Settings and press Test."
+SAY_WHISPER_FROM = {"settings": "saved in Settings", "container": "set on the container", "names": "found on this Docker network under the usual container names", "bazarr": "taken from Bazarr's Whisper provider",
+                    "earlier": "found here before"}
+SAY_WHISPER_NO_ANSWER = "Whisper did not answer: {why}"
+SAY_WHISPER_LATER = "The check runs again later. If this keeps happening, check the Whisper address in Settings and press Test."
+SAY_WHISPER_CHECK = "Check its address in Settings and press Test."
+SAY_WHISPER_DOWN_NOW = "Whisper did not answer at {urls} just now. It worked here before, so the checks that need it wait and run when it is back."
+SAY_WHISPER_WAIT = "Whisper cannot be reached right now"
 SAY_VERIFY_NO_WHISPER = "Not checked: the file has no subtitles to read and Whisper is not set up to listen. Add its address in Settings, then press 'Check the episode'."
 SAY_VERIFY_WHISPER_DOWN = "Not checked: Whisper did not answer when the check listened. The night tries again later, or press 'Check the episode'."
 SAY_WHISPER_HOW = "Type the address of your Whisper service, for example http://192.168.1.10:9000. Several go on one line with commas; the first that answers is used."
@@ -4365,11 +4389,11 @@ def whisper_why(e):
     if isinstance(e, (urllib.error.URLError, http.client.HTTPException)): return plain_error("whisper", e)[0]
     if isinstance(e, ValueError): return "it answered something Auditarr cannot read."
     return "it stopped with an unexpected error."
+WHISPER_TROUBLE = (WhisperOff, WhisperDown, urllib.error.URLError, ConnectionError, TimeoutError)   # QA r7 L7: Whisper's trouble only; a missing ffmpeg is not one
 def trouble_words(e):
-    """#150: Whisper (or the file) could not be reached, said in words for a job's result: never the Python error."""
-    if isinstance(e, (WhisperOff, WhisperDown)): return str(e)
-    if isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError, socket.gaierror)): return SAY_WHISPER_NO_ANSWER.format(why=whisper_why(e))
-    return f"the file could not be read ({getattr(e, 'strerror', None) or type(e).__name__})."
+    """#150: Whisper not set up, or not answering (an outage, a wrong address, or busy past the time limit), in words for a job's result: never the Python error."""
+    if isinstance(e, WhisperOff): return str(e)
+    return f"{e if isinstance(e, WhisperDown) else SAY_WHISPER_NO_ANSWER.format(why=whisper_why(e))} {SAY_WHISPER_LATER}"
 _RESOLVES = {}; _BZ_WHISPER = {}   # #150: host -> (when, resolves?); (Bazarr address, key) -> (when, Whisper address or "", seconds it is kept)
 def resolves(url, fresh=False):
     """Does the host in `url` have an address here? A Docker container name only has one on its own network. Kept 10 minutes, 1 when it did not."""
@@ -4398,18 +4422,52 @@ def bazarr_whisper(fresh=False):
         s = bazarr_call("system/settings", timeout=5); s = s.get("data") if isinstance(s, dict) and isinstance(s.get("data"), dict) else s
         s = s if isinstance(s, dict) else {}; gen = s.get("general") if isinstance(s.get("general"), dict) else {}; wai = s.get("whisperai") if isinstance(s.get("whisperai"), dict) else {}
         provs = gen.get("enabled_providers") if isinstance(gen.get("enabled_providers"), list) else []; ep = str(wai.get("endpoint") or "").strip().rstrip("/")
-        if "whisperai" in provs and re.fullmatch(r"https?://[^\s/?#,]+(/[^\s?#,]*)?", ep): url = bazarr_side(ep, base)
+        if "whisperai" in provs and web_address(ep): url = bazarr_side(ep, base)
     except Exception as e: keep = 300; log("Bazarr's Whisper address: Bazarr did not answer -", plain_error("bazarr", e)[0])
     _BZ_WHISPER[(base, key)] = (now, url, keep); return url
+WHISPER_FORGET_DAYS = 30
+_WS_MEM = {"loaded": False, "urls": [], "source": "", "ts": 0.0, "saver": None}   # QA r7 M4: kv 'whisper_seen', read once per process
+def whisper_seen():
+    """The Whisper addresses last found by themselves (the usual names, Bazarr's provider), and when: {urls, source, ts}. From Auditarr's own database."""
+    if not _WS_MEM["loaded"]:
+        try:
+            c_ = sqlite3.connect(DB_PATH, timeout=5)   # a plain read: no schema work, never waits on a writer (WAL)
+            try: r = c_.execute("SELECT v FROM kv WHERE k='whisper_seen'").fetchone()
+            finally: c_.close()
+            m = json.loads(r[0]) if r else {}; m = m if isinstance(m, dict) else {}
+            _WS_MEM.update(urls=[u for u in m.get("urls") or [] if isinstance(u, str) and web_address(u)], source=str(m.get("source") or ""), ts=float(m.get("ts") or 0))
+        except Exception as e: log("Whisper addresses found before:", repr(e))
+        _WS_MEM["loaded"] = True
+    return _WS_MEM
+def whisper_found(urls, source):
+    """Addresses found by themselves just now: kept (at most one write an hour while nothing changes). The usual names are kept together, in their order."""
+    m = whisper_seen(); now = time.time()
+    if source == "names" and m["source"] == "names": urls = [u for u in SUBGEN_DEFAULT if u in urls or u in m["urls"]]
+    if urls == m["urls"] and source == m["source"] and now - m["ts"] < 3600: return
+    m.update(urls=list(urls), source=source, ts=now)
+    def save_(v):   # in the background: a caller inside the night's open write never waits on its own lock
+        try:
+            c_ = db()
+            try: c_.execute("INSERT OR REPLACE INTO kv VALUES('whisper_seen', ?)", (v,)); c_.commit()
+            finally: c_.close()
+        except Exception as e: log("Whisper addresses found before:", repr(e))
+    m["saver"] = threading.Thread(target=save_, args=(json.dumps(dict(urls=urls, source=source, ts=now)),), daemon=True); m["saver"].start()
 def whisper_setup(fresh=False):
-    """#150: the Whisper addresses the speech checks use, and where they come from -> (urls, 'settings' | 'container' | 'names' | 'bazarr'), or ([], "")."""
+    """#150: the Whisper addresses the speech checks use, and where they come from -> (urls, 'settings' | 'container' | 'names' | 'bazarr' | 'earlier'), or ([], "")."""
     typed = split_urls(setting("WHISPER_URLS"))
     if typed: return typed, ("settings" if SETTINGS.get("WHISPER_URLS") else "container")
     if SUBGEN_URLS and SUBGEN_URLS != SUBGEN_DEFAULT: return list(SUBGEN_URLS), "container"   # set on the container (or by a test): used as given, like before
     named = [u for u in SUBGEN_DEFAULT if resolves(u, fresh)]   # the usual names: only the ones this network knows
-    if named: return named, "names"
+    if named: whisper_found(named, "names"); return named, "names"
     bz = bazarr_whisper(fresh)
-    return ([bz], "bazarr") if bz else ([], "")
+    if bz: whisper_found([bz], "bazarr"); return [bz], "bazarr"
+    m = whisper_seen()   # QA r7 M4: found here before (a stopped container drops out of Docker's names): Whisper is down for now, not "not set up"
+    if m["urls"] and time.time() - m["ts"] < WHISPER_FORGET_DAYS * 86400: return list(m["urls"]), "earlier"
+    return [], ""
+def whisper_down():
+    """QA r7 M4: True while the addresses found here before cannot be found now (a Whisper container stopped for a backup or an update)."""
+    urls, src = whisper_setup()
+    return src == "earlier" and not any(resolves(u) for u in urls)
 def whisper_urls():
     """The addresses to try, first one first. Raises WhisperOff when there is none."""
     urls = whisper_setup()[0]
@@ -4417,9 +4475,9 @@ def whisper_urls():
     return urls
 def whisper_info(fresh=False):
     """What Setup, Settings and About say about Whisper: set up or not, the addresses in use, where they come from, and one sentence."""
-    urls, src = whisper_setup(fresh)
-    return dict(set_up=bool(urls), urls=urls, source=src, said_from=SAY_WHISPER_FROM.get(src, ""),
-                say=SAY_WHISPER_IN_USE.format(urls=", ".join(urls), source=SAY_WHISPER_FROM[src]) if urls else SAY_WHISPER_NOT_SET_UP)
+    urls, src = whisper_setup(fresh); down = src == "earlier" and not any(resolves(u, fresh) for u in urls)
+    return dict(set_up=bool(urls), down=down, urls=urls, source=src, said_from=SAY_WHISPER_FROM.get(src, ""),
+                say=SAY_WHISPER_DOWN_NOW.format(urls=", ".join(urls)) if down else SAY_WHISPER_IN_USE.format(urls=", ".join(urls), source=SAY_WHISPER_FROM[src]) if urls else SAY_WHISPER_NOT_SET_UP)
 def whisper_probe(url):
     """One look at a Whisper address -> its name and version. Raises like _probe; NotThatApp when what answers is not a Whisper service."""
     try: spec = _probe(f"{url}/openapi.json", timeout=8)   # whisper-asr-webservice and subgen both describe themselves here
@@ -4437,7 +4495,7 @@ def test_whisper(typed):
     typed = str(typed or "").strip(); urls, src = (split_urls(typed), "") if typed else whisper_setup(fresh=True)
     out = {"kind": "whisper", "ok": False, "endpoints": [], "urls": urls, "said_from": SAY_WHISPER_FROM.get(src, "")}
     if not urls: out.update(error="Whisper is not set up.", fix=SAY_WHISPER_HOW, unset=True); return out
-    bad = [u for u in urls if not re.fullmatch(r"https?://[^\s/?#,]+(/[^\s?#,]*)?", u)]
+    bad = [u for u in urls if not web_address(u)]
     if bad: out.update(error="That is not a web address.", fix=f"{bad[0][:80]}: {SAY_WHISPER_HOW}"); return out
     for u in urls:
         try: out["endpoints"].append(dict(url=u, ok=True, name=whisper_probe(u)))
@@ -4659,7 +4717,7 @@ def _whisper_job(job):
                             try: kept = keep_real_over_ai(c_, path, ai_name, real, caught); c_.commit()
                             finally: c_.close()
                             result = kept or f"whisper subtitle landed after {(time.time()-t0)/60:.1f} min, but subtitles that arrived meanwhile could not be kept ({', '.join(sorted(real))[:80]})"
-    except (WhisperOff, WhisperDown) as e: result = f"FAILED {e}"   # #150: Auditarr's own Whisper (the 'in pieces' path) could not be reached: in words, no traceback
+    except (WhisperOff, WhisperDown) as e: result = f"FAILED {e}" + ("" if isinstance(e, WhisperOff) else f" {SAY_WHISPER_CHECK}")   # #150: Auditarr's own Whisper (the 'in pieces' path) could not be reached: in words, no traceback
     except Exception as e: result = err_result(e)
     conn = db()
     try:
@@ -4918,7 +4976,7 @@ def sample_failed(frac, e, wt):
     if isinstance(e, (WhisperOff, WhisperDown)): wt.append(e); return f"{int(frac*100)}%: sample failed: {e}"
     return f"{int(frac*100)}%: sample failed {e!r}"
 def no_dialogue(wt, samples=3):
-    """The conclusion when no sample gave usable dialogue. Every sample stopped at Whisper (#150): no verdict is kept (NO_VERDICT), so the check runs again once Whisper is there."""
+    """The conclusion when no sample gave usable dialogue. Every sample stopped at Whisper (#150): no verdict is kept, and the night checks again once Whisper is there (fix_wait)."""
     if len(wt) < samples: return "inconclusive - no usable dialogue"
     return "inconclusive - Whisper is not set up" if all(isinstance(e, WhisperOff) for e in wt) else "inconclusive - Whisper did not answer"
 def verify_movie(app, fid, path, parent_id, apps):
@@ -5223,10 +5281,10 @@ def _subsync_job(job):
     t0 = time.time(); conn = db()
     try:
         try: r = subtitle_sync_check(job["path"])
-        except (WhisperOff, WhisperDown, urllib.error.URLError, OSError) as e:   # #150: Whisper not set up (a state: skipped, one sentence), or Whisper or the file could not be reached: in words, never a traceback
-            log("subtitle timing check:", job["label"], "-", trouble_words(e))
-            record_action(conn, "on", "subsync", job["app"], job["fid"], job["label"], f"subtitle timing check by {job['actor']} ({time.time() - t0:.0f}s)", (str(e) if isinstance(e, WhisperOff) else f"FAILED {trouble_words(e)}")[:300])
-            conn.commit(); refresh_reports(conn); return "skipped" if isinstance(e, WhisperOff) else "failed"
+        except WHISPER_TROUBLE as e:   # #150: Whisper not set up, or it did not answer (down, wrong address, busy past the limit): one sentence, skipped, never a traceback;
+            log("subtitle timing check:", job["label"], "-", trouble_words(e))   # QA r7 L7: not a failed job on Today, and not 'checked': the night picks the file again
+            record_action(conn, "on", "subsync", job["app"], job["fid"], job["label"], f"subtitle timing check by {job['actor']} ({time.time() - t0:.0f}s)", trouble_words(e)[:300])
+            conn.commit(); refresh_reports(conn); return "skipped"
         except Exception as e:
             ok_, pr_ = ffprobe(job["path"]); r = dict(status="unknown", note=err_result(e), source=find_subtitle_source(job["path"], pr_) if ok_ else None)
         code = "SUBS_OUT_OF_SYNC"; fidh = hashlib.sha1(f"{job['app']}|{job['fid']}|{code}".encode()).hexdigest()[:16]; src = r.get("source"); now = time.time()
@@ -5384,7 +5442,7 @@ def do_auto_subsync(conn, apps, items, plan=None):
     if items is None:
         if plan is not None: plan.append(dict(label=f"up to {mx} files whose subtitles changed in the last {days} days, or are being watched", why="listen to three samples and compare with the subtitle times"))
         return 0
-    recent = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='subsync' AND ts > ?", (time.time() - 30 * 86400,))}
+    recent = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='subsync' AND ts > ? AND result NOT LIKE 'Whisper %'", (time.time() - 30 * 86400,))}   # QA r7 M4: a check Whisper was not there for did not look
     open_ = {(a, f) for a, f in conn.execute("SELECT app, fid FROM finding WHERE resolved_at IS NULL AND check_code='SUBS_OUT_OF_SYNC'")}
     cands = [it for it in items if it.get("path") and it["app"] in ("sonarr", "radarr") and not it.get("missing") and it["label"] not in recent and (it["app"], it["fid"]) not in open_]
     up = upcoming_map(conn); fresh = recent_subtitle_paths([it["path"] for it in cands], days)
@@ -5464,11 +5522,8 @@ def _langdetect_job(job):
     try:
         f = finding_row(conn, job["finding"]); what = f"spoken language check by {job['actor']}"
         try: code, note = detect_audio_language(job["path"])
-        except WhisperOff as e:   # #150: not set up is a state, not a failure: said once on the job, no traceback
-            record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], what, str(e)); conn.commit(); refresh_reports(conn); return "skipped"
-        except (WhisperDown, urllib.error.URLError, OSError) as e:   # Whisper or the file could not be reached: in words, no traceback
-            record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"{what} ({time.time() - t0:.0f}s)", f"could not label it: {trouble_words(e)}"[:300])
-            conn.commit(); refresh_reports(conn); return "failed"
+        except WHISPER_TROUBLE as e:   # #150: not set up, or did not answer: said once on the job, no traceback, skipped; the night asks again (QA r7 M4)
+            record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"{what} ({time.time() - t0:.0f}s)", trouble_words(e)[:300]); conn.commit(); refresh_reports(conn); return "skipped"
         if not code or not f: record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"spoken language check by {job['actor']} ({time.time() - t0:.0f}s)", f"could not label it: {note}"); conn.commit(); refresh_reports(conn); return
         st, res = ui_act(conn, {"id": job["finding"], "action": "fixtag", "lang": code}, f"{job['actor']} (Whisper heard {LANG_WORDS.get(code, code)})")
         if st != 200: record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"spoken language check by {job['actor']}: {note}", f"label not written: {res.get('error', res)}"[:300]); conn.commit(); refresh_reports(conn); return
@@ -5484,7 +5539,7 @@ def do_auto_audiolang(conn, plan=None):
     if not whisper_setup()[0]:   # #150
         if plan is None: log("spoken-language checks skipped tonight: Whisper is not set up (Settings → Whisper address)")
         return 0
-    mx = int(setting("AUTO_AUDIO_LANG_MAX")); tried = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='langdetect' AND ts > ?", (time.time() - 30 * 86400,))}
+    mx = int(setting("AUTO_AUDIO_LANG_MAX")); tried = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='langdetect' AND ts > ? AND result NOT LIKE 'Whisper %'", (time.time() - 30 * 86400,))}   # QA r7 M4
     rows = conn.execute("SELECT id, app, fid, label, path FROM finding WHERE resolved_at IS NULL AND check_code='UND_AUDIO_NO_SUBS' AND app IN ('sonarr','radarr','whisparr') AND detail NOT LIKE '[working:%' ORDER BY first_seen").fetchall()
     n = 0
     for fid_, app_, afid_, label_, path_ in rows:
@@ -5549,7 +5604,9 @@ def _verify_job(job):
             fix_failed(conn, "verify", job.get("path") or "", f"took over {VERIFY_BUDGET_S // 60} min"); conn.commit(); refresh_reports(conn)
             return "failed"
         t1 = time.time()
-        if concl.startswith(NO_VERDICT):   # H4: no answer about the file; nothing is kept, and the night waits 1, 3, then 7 days before it asks again
+        if concl.startswith(WHISPER_WAITS):   # QA r7 L4: no answer because Whisper was not there: the night asks again once it is, and never gives up on the file for it
+            conn.execute("DELETE FROM verdict WHERE finding=?", (job["finding"],)); whisper_wait(conn, "verify", job.get("path") or "", concl)
+        elif concl.startswith(NO_VERDICT):   # H4: no answer about the file; nothing is kept, and the night waits 1, 3, then 7 days before it asks again
             conn.execute("DELETE FROM verdict WHERE finding=?", (job["finding"],)); fix_failed(conn, "verify", job.get("path") or "", concl)
         else:   # H4: a verdict, kept with the file it was made on: every audit puts it back on the row, and the night does not ask again until the file changes
             fix_ok(conn, "verify", job.get("path") or "")
@@ -6065,9 +6122,9 @@ def whisper_live():
         except Exception: gpu_ok = False
     note = ((f"{WHISPER_GPU_NAME} is online - new AI-subtitle jobs go there" if gpu_ok else f"{WHISPER_GPU_NAME} is offline - jobs fall back to {WHISPER_CPU_NAME} (about 5x slower)")
             if WHISPER_GPU_URL else f"AI subtitles are made by {WHISPER_CPU_NAME}")   # names come from the settings: never one person's server
-    ws = whisper_info()   # #150: no Whisper address at all: no engine name (so no engine chip in the header), the sentence instead (the jobs list shows it)
-    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=(WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME) if ws["set_up"] or gpu_ok else "",
-                         note=note if ws["set_up"] or gpu_ok else ws["say"], set_up=ws["set_up"], said_from=ws["said_from"])
+    ws = whisper_info(); ok_ = ws["set_up"] and not ws["down"] or gpu_ok   # #150: no Whisper (or, QA r7 M4, not reachable now): no engine name (so no engine chip in the header), the sentence instead (the jobs list shows it)
+    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=(WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME) if ok_ else "",
+                         note=note if ok_ else ws["say"], set_up=ws["set_up"], down=ws["down"], said_from=ws["said_from"])
     _WL.update(ts=time.time(), data=out); return out
 def health_info():
     """ok | running | stale | failed. Stale = last finished run older than STALE_HOURS (fresh containers get STALE_HOURS of grace)."""

@@ -90,7 +90,10 @@ MUTANTS += [   # 2026-12-16 review: the trash and the request checks, each caugh
     ("the audit keeps the database locked while it waits for the next file", "    conn.commit(); buf = []; flushed = time.time()", "    conn.execute('DELETE FROM probe WHERE 0'); buf = []; flushed = time.time()", "probe_lock.py"),
     ("the usual Whisper container names are tried where they do not resolve (#150)", "    named = [u for u in SUBGEN_DEFAULT if resolves(u, fresh)]", "    named = list(SUBGEN_DEFAULT)", "whisper_setup.py"),
     ("Bazarr's own Whisper address is never used (#150)", "    bz = bazarr_whisper(fresh)\n", '    bz = ""\n', "whisper_setup.py"),
-    ("a timing check with no Whisper, or a Whisper that does not answer, ends in a traceback (#150)", "        except (WhisperOff, WhisperDown, urllib.error.URLError, OSError) as e:   # #150: Whisper not set up", "        except ZeroDivisionError as e:   # #150: Whisper not set up", "whisper_setup.py"),
+    ("a timing check with no Whisper, or a Whisper that does not answer, ends in a traceback (#150)", "        except WHISPER_TROUBLE as e:   # #150: Whisper not set up, or it did not answer", "        except ZeroDivisionError as e:   # #150: Whisper not set up, or it did not answer", "whisper_setup.py"),
+    ("a Whisper found here before reads 'not set up' while its containers are stopped (QA r7 M4)", '    if m["urls"] and time.time() - m["ts"] < WHISPER_FORGET_DAYS * 86400: return list(m["urls"]), "earlier"', '    if False: return list(m["urls"]), "earlier"', "whisper_setup.py"),
+    ("a timing check Whisper did not answer counts as checked for 30 days (QA r7 M4)", "kind='subsync' AND ts > ? AND result NOT LIKE 'Whisper %'", "kind='subsync' AND ts > ?", "whisper_setup.py"),
+    ("a content check without Whisper ends as 'gave up' (QA r7 L4)", '        if concl.startswith(WHISPER_WAITS):   # QA r7 L4', '        if False:   # QA r7 L4', "whisper_setup.py"),
 ]
 arg = sys.argv[1] if len(sys.argv) > 1 else str(datetime.date.today().timetuple().tm_yday % len(MUTANTS))
 todo = MUTANTS if arg == "all" else [] if arg == "anchors" else [MUTANTS[int(arg) % len(MUTANTS)]]

@@ -186,18 +186,41 @@ check("tour: Skip, Back, Next and Show the tour again are on the page", set(re.f
 LOSS_GOLDEN = [
  ("recycling bin off: title", audit.SAY_RECYCLE_TITLE.format(app="Sonarr"), "Sonarr keeps no copy of what it deletes"),
  ("recycling bin off", audit.SAY_RECYCLE_OFF.format(app="Radarr"), "Deleting something in Radarr removes its files for good. Set a folder under Settings → Media Management → Recycling Bin (Show Advanced), and deleted files wait there first. Auditarr looks again once a day."),
+ ("recycling bin: Got it", audit.SAY_BIN_HIDDEN.format(app="Sonarr"), "Today no longer says this about Sonarr. If you set its recycling bin and later clear it again, the line comes back."),
+ ("recycling bin: nothing to hide", audit.SAY_BIN_NOTHING, "There is no recycling-bin line for that app to hide."),
  ("many files gone: title", audit.SAY_LOSS_TITLE.format(title="Harbour Lights", app="Sonarr", n=576, had=576, when="2026-12-20 05:00"), "Harbour Lights (Sonarr): 576 of its 576 files gone since the audit on 2026-12-20 05:00"),
- ("many files gone: removed in the app", audit.SAY_LOSS_HOW["removed"].format(app="Sonarr", k=0), "Sonarr no longer lists this title, so it was removed there after that audit."),
+ ("many files gone: no longer listed, title", audit.SAY_LOSS_UNLISTED.format(title="Harbour Lights", app="Sonarr", had=576, when="2026-12-20 05:00"), "Harbour Lights (Sonarr) is no longer listed; it had 576 files at the audit on 2026-12-20 05:00"),
+ ("many files gone: no longer listed", audit.SAY_LOSS_HOW["unlisted"].format(app="Sonarr", k=0), "Sonarr no longer lists this title. Its files are gone only if Sonarr deleted them when it was removed."),
  ("many files gone: the app deleted them", audit.SAY_LOSS_HOW["deleted"].format(app="Sonarr", k=1200), "Sonarr's History shows that Sonarr deleted 1,200 of these files."),
  ("many files gone: missing from disk", audit.SAY_LOSS_HOW["missing"].format(app="Radarr", k=60), "Radarr's History says 60 of these files went missing from disk, so something outside Radarr removed them."),
  ("many files gone: the History does not say", audit.SAY_LOSS_HOW[""].format(app="Sonarr", k=0), "Sonarr's History does not say what removed them."),
  ("many files gone: recycling bin off", audit.SAY_LOSS_BIN["off"].format(app="Sonarr"), "Its recycling bin is off, so deleted files can only come back from a backup."),
  ("many files gone: recycling bin set", audit.SAY_LOSS_BIN["on"].format(app="Sonarr"), "Files Sonarr deleted wait in its recycling bin for now."),
+ ("many files gone: if deleted, bin off", audit.SAY_LOSS_IF_BIN["off"].format(app="Sonarr"), "Its recycling bin is off, so if it did, there is no copy."),
+ ("many files gone: if deleted, bin set", audit.SAY_LOSS_IF_BIN["on"].format(app="Sonarr"), "If it did, they wait in its recycling bin for now."),
+ ("one app: title", audit.SAY_LOSS_APP[""].format(app="Radarr", n=140, t=140, when="2026-12-20 05:00"), "Radarr: 140 files gone or no longer listed since the audit on 2026-12-20 05:00, across 140 titles"),
+ ("one app: title, after lines of their own", audit.SAY_LOSS_APP["other"].format(app="Sonarr", n=48, t=16, when="2026-12-20 05:00"), "Sonarr: 48 more files gone or no longer listed since the audit on 2026-12-20 05:00, across 16 other titles"),
+ ("one app: examples", audit.SAY_LOSS_EXAMPLES.format(names="Amber Coast (2001), Blue Harbor (2003) and Cobalt Sky (2005)"), "Among them: Amber Coast (2001), Blue Harbor (2003) and Cobalt Sky (2005)."),
+ ("one app: some no longer listed", audit.SAY_LOSS_SOME_UNLISTED.format(app="Radarr", u=140), "140 are no longer listed; their files are gone only if Radarr deleted them."),
+ ("whole library: title", audit.SAY_LOSS_LIBRARY[""].format(app="Sonarr", n=310, had=320, when="2026-12-20 05:00"), "Sonarr no longer lists 310 of the 320 titles it had at the audit on 2026-12-20 05:00"),
+ ("whole library: empty list, title", audit.SAY_LOSS_LIBRARY["empty"].format(app="Sonarr", had=320, when="2026-12-20 05:00"), "Sonarr lists no titles at all; it had 320 at the audit on 2026-12-20 05:00"),
+ ("whole library", audit.SAY_LOSS_LIBRARY_WHY[""].format(app="Sonarr"), "Sonarr was rebuilt or pointed at another copy, or titles were removed in bulk. Files are gone only if Sonarr deleted them."),
+ ("whole library: empty list", audit.SAY_LOSS_LIBRARY_WHY["empty"].format(app="Sonarr"), "A new or restoring copy answers with an empty list. Files are gone only if Sonarr deleted them. Until Sonarr lists titles again, Auditarr compares with that audit."),
 ]
 for where, got, want in LOSS_GOLDEN:
     check(f"golden {where}", got == want, f"got: {got}"); lint(where, got if got.endswith(".") else got + ".")
-for how in ("removed", "deleted", ""):   # the longest line Today can show: what happened, then where deleted files are
-    for b in ("off", "on"): lint(f"many files gone: {how or 'unknown'} + bin {b}", audit.SAY_LOSS_HOW[how].format(app="Whisparr", k=99999) + " " + audit.SAY_LOSS_BIN[b].format(app="Whisparr"))
+# every line Today can show, as night_loss_notices puts it together: each kind with each answer about the recycling bin, long names and big numbers
+import json, sqlite3  # noqa: E402
+kc = sqlite3.connect(":memory:"); kc.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)"); base_ = dict(ts=1.0, app="whisparr", since=1797000000.0)
+ex_ = ["Alpha (2004)", "Beta (2003)", "Gamma (2005)"]; combos = []   # titles are the library's own words: one word each here, so the lint weighs the wording around them
+for b_ in ("off", "on", ""):
+    combos += [dict(base_, bin=b_, kind="title", title="Harbour Lights", files=99999, had=99999, left=0, how=h_, k=99999) for h_ in ("unlisted", "deleted", "missing", "")]
+    combos += [dict(base_, bin=b_, kind="app", files=99999, titles=99999, other=o_, examples=ex_, unlisted=u_, deleted=d_, missing=m_) for o_ in (False, True) for u_, d_, m_ in ((99999, 0, 0), (0, 99999, 0), (0, 0, 99999), (0, 0, 0))]
+    combos += [dict(base_, bin=b_, kind="library", files=99999, titles=99999, of=99999, empty=e_) for e_ in (False, True)]
+kc.execute("INSERT INTO kv VALUES('night_loss', ?)", (json.dumps(combos),)); said_ = audit.night_loss_notices(kc, 0)
+check(f"every combination of a loss line renders ({len(combos)})", len(said_) == len(combos), len(said_))
+for n_ in said_: lint(f"loss line: {n_['title'][:50]}", n_["title"] + "."); lint(f"loss line why: {n_['why'][:50]}", n_["why"])
+check("no loss line says files are gone for a title the app no longer lists", not [n_ for n_ in said_ if "no longer list" in n_["why"] and "gone for good" in n_["why"]])
 for code in ("NIGHT_LOSS", "RECYCLE_BIN"): lint(f"name {code}", audit.CHECK_NAMES[code] + ".", max_words=8)
 
 failed = [r for r in results if not r[1]]

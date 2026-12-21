@@ -46,7 +46,7 @@ row = missing[0][0] if missing else "none"
 
 # ---- M1: a body that is not an object
 ENDPOINTS = ("/api/act", "/api/act_bulk", "/api/ignore", "/api/restore", "/api/purge", "/api/settings", "/api/orphan_skip", "/api/whisper", "/api/subsync", "/api/retry_job", "/api/search_show",
-             "/api/hook_setup", "/api/test_connection", "/api/archive", "/api/whisper_progress", "/api/local_login", "/api/setpassword", "/api/nope")
+             "/api/hook_setup", "/api/test_connection", "/api/archive", "/api/whisper_progress", "/api/local_login", "/api/setpassword", "/api/recycle_ok", "/api/nope")
 bad = []
 for ep_ in ENDPOINTS:
     for raw in (b"[]", b"null", b"5", b'"str"', b"true", b"[1,2,3]"):

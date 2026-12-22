@@ -1143,6 +1143,7 @@ def stuck_pass(conn, apps, upsert, now=None):
 # Every arr Auditarr talks to (Sonarr, Radarr, Whisparr, Sportarr) speaks API v3, so queue/{id} and health live under /api/v3 for all of them.
 QUEUE_CODES = ("DOWNLOAD_STUCK", "IMPORT_STUCK")
 ARR_TITLES = {}   # app -> {series/movie id: (title, folder)}; filled by collect() so a stuck download can say what it is for
+ARR_SLUGS = {}    # app -> {series/movie id: ("series"|"movie", titleSlug)}; filled with ARR_TITLES, so a "file gone" row links to its title's page
 QUEUE_FID = 10 ** 10; INDEXER_FID = 2 * 10 ** 10   # finding ids (negative, like missing items) that can never meet a file id or an episode id; each adds an 8-hex-digit hash (< 4.3e9), so the two ranges never meet either
 INDEXER_SOURCES = ("IndexerLongTermStatusCheck", "IndexerSearchCheck", "IndexerRssCheck")   # failing for 6+ hours / nothing to search with / nothing for RSS
 def _ago(h): return f"{h / 24:.0f} days" if h >= 48 else f"{max(h, 1):.0f} hour{'s' if round(h) != 1 else ''}"
@@ -1257,7 +1258,7 @@ def arr_status_line(app, ids):
 def collect(apps, only=None):
     """only={(app, parent_id)}: build items for those titles alone (import hook) without touching the run-wide MISSING/LAST_SEARCH state."""
     items = []; roots = {}; now = datetime.datetime.now(datetime.timezone.utc); min_days = 0 if only else int(setting("MISSING_MIN_DAYS") or 0)
-    if only is None: MISSING.clear(); MISSING_EV.clear(); LAST_SEARCH.clear(); ARR_FOLDERS.clear(); ARR_TITLES.clear(); NOFILE.clear(); NOFILE_ASK.clear()
+    if only is None: MISSING.clear(); MISSING_EV.clear(); LAST_SEARCH.clear(); ARR_FOLDERS.clear(); ARR_TITLES.clear(); ARR_SLUGS.clear(); NOFILE.clear(); NOFILE_ASK.clear()
     for app, (base, key, kind) in apps.items():
         try:
             tags = {t["id"]: t["label"] for t in api(base, key, "tag")}
@@ -1267,7 +1268,7 @@ def collect(apps, only=None):
                 for s in api(base, key, "series"):
                     if only is not None and (app, s["id"]) not in only: continue
                     if s.get("path"): ARR_FOLDERS[os.path.normpath(s["path"])] = (app, s.get("title") or "")
-                    ARR_TITLES.setdefault(app, {})[s["id"]] = (s.get("title") or "", s.get("path"))
+                    ARR_TITLES.setdefault(app, {})[s["id"]] = (s.get("title") or "", s.get("path")); ARR_SLUGS.setdefault(app, {})[s["id"]] = ("series", s.get("titleSlug"))
                     intent = intent_from_tags(tags.get(t, "") for t in s.get("tags", []))
                     has_files = series_has_files(s)
                     if not has_files and not (min_days and s.get("monitored")):
@@ -1302,7 +1303,7 @@ def collect(apps, only=None):
                 for m in api(base, key, "movie"):
                     if only is not None and (app, m["id"]) not in only: continue
                     if m.get("path"): ARR_FOLDERS[os.path.normpath(m["path"])] = (app, m.get("title") or "")
-                    ARR_TITLES.setdefault(app, {})[m["id"]] = (f"{m.get('title') or ''} ({m.get('year')})", m.get("path"))
+                    ARR_TITLES.setdefault(app, {})[m["id"]] = (f"{m.get('title') or ''} ({m.get('year')})", m.get("path")); ARR_SLUGS.setdefault(app, {})[m["id"]] = ("movie", m.get("titleSlug"))
                     intent = intent_from_tags(tags.get(t, "") for t in m.get("tags", []))
                     if m.get("lastSearchTime"): LAST_SEARCH.setdefault(app, {})[m["id"]] = m["lastSearchTime"][:10]
                     if not m.get("hasFile"):
@@ -1696,9 +1697,10 @@ def file_gone_titles(gone, missing):
         if m is None and len(g) >= 6 and app in NOFILE: m = dict(app=app, id=i, parent_id=g[2], label=g[3], path=g[4], unmonitored=g[5])
         if m: out.append(m)
     return sorted(out, key=lambda m: (m["app"], m["label"]))
-def file_gone_rows(gone, missing, nights=None):
+def file_gone_rows(gone, missing, nights=None, pids=None):
     """-> ([(app, fid, severity, label, path, detail)], {(app, id)} these rows speak for). FILE_GONE_GROUP or more from one folder are one row about the folder.
-    L5: 'from one folder' means lost there on the same night (nights = file_gone_nights). What went on a later night is a loss of its own, with its own row."""
+    L5: 'from one folder' means lost there on the same night (nights = file_gone_nights). What went on a later night is a loss of its own, with its own row.
+    pids, when given, gets {(app, row fid): series/movie id} for file_gone_links."""
     by = {}; nights = nights or {}; rows = []; covered = set(); when = lambda ts: datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
     for m in missing:
         g = gone.get(f"{m['app']}|{m['id']}")
@@ -1709,6 +1711,7 @@ def file_gone_rows(gone, missing, nights=None):
         for grp_ in ([ms] if len(ms) >= FILE_GONE_GROUP else [[x] for x in ms]):
             tail = own_tail + (f" ({app.capitalize()} does not monitor {'it' if len(grp_) == 1 else 'them'}, so it will not download {'it' if len(grp_) == 1 else 'them'} again on its own)" if all(m.get("unmonitored") for m, _ in grp_) else "")   # M5
             ids = [m["id"] for m, _ in grp_]; queued = all(MISSING_EV.get(app, {}).get("queue", {}).get(i) for i in ids); status = arr_status_line(app, ids)[:300]; seen = max(g[1] for _, g in grp_)
+            if pids is not None: pids[(app, -ids[0] if len(grp_) == 1 else file_gone_fid(app, folder, night))] = pid
             if len(grp_) == 1: rows.append((app, -ids[0], "low" if queued else "medium", grp_[0][0]["label"], grp_[0][1][0], f"had a file until {when(seen)}, none now: {grp_[0][1][0]} | {status} - {tail}"))
             else:
                 names = [m["label"].split()[-1] for m, _ in grp_]; title = (ARR_TITLES.get(app, {}).get(pid) or [grp_[0][0]["label"].rsplit(" ", 1)[0]])[0]
@@ -1959,6 +1962,14 @@ def night_loss_notices(conn, since):
             out.append(dict(kind="loss", sev="medium", check="NIGHT_LOSS", title=title, why=why, files=int(x["files"])))
         except (TypeError, ValueError, KeyError, OverflowError, OSError, AttributeError): continue   # a damaged entry is skipped, never the Today page
     return sorted(out, key=lambda n: (-n["files"], n["title"]))
+def file_gone_links(apps, pids):
+    """Each 'file gone' row's link to its title's page in the arr (a folder row: its show's page), keyed (app, row fid) the way the links table is.
+    Without it the row had no arr link: the self-test check 'findings carry library + links' failed on the first night one appeared (2026-12-22)."""
+    rows = []
+    for (app, fid), pid in pids.items():
+        base = (ARR_LINK.get(app) or apps.get(app, ("",))[0] or "").rstrip("/"); kind, slug = ARR_SLUGS.get(app, {}).get(pid, (None, None))
+        if base and slug: rows.append((app, fid, None, f"{base}/{kind}/{slug}"))
+    return rows
 def external_subs(path):
     d, base = os.path.split(path); stem = os.path.splitext(base)[0].lower(); out = set()
     try: names = os.listdir(d)
@@ -3275,9 +3286,10 @@ def run_once():
         n_sd += conn.execute("UPDATE finding SET severity='low', detail=? || ' || ' || detail WHERE app=? AND label=? AND check_code=? AND resolved_at IS NULL AND detail NOT LIKE '[two releases agree%'",
                              (f"[two releases agree: the re-grabbed replacement has the same {code_} - probably not a defect; re-grab hidden, ignore it if you agree]", app_, label_, code_)).rowcount
     if n_sd: conn.commit(); log(f"same-defect: {n_sd} finding(s) downgraded to low (two releases agree)")
-    gone_ = file_gone_pass(conn, items, MISSING, started, apps); gone_rows, gone_ids = file_gone_rows(gone_, file_gone_titles(gone_, MISSING), file_gone_nights(conn))
+    gone_ = file_gone_pass(conn, items, MISSING, started, apps); gone_pids = {}; gone_rows, gone_ids = file_gone_rows(gone_, file_gone_titles(gone_, MISSING), file_gone_nights(conn), gone_pids)
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone_),)); conn.commit()   # M5: with each title's name, as file_gone_titles left it   # #139: a file that was here on the last run is its own kind, not "may not exist on your indexers"
     for app_, fid_, sev_, label_, path_, detail_ in gone_rows: upsert(app_, fid_, "FILE_GONE", sev_, label_, path_, detail_)
+    if gone_pids: conn.executemany("INSERT OR REPLACE INTO links VALUES(?,?,?,?)", file_gone_links(apps, gone_pids)); conn.commit()   # the row links to its title like the others
     if gone_rows: log(f"file gone: {len(gone_ids)} title(s) had a file on the last run and have none now ({len(gone_rows)} row(s))")
     for mi_ in MISSING:
         if mi_["app"] in SKIP_MISSING_APPS or (mi_["app"], mi_["id"]) in gone_ids: continue

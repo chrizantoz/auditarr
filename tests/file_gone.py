@@ -74,6 +74,11 @@ check("night 2: the movie whose folder is gone is a 'file gone' row with its old
 check("night 2: every such row says where to look first and that a search brings it back", gone and all("missing from disk" in r["detail"] and "History" in r["detail"] and "a search brings it back" in r["detail"] for r in gone), gone)
 check("night 2: an episode whose last file was listed on an earlier run, not the last one, stays an ordinary missing episode", [r["label"] for r in of(r2, "MISSING_EPISODE")] == ["Alpha Show S01E04"], of(r2, "MISSING_EPISODE"))
 check("three rows for six titles", len(gone) == 3, gone)
+c_ = audit.db(); lk = {(a, f): ar for a, f, ar in c_.execute("SELECT app, fid, arr FROM links")}; c_.close()
+want = {"Harbour Lights": f"{M}/sonarr/series/harbour-lights", "Alpha Show": f"{M}/sonarr/series/alpha-show", "Beta Movie": f"{M}/radarr/movie/beta-movie"}
+got = [(r["label"], lk.get((r["app"], r["fid"]))) for r in gone]
+check("night 2: every 'file gone' row links to its title's page in the arr (a folder row: its show's page), as the self-test asks of every row (2026-12-22)",
+      len(got) == 3 and all(sum(1 for k, u in want.items() if l.startswith(k) and a == u) == 1 for l, a in got), got)
 
 # ---- the words on the page
 s1 = audit.plain_sentence("FILE_GONE", "medium", one[0]["label"], one[0]["detail"], "sonarr") if one else ""; sN = audit.plain_sentence("FILE_GONE", "medium", fr.get("label", ""), fr["detail"], "sonarr")

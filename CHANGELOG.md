@@ -3,6 +3,7 @@
 All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizantoz/auditarr-uibot` (headless UI test).
 
 ## v0.15.0 — unreleased
+- Fix: a "File gone since last night" row now links to its title's page in Sonarr or Radarr (a folder row: its show's page), like every other row. The first such row on a real server had no link, so the self-test check "findings carry library + links" failed that night.
 - Fixed (review of #143): when an imported file was not listed by the arr yet, the import check fell back to every file of the title and queued an AI-subtitle follow-up for each of them that had no subtitles. Follow-ups are now only for the files the import messages named.
 - Fix: a Prowlarr answer that cannot be read no longer closes Prowlarr's rows. It counts as a failed look, like a Prowlarr that is down: the open "Indexer not working" rows stay, and Prowlarr shows as not reachable until the next good answer.
 - Fix: **Test** in Setup says ok only to the app itself. Any web page that answered at the address used to pass as Plex or Bazarr; it now says "The address answers, but not as Plex." An address that is not http or https (a file on the machine, for example) is refused.

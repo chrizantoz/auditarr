@@ -48,7 +48,11 @@ run_prod(){ # $1 = image
 stage(){ # $1 = image, $2 = extra docker args (fault drill), $3 = "drill" to judge a drill instead of a release ; returns 0 when the staged run looks sane
   local img="$1" extra="${2:-}" mode="${3:-}" S="$L-staging"; docker rm -f media-audit-staging auditarr-soak >/dev/null 2>&1; rm -rf "$S"; mkdir -p "$S/data/reports"
   cp -a "$L/data/state.db" "$S/data/"; cp -a "$L/data/ignore.txt" "$S/data/" 2>/dev/null
-  docker run -d --name media-audit-staging -p 3093:3091 $(common_args | tr '\n' ' ') \
+  # the media share is read-only for staging (production keeps it read-write): READ_ONLY=1 is the app's own word on it, this is the kernel's
+  local m="${MEDIA:-/mnt/user/data}" cargs; cargs=$(common_args | tr '\n' ' '); cargs=${cargs/" $m:/data "/" $m:/data:ro "}
+  case "$cargs" in *" $m:/data:ro "*) ;; *) log "staging: could not make the media mount read-only - not starting it"; return 1 ;; esac
+  # shellcheck disable=SC2086
+  docker run -d --name media-audit-staging -p 3093:3091 $cargs \
     -e RUN_AT=23:59 -e RUN_ON_START=1 -e ARR_RESCAN=off -e DEDUPE=off -e REMEDIATE=off -e PAPERCLIP=off -e PLEX_REFRESH=off -e PLEX_CHECK=on \
     -e SUBTAG=off -e AUTO_FIXHEADER=off -e AUTO_VERIFY=off -e AUTO_ACCEPTLANG=off -e AUTO_WHISPER=off -e TRACK_PREFS=off -e JOBS=off -e READ_ONLY=1 -e TRASH_DIR=/data/media/.media-audit-trash-staging -e HOST_CONTAINERNAME=media-audit-staging \
     -l com.centurylinklabs.watchtower.enable=false -v $S/data:/config $extra "$img" >/dev/null || { log "staging container failed to start"; return 1; }

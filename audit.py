@@ -40,6 +40,10 @@ Checks (code -> meaning):
                                   -> 'Take off the queue' (arr queue only: removeFromClient=false, blocklist=false; the download stays in the client)
   INDEXER_DOWN      F16: the arr's own health warning that indexers keep failing or none can search
 
+Today-page notices (never rows): NIGHT_LOSS: more than NIGHT_LOSS_FILES files gone or no longer listed between two audits, from one title
+(with what the app's History says) or from one app's titles together, or most of an app's library gone at once (one line, no names);
+RECYCLE_BIN: an app whose recycling bin is not set, asked at most once a day, with a 'Got it' per app and never counted in "N need you".
+
 v2.3 additions: Plex folder refresh after every action, Plex-vs-arr reconciliation, tracked re-grabs (verify the replacement,
 auto-restore the original after REGRAB_WAIT_DAYS), Bazarr subtitle search button, UI-saved settings (kv), run history, /health 503 when stale.
 """
@@ -141,7 +145,8 @@ BODY_SHAPE = {   # QA r4 M1/M2: what each change may carry. One check where the 
     "/api/settings": {"set": "values", "reset": "all-or-texts"}, "/api/orphan_skip": {"folder": "text"},
     "/api/whisper": {"show": "text", "movie": "text", "season": "whole"}, "/api/subsync": {"show": "text", "movie": "text", "season": "whole"},
     "/api/retry_job": {"id": "whole"}, "/api/search_show": {"show": "text"}, "/api/hook_setup": {"app": "text"},
-    "/api/test_connection": {"kind": "text", "url": "text", "key": "text"}, "/api/archive": {"id": "text"}, "/api/whisper_progress": {"lines": "list", "container": "text"}}
+    "/api/test_connection": {"kind": "text", "url": "text", "key": "text"}, "/api/archive": {"id": "text"}, "/api/whisper_progress": {"lines": "list", "container": "text"},
+    "/api/recycle_ok": {"app": "text"}}
 SHAPE_WORDS = {"text": "text", "whole": "a whole number", "texts": "a list of texts", "values": "a group of settings, each with one text or number as its value", "all-or-texts": 'a list of setting names, or "all"', "list": "a list"}
 def body_shape(path, body):
     """-> None when the body of a change is usable, else one plain sentence for a 400. An object is required everywhere; the fields named in
@@ -330,7 +335,8 @@ PLEX_URL = E("PLEX_URL", f"http://{HOST_IP}:32400" if HOST_IP else ""); PLEX_TOK
 PLEX_PATH_MAP = E("PLEX_PATH_MAP", "/data/media=/data")   # audit-side prefix = plex-side prefix, comma-separated pairs
 PLEX_REFRESH = E("PLEX_REFRESH", "on"); PLEX_CHECK = E("PLEX_CHECK", "on"); PLEX_MIN_AGE_H = float(E("PLEX_MIN_AGE_HOURS", "12")); PLEX_REFRESH_MAX = int(E("PLEX_REFRESH_MAX", "25"))
 REGRAB_WAIT_DAYS = float(E("REGRAB_WAIT_DAYS", "4")); STALE_HOURS = float(E("STALE_HOURS", "30"))
-SUBGEN_URLS = [u for u in E("SUBGEN_URLS", "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000").split(",") if u]   # router = a GPU box first, the server's CPU as backup
+SUBGEN_DEFAULT = [u for u in "http://whisper-router:9000,http://subgen-verify:9000,http://subgen:9000".split(",") if u]   # #150: the usual container names; used only when they resolve here (whisper_setup)
+SUBGEN_URLS = [u for u in E("SUBGEN_URLS", ",".join(SUBGEN_DEFAULT)).split(",") if u]   # router = a GPU box first, the server's CPU as backup
 WHISPER_GPU_URL = E("WHISPER_GPU_URL", ""); WHISPER_GPU_NAME = E("WHISPER_GPU_NAME", "GPU transcriber"); WHISPER_CPU_NAME = E("WHISPER_CPU_NAME", "CPU transcriber")   # optional: a faster-whisper/subgen endpoint on a GPU box
 ENGINE_NAMES = {"subgen": WHISPER_CPU_NAME, "subgen-verify": "CPU · content-check clips", "subgen-gpu (desktop)": WHISPER_GPU_NAME}
 DOCKER_API = E("DOCKER_API", "http://dockersocket:2375")                      # wollomatic socket-proxy: GET /containers/(subgen|subgen-verify)/logs only
@@ -352,6 +358,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "DEDUPEARR_URL": ("url", "", "Dedupearr address, e.g. http://192.168.1.10:3092 (optional): its summary of the disk joins the daily phone message"), "DEDUPEARR_KEY": ("secret", "", "Dedupearr key (optional): only when Dedupearr asks for a sign-in. The same text as DIGEST_KEY on its container"),
  "PLEX_URL": ("url", "", "Plex address, e.g. http://192.168.1.10:32400"), "PLEX_TOKEN": ("secret", "", "Plex token (X-Plex-Token); blank = env or the mounted Preferences.xml"),
  "HOOK_URL": ("url", "", "the address Sonarr and Radarr use to reach Auditarr for the import hook, e.g. http://192.168.1.10:3091 - one they can open directly, with no sign-in page in front (blank = http://HOST_IP:HTTP_PORT, else PUBLIC_URL)"),
+ "WHISPER_URLS": ("urls", "", "Whisper (speech-to-text) address for the subtitle timing check, the spoken-language check and the content check of files without subtitles, e.g. http://192.168.1.10:9000 (whisper-asr-webservice or subgen); several = comma list, the first that answers is used. Blank = SUBGEN_URLS on the container, else the usual container names when they resolve here, else Bazarr's own Whisper provider; none of these = Whisper is not set up and those checks are skipped"),
  "DEVICES": ("csv", "", "players you own, comma list of keys (ps5, shield, lg-tv, ...): compatibility notes then name the affected player or disappear; blank = generic notes"),
  "DEDUPE": ("mode", "off", "quarantine unmanaged duplicate files next to the arr-managed copy"),
  "DEDUPE_MAX": ("int", "50", "max duplicates quarantined per run"), "DEDUPE_MIN_RUNS": ("int", "2", "a duplicate must be seen this many runs first"),
@@ -365,6 +372,7 @@ SETTABLE = {   # env name: (kind, default, help)
  "PLEX_REFRESH": ("onoff", "on", "tell Plex to rescan the folder after every file action"), "PLEX_CHECK": ("onoff", "on", "flag arr files that Plex has not indexed (PLEX_MISSING)"),
  "PLEX_MIN_AGE_HOURS": ("num", "12", "ignore files newer than this for PLEX_MISSING"),
  "MISSING_MIN_DAYS": ("int", "3", "flag monitored episodes/movies released at least this many days ago that still have no file (0 = off)"),
+ "NIGHT_LOSS_FILES": ("int", "50", "when one audit finds more than this many files gone or no longer listed since the audit before, from one show or movie or from all of one app's titles together, Today says so with the count and what the app's History says; most of a library gone at once is one line for the app. Never a row, never a push of its own (0 = off)"),
  "ORPHAN_SKIP": ("paths", "", "folders the check for unknown files leaves alone, as full paths the way Auditarr sees them (comma list, e.g. /data/media/tv/Anime): files below them never become an Unknown file or Duplicate file row and the walk does not go into them; every other folder is still checked. A comma inside a folder name is fine (a new folder starts only where ',/' follows)"),
  "STUCK_DOWNLOAD_DAYS": ("num", "3", "F16: a download still not finished this many days after it was grabbed becomes a finding with a 'Take off the queue' button (0 = off)"),
  "STUCK_IMPORT_HOURS": ("num", "24", "F16: a finished download the app could not bring into the library, or one the download client reports as failed, becomes a finding this many hours after it was grabbed (0 = off)"),
@@ -459,11 +467,24 @@ def validate_setting(name, value):
     if kind == "window": value = re.sub(r"\s+", "", value)
     if kind == "url" and value and not re.match(r"^https?://[^\s/]+", value): raise ValueError(f"{name}: must start with http:// or https:// and name a host")
     if kind == "url": value = value.rstrip("/")
+    if kind == "urls":   # #150: one or more web addresses, comma list (spaces between them are fine)
+        urls = split_urls(value); bad = [u for u in urls if not web_address(u)]
+        if bad: raise ValueError(f"{name}: {bad[0][:80]} is not a web address; write it like http://192.168.1.10:9000 (several: separate them with commas)")
+        value = ",".join(dict.fromkeys(urls))
     if kind == "paths":
         folders, bad = parse_skip(value)
         if bad: raise ValueError(f"{name}: {bad[0]}")
         value = ",".join(folders)
     return value
+def web_address(u):
+    """#150: http(s)://host[:port][/path] with a real host (QA r7 L8: 'http://:9000' is no address) and a port that is a number."""
+    if not re.fullmatch(r"https?://[^\s/?#,]+(/[^\s?#,]*)?", str(u or "")): return False
+    try: sp = urllib.parse.urlsplit(u); sp.port
+    except ValueError: return False
+    return bool(sp.hostname)
+def split_urls(value):
+    """'http://a:9000, http://b:9000/' -> ['http://a:9000', 'http://b:9000']: a comma or a space between addresses, no slash at the end."""
+    return [u.strip().rstrip("/") for u in re.split(r"[,\s]+", str(value or "")) if u.strip().rstrip("/")]
 # ORPHAN_SKIP (#97): folders the walk for unknown files leaves alone. Plain sentences, linted and pinned in tests/plain_language.py.
 SAY_SKIP_ONE_FOLDER = "Send one folder at a time, on one line. A folder name with a line break, or with a comma right before a /, cannot be on this list."
 SAY_SKIP_FULL_PATH = "Write each folder as a full path that starts with /, for example /data/media/tv/Anime."
@@ -543,7 +564,7 @@ CHECK_NAMES = {"WRONG_LANGUAGE": "Wrong language", "DUB_NOT_WANTED": "Not the la
  "DUPLICATE_VIDEO": "Duplicate file", "ORPHAN_FILE": "Unknown file", "BAD_DURATION_HEADER": "Wrong time bar", "AUDIO_OFFSET": "Audio starts late", "SUBS_OUT_OF_SYNC": "Subtitles out of sync", "JOBFAIL": "A job failed", "PLEX_MISSING": "Not in Plex",
  "RES_MISLABELED": "Lower resolution than labelled", "HI10P": "10-bit video (some players transcode)", "AV1": "AV1 video (some players transcode)", "INTERLACED": "Interlaced video", "MP4_IN_MKV": "File type does not match its name", "CONTAINER_MISNAMED": "File name hides its real type",
  "TRUEHD_ONLY": "Lossless-only audio", "DV_PROFILE5": "Dolby Vision without fallback", "DV_PROFILE7": "Dolby Vision dual layer", "SPACE": "Space to free", "GAVEUP": "The night gave up on a fix", "UNFOUND": "Nothing found for weeks",
- "TRASH": "Trash purges soon", "SELFTEST": "Self-test failing", "HEALTH": "Audit not running",
+ "TRASH": "Trash purges soon", "SELFTEST": "Self-test failing", "HEALTH": "Audit not running", "NIGHT_LOSS": "Many files gone at once", "RECYCLE_BIN": "No recycling bin",
  "DOWNLOAD_STUCK": "Download stuck", "IMPORT_STUCK": "Download not imported", "INDEXER_DOWN": "Indexer not working"}
 SEV_NAMES = {"critical": "Won't play", "high": "Wrong", "medium": "Waiting", "low": "FYI"}
 # F4: what common players can direct-play. True = plays as-is, False = Plex has to transcode (or it fails). Edit freely; this is a best-effort table.
@@ -604,7 +625,8 @@ def plain_sentence(code, sev, label, detail, app=None):
     if d.startswith("[verified"):
         v = d.split("]")[0][1:]; verdicts = (("CONTENT MATCHES", "Checked: the dialogue matches this episode. Safe to ignore."), ("CONSISTENT", "Checked: the dialogue fits this episode."),
             ("NOT A COPY", "Checked: this is not a copy of another episode."), ("PROBABLY CORRECT", "Checked: probably the right episode."), ("DUPLICATE CONTENT", "Checked: this file has the same dialogue as another episode. One of them is the wrong file."),
-            ("MULTI-EPISODE", "Checked: the dialogue matches two different episodes, so this file is probably a double episode or mislabelled."), ("MISLABELED", "Checked: the dialogue belongs to a different episode than the name says."))
+            ("MULTI-EPISODE", "Checked: the dialogue matches two different episodes, so this file is probably a double episode or mislabelled."), ("MISLABELED", "Checked: the dialogue belongs to a different episode than the name says."),
+            ("inconclusive - Whisper is not set up", SAY_VERIFY_NO_WHISPER), ("inconclusive - Whisper did not answer", SAY_VERIFY_WHISPER_DOWN))   # #150
         return next((txt for key, txt in verdicts if key in v), "Checked, but the result was inconclusive. Open details for what was compared.")
     if code == "WRONG_LANGUAGE":
         if "100%" in d or "probably intended" in d: return f"The whole season is in {au or 'this language'}, so that is probably the show's real language, not a broken file."
@@ -1048,7 +1070,7 @@ ARR_FOLDERS = {}  # series/movie folder an arr lists -> (app, title), files or n
 def search_evidence(base, key, now, app=""):
     """What the arr has actually done about its missing items: queue, grabs / failed downloads in the last 30 days, blocklist. 3 calls per app.
     An app that answers one of these with something that is not JSON does not have that endpoint: skipped, said once in one line (#60)."""
-    ev = {"queue": {}, "grab": {}, "fail": {}, "block": {}, "cmd": {}, "records": None, "health": None}; absent = []   # records/health stay None when the app could not be asked (F16: its rows are then kept open, not closed)
+    ev = {"queue": {}, "grab": {}, "fail": {}, "block": {}, "cmd": {}, "deleted": {}, "records": None, "health": None}; absent = []   # records/health stay None when the app could not be asked (F16: its rows are then kept open, not closed)
     real = globals()["api"]
     def api(b_, k_, path):
         try: return real(b_, k_, path)
@@ -1074,6 +1096,8 @@ def search_evidence(base, key, now, app=""):
         since = (now - datetime.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
         for r in api(base, key, f"history/since?date={since}") or []:
             k = r.get("episodeId") or r.get("movieId"); d = (r.get("date") or "")[:10]
+            if r.get("eventType") in LOSS_EVENTS and (r.get("seriesId") or r.get("movieId")):   # loss guard: which title's files the app itself deleted, when, and why
+                ev["deleted"].setdefault(r.get("seriesId") or r.get("movieId"), []).append((_when(r.get("date")) or 0, str((r.get("data") or {}).get("reason") or "")))
             if not k: continue
             if r.get("eventType") == "grabbed": ev["grab"][k] = max(ev["grab"].get(k, ""), d)
             elif r.get("eventType") == "downloadFailed": ev["fail"][k] = max(ev["fail"].get(k, ""), d)
@@ -1353,7 +1377,27 @@ REGRAB_PENDING = "waiting for the arr to import a replacement"
 # QA r4 L11: the wait is over, but the app did not answer on this audit - nobody could ask it whether a new copy arrived. The re-download stays pending
 # (so its original stays in the trash, see regrab_keeps) with this as its note, and the page shows "waiting on <App>" until the app answers.
 SAY_REGRAB_WAITING = "waiting on {app}: it did not answer on the last audit, so nobody could ask whether a new copy arrived. The original stays safe in the trash, and the next audit asks again."
-def regrab_waiting_on(app, status, note): return app.capitalize() if status == "pending" and note == SAY_REGRAB_WAITING.format(app=app.capitalize()) else ""
+# QA r7 L5: an app missing from Setup on one audit may only be missing for a moment (its key file not readable yet at boot, an address cleared and typed
+# again). It waits like an app that did not answer; only an app still missing on an audit a day or more after the first one gives the re-download up.
+SAY_REGRAB_UNSET_NOW = ("waiting on {app}: it is not set up in Auditarr right now, so nobody could ask whether a new copy arrived. The original stays safe "
+                        "in the trash. If {app} is still not set up on an audit a day from now, the re-download is given up and the original stays in the trash for Put back.")
+def regrab_waiting_on(app, status, note): return app.capitalize() if status == "pending" and note in (SAY_REGRAB_WAITING.format(app=app.capitalize()), SAY_REGRAB_UNSET_NOW.format(app=app.capitalize())) else ""
+UNSET_GONE_S = 20 * 3600   # QA r8 N8: an app missing from Setup on two audits at least this far apart is gone. Not 24 h: two nightly runs start
+                           # 86400 s apart give or take a few milliseconds (and 23 h on a daylight-saving night), so "a day" was missed about half the time
+REGRAB_UNSET_GIVE_UP_S = UNSET_GONE_S   # QA r7 L5: a re-download whose app is gone that long is given up
+def absent_since(conn, k, want, apps, now):
+    """{app: when an audit first found it missing from Setup} for the apps in `want` that are missing now, kept in kv `k`. An app that is set up
+    again, or no longer in `want`, drops out, so a later absence starts counting afresh (QA r7 L5, QA r8 N5). A time ahead of `now` (a clock
+    that was set back) counts from now."""
+    try: seen = json.loads((conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone() or ["{}"])[0])
+    except (ValueError, TypeError): seen = {}
+    seen = seen if isinstance(seen, dict) else {}
+    out = {a: (seen[a] if isinstance(seen.get(a), (int, float)) and seen[a] <= now else now) for a in sorted(want) if a not in apps}
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES(?, ?)", (k, json.dumps(out))); return out
+# QA r5 L1: the wait is over and the app is no longer in Setup, so it will never be asked. The re-download is given up (no longer pending): nothing is
+# put back and nothing is deleted by this step; the original stays in the trash with its usual clean-up date, like any decided re-download.
+SAY_REGRAB_NOT_SET_UP = ("{app} is no longer set up in Auditarr, so nobody can ask it whether a new copy arrived. Nothing was put back and nothing was deleted: "
+                         "the original stays in the trash until its clean-up date, and Trash → Put back brings it back.")
 def record_regrab(conn, app, kind, parent_id, fid, ep_ids, label, orig_path, dest, code, actor):
     conn.execute("INSERT INTO regrab(ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,status,note,actor) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
                  (time.time(), app, kind, parent_id, fid, json.dumps(ep_ids or []), label, orig_path, dest, code, REGRAB_PENDING, actor)); conn.commit()
@@ -1443,28 +1487,47 @@ def reopen_restored(conn, apps, app, kind, pid, old_fid, orig, ts, started):
     for code, sev, label, detail in old:
         upsert_finding(conn, hashlib.sha1(f"{app}|{fid}|{code}".encode()).hexdigest()[:16], app, fid, code, sev, label, orig, detail, started)
     conn.commit(); return len(old)
-def regrab_waits(conn, rid, app, fid, label, code, note0, started):
-    """L11: this pending re-download's wait is over and its app did not answer. Say so on the row (once in Actions, one log line a night); it stays pending."""
-    waiting = SAY_REGRAB_WAITING.format(app=app.capitalize())
+def regrab_waits(conn, rid, app, fid, label, code, note0, started, unset=False):
+    """L11: this pending re-download's wait is over and its app did not answer. Say so on the row (once in Actions, one log line a night); it stays pending.
+    unset (QA r7 L5): the app is not set up right now, and has not been missing a day yet."""
+    waiting = (SAY_REGRAB_UNSET_NOW if unset else SAY_REGRAB_WAITING).format(app=app.capitalize())
     if note0 != waiting:
         conn.execute("UPDATE regrab SET note=?, checked_at=? WHERE id=?", (waiting, started, rid)); record_action(conn, "on", "regrab-check", app, fid, label, f"{code} re-grab outcome", waiting)
-    log(f"re-download of {label}: the wait is over, but {app} did not answer - nothing is put back tonight, asked again on the next audit")
-def regrabs_unasked(conn, started):
-    """L11, for an audit that stops because no app listed anything (check_regrabs never runs then): the re-downloads whose wait is over still say whom they wait on."""
-    wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
+    log(f"re-download of {label}: the wait is over, but {app} {'is not set up right now' if unset else 'did not answer'} - nothing is put back tonight, asked again on the next audit")
+def regrab_unset_since(conn, apps, started):
+    """QA r7 L5: {app: start of the first audit that found it missing from Setup}, kept in kv for the apps of pending re-downloads. An app that is
+    set up again, or has nothing pending any more, drops out, so a later absence starts counting afresh."""
+    return absent_since(conn, "regrab_unset_since", {a for (a,) in conn.execute("SELECT DISTINCT app FROM regrab WHERE status='pending'")}, apps, started)
+def regrab_unset(conn, rid, app, fid, label, code, note0, started, unset):
+    """QA r7 L5: the wait is over and the app is not set up. Given up once it was already missing on an audit UNSET_GONE_S or more ago (the day
+    before), else it waits. -> line or None"""
+    if started - unset.get(app, started) >= REGRAB_UNSET_GIVE_UP_S: return regrab_given_up(conn, rid, app, fid, label, code, started)
+    regrab_waits(conn, rid, app, fid, label, code, note0, started, unset=True)
+def regrab_given_up(conn, rid, app, fid, label, code, started):
+    """QA r5 L1: this re-download's app is no longer set up. Decide it once (Actions, the night's message); the trash copy is left as it is. -> the line"""
+    note = SAY_REGRAB_NOT_SET_UP.format(app=app.capitalize())
+    conn.execute("UPDATE regrab SET status='given_up', note=?, checked_at=? WHERE id=?", (note, started, rid))
+    record_action(conn, "on", "regrab-check", app, fid, label, f"{code} re-grab outcome", f"given_up: {note}"); return f"{label}: given_up - {note}"
+def regrabs_unasked(conn, started, apps=None):
+    """L11, for an audit that stops because no app listed anything (check_regrabs never runs then): the re-downloads whose wait is over still say whom they wait on.
+    QA r5 L1: one whose app is no longer set up (not in apps) is given up instead of waiting for ever (QA r7 L5: once it was missing a day ago too)."""
+    wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)); unset = regrab_unset_since(conn, apps, started) if apps is not None else {}
     for rid, ts, app, fid, label, code, note0 in conn.execute("SELECT id,ts,app,fid,label,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall():
-        if (started - ts) > wait * 86400 and app not in NOFILE: regrab_waits(conn, rid, app, fid, label, code, note0, started)
+        if (started - ts) <= wait * 86400: continue
+        if apps is not None and app not in apps: regrab_unset(conn, rid, app, fid, label, code, note0, started, unset)
+        elif app not in NOFILE: regrab_waits(conn, rid, app, fid, label, code, note0, started)
     conn.commit()
 def check_regrabs(conn, apps, items, found, started):
     """Close the loop on every pending re-grab: did the arr import a replacement, and is it actually better?
     found = {(app, fid): set(check codes)} from this run. Returns human lines for the notification."""
     rows = conn.execute("SELECT id,ts,app,kind,parent_id,fid,ep_ids,label,orig_path,trash_dest,code,note FROM regrab WHERE status='pending' ORDER BY id").fetchall()   # oldest first: the first original of a file wins (#A)
-    if not rows: return []
+    unset = regrab_unset_since(conn, apps, started)   # QA r7 L5: before the early return, so an absence with nothing pending is not remembered
+    if not rows: conn.commit(); return []
     by_parent = {}
     for it in items: by_parent.setdefault((it["app"], it["parent_id"]), []).append(it)
     out = []; wait = float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS))
     for rid, ts, app, kind, pid, fid, ep_ids, label, orig, dest, code, note0 in rows:
-        eps = set(json.loads(ep_ids or "[]")); cur = None; waiting = SAY_REGRAB_WAITING.format(app=app.capitalize())
+        eps = set(json.loads(ep_ids or "[]")); cur = None
         for it in by_parent.get((app, pid), []):
             if kind == "movie" or (eps & set(it["ep_ids"])): cur = it; break
         status = note = None; norm = os.path.normpath(orig or "")
@@ -1482,11 +1545,15 @@ def check_regrabs(conn, apps, items, found, started):
                 if code in codes: status, note = "same_defect", f"replacement {os.path.basename(cur['path'])} still has {code}{same_rel}; original stays in the trash until purge"
                 else: status, note = "imported", f"replacement {os.path.basename(cur['path'])} passes {code}" + (f" (other findings: {', '.join(sorted(codes))})" if codes else " - clean")
             elif same_path and os.path.exists(cur["path"]): status, note = "restored", "original is back in place (restored by hand or via the UI)"
+        if status is None and (started - ts) > wait * 86400 and app not in apps:   # QA r5 L1: no longer set up, so the wait below would never end
+            line_ = regrab_unset(conn, rid, app, fid, label, code, note0, started, unset)   # QA r7 L5: ...for good only after a day of audits without it
+            if line_: out.append(line_)
+            continue
         if status is None and (started - ts) > wait * 86400 and cur is None and app not in NOFILE:   # QA r4 L11: the app did not answer for this title
             # (it is down, or its list broke off partway: M4). "It lists no file" was not said by anyone, so nothing is put back tonight: a new copy
             # imported under another name would end up next to the restored original. The next audit asks again.
             regrab_waits(conn, rid, app, fid, label, code, note0, started); continue
-        if status is None and note0 == waiting: conn.execute("UPDATE regrab SET note=? WHERE id=?", (REGRAB_PENDING, rid))   # the app answers again and there is still time: an ordinary wait
+        if status is None and regrab_waiting_on(app, "pending", note0): conn.execute("UPDATE regrab SET note=? WHERE id=?", (REGRAB_PENDING, rid))   # the app answers again and there is still time: an ordinary wait
         if status is None and (started - ts) > wait * 86400:
             if dest and os.path.isfile(dest) and not os.path.exists(orig):
                 try:
@@ -1550,10 +1617,12 @@ def probe_all(conn, items):
 FILE_GONE_GROUP = 3   # #139: this many titles gone from one folder are one row about the folder
 def file_gone_fid(app, folder, night=None):
     """The folder row's number, far below any -(episode id). QA r4 L5: it also carries the night the loss was first seen, so a row that was ignored
-    stands for that night's loss only; a later loss in the same folder is another row. No night = a loss noted before nights were kept: the old number."""
+    stands for that night's loss only; a later loss in the same folder is another row. No night = a loss noted before nights were kept: the old number.
+    QA r5 L2: a "night" may also be the start of one audit (see file_gone_pass), for a loss seen later on a day whose folder row was already ignored."""
     return -(2_000_000_000 + int(hashlib.sha1(f"{app}|{folder}|{night}".encode() if night else f"{app}|{folder}".encode()).hexdigest()[:7], 16))
 def file_gone_nights(conn):
-    """{"app|id": "YYYY-MM-DD"}: the day of the audit that first saw each loss. Set once, when the title joins the 'file gone' list, and kept as long as it is on it."""
+    """{"app|id": "YYYY-MM-DD"}: the day of the audit that first saw each loss (QA r5 L2: or that audit's start, "YYYY-MM-DDTHH:MM:SS", when the folder
+    row of that day was already ignored). Set once, when the title joins the 'file gone' list, and kept as long as it is on it."""
     try: v = json.loads((conn.execute("SELECT v FROM kv WHERE k='file_gone_night'").fetchone() or ["{}"])[0]); return v if isinstance(v, dict) else {}
     except ValueError: return {}
 def file_gone_state(conn):
@@ -1604,7 +1673,13 @@ def file_gone_pass(conn, items, missing, started, apps=None):
             if i and int(i) in NOFILE.get(app, {}): gone.setdefault(f"{app}|{i}", [path, seen])
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone', ?)", (json.dumps(gone),))
     nights = file_gone_nights(conn); night = datetime.datetime.fromtimestamp(started).strftime("%Y-%m-%d")   # L5: fixed per loss, not per run
-    nights = {k: (nights[k] if k in state else night) for k in gone if k not in state or k in nights}   # one already on the list without a night (from before the upgrade) stays without
+    # QA r5 L2: a second audit on the same day (a manual one, a staged update) put its new losses on today's folder row although that row was ignored
+    # that morning. When it was, a new loss there belongs to this audit instead: its own row. Rows already noted keep their night, ignored or not.
+    hidden = {c.lower() for c, pat in load_ignores() if pat is None}; this_run = datetime.datetime.fromtimestamp(started).isoformat(timespec="seconds")
+    def night_of(k):
+        app_ = k.split("|")[0]; fid_ = file_gone_fid(app_, os.path.dirname(gone[k][0]), night)
+        return this_run if hashlib.sha1(f"{app_}|{fid_}|FILE_GONE".encode()).hexdigest()[:16] in hidden else night
+    nights = {k: (nights[k] if k in state else night_of(k)) for k in gone if k not in state or k in nights}   # one already on the list without a night (from before the upgrade) stays without
     conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('file_gone_night', ?)", (json.dumps(nights),))
     stamp = [(started, f"{it['app']}|{','.join(str(i) for i in (it.get('ep_ids') or [])) if it['kind'] == 'series' else it['parent_id']}", it["path"]) for it in items if it.get("path")]
     for n in range(0, len(stamp), 2000): conn.executemany("UPDATE probe SET seen=?, owner=? WHERE path=?", stamp[n:n + 2000]); conn.commit()   # short bursts: a button pressed meanwhile gets through
@@ -1643,6 +1718,250 @@ def file_gone_rows(gone, missing, nights=None, pids=None):
                 rows.append((app, file_gone_fid(app, folder, night), "low" if queued else "medium", f"{title} - {os.path.basename(folder)}", folder,
                              f"{len(grp_)} files gone from this folder since {when(seen)} ({', '.join(names[:8])}{f' and {len(names) - 8} more' if len(names) > 8 else ''}), none now: {folder} | {status} - {tail}"))
     return rows, covered
+# ---------- loss guard: what the apps delete themselves ----------
+# 2026-12: Sonarr deleted two whole series with their files (576 episodes) in one evening; its recycling bin was off, so they were gone for good,
+# and nothing said so the next morning. Two Today notices, read only from the apps' own answers and Auditarr's own state (no other database, no
+# new look at the media folders): never a row in the finding table, never a push of their own (the morning message carries them, below high).
+LOSS_EVENTS = {"episodeFileDeleted", "movieFileDeleted"}   # history events of a file the app deleted; data.reason says why (Manual, MissingFromDisk, Upgrade, ...)
+LOSS_KEEP_DAYS = 14   # how long a noted loss stays in Auditarr's state; Today shows the ones since the last morning, the morning message the ones it has not carried yet
+LOSS_OWN_DAYS = 1     # QA r7 L2: Auditarr's own trash moves count from this long before the audit compared with (an archive the app had not caught up with by then)
+NOT_COUNTED = {"recycle"}   # QA r7 L6: Today lines that inform and never count in "N need you" (the page's summary and the morning message)
+SAY_RECYCLE_TITLE = "{app} keeps no copy of what it deletes"
+SAY_RECYCLE_OFF = "Deleting something in {app} removes its files for good. Set a folder under Settings → Media Management → Recycling Bin (Show Advanced), and deleted files wait there first. Auditarr looks again once a day."
+SAY_BIN_HIDDEN = "Today no longer says this about {app}. If you set its recycling bin and later clear it again, the line comes back."
+SAY_BIN_NOTHING = "There is no recycling-bin line for that app to hide."
+SAY_LOSS_TITLE = "{title} ({app}): {n:,} of its {had:,} files gone since the audit on {when}"
+SAY_LOSS_UNLISTED = "{title} ({app}) is no longer listed; it had {had:,} files at the audit on {when}"
+SAY_LOSS_APP = {"": "{app}: {n:,} files gone or no longer listed since the audit on {when}, across {t:,} titles",
+                "other": "{app}: {n:,} more files gone or no longer listed since the audit on {when}, across {t:,} other titles"}
+SAY_LOSS_LIBRARY = {"": "{app} no longer lists {n:,} of the {had:,} titles it had at the audit on {when}",
+                    "empty": "{app} lists no titles at all; it had {had:,} at the audit on {when}"}
+SAY_LOSS_HOW = {"unlisted": "{app} no longer lists this title. Its files are gone only if {app} deleted them when it was removed.",
+                "deleted": "{app}'s History shows that {app} deleted {k:,} of these files.",
+                "missing": "{app}'s History says {k:,} of these files went missing from disk, so something outside {app} removed them.",
+                "": "{app}'s History does not say what removed them."}
+SAY_LOSS_EXAMPLES = "Among them: {names}."
+SAY_LOSS_SOME_UNLISTED = "{u:,} are no longer listed; their files are gone only if {app} deleted them."
+SAY_LOSS_LIBRARY_WHY = {"": "{app} was rebuilt or pointed at another copy, or titles were removed in bulk. Files are gone only if {app} deleted them.",
+                        "empty": "A new or restoring copy answers with an empty list. Files are gone only if {app} deleted them. Until {app} lists titles again, Auditarr compares with that audit."}
+SAY_LOSS_BIN = {"off": "Its recycling bin is off, so deleted files can only come back from a backup.", "on": "Files {app} deleted wait in its recycling bin for now."}
+SAY_LOSS_IF_BIN = {"off": "Its recycling bin is off, so if it did, there is no copy.", "on": "If it did, they wait in its recycling bin for now."}   # for files that are gone only if the app deleted them
+def _kv(conn, k, default):
+    """A JSON value Auditarr keeps in its kv table, or `default` when it is missing, unreadable or of another kind."""
+    try: v = json.loads((conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone() or ["null"])[0])
+    except (ValueError, TypeError): return default
+    return v if isinstance(v, type(default)) else default
+def need_count(needs):
+    """How many Today lines need someone: the page's summary and the morning message count the same, informing lines (NOT_COUNTED) left out."""
+    return sum(1 for x in needs if x.get("kind") not in NOT_COUNTED)
+def recycle_bin_pass(conn, apps, answered, now=None):
+    """loss guard: is each connected app's recycling bin set (config/mediamanagement -> recycleBin)? One read-only question per app, at most once a
+    day: another audit on the same day reuses that day's answer. -> {app: folder, "" = not set}. An app that could not be asked keeps its last
+    answer; one without the setting (another build) and one no longer connected drop out. A 'Got it' (kv recycle_bin_ok) lasts while the answer
+    stays "not set": a bin set there, or the app gone, clears it, so a later "not set" is said again. QA r8 N5: gone means missing from Setup on
+    audits UNSET_GONE_S apart; missing on one audit only (its key file not readable yet at boot) keeps the 'Got it'."""
+    now = now or time.time(); st = _kv(conn, "recycle_bin", {}); day = datetime.date.fromtimestamp(now).isoformat()
+    bins = {a: v for a, v in (st.get("apps") if isinstance(st.get("apps"), dict) else {}).items() if a in apps and isinstance(v, str)}
+    if st.get("day") == day: return bins
+    for app in sorted(set(apps) & set(answered)):
+        try: mm = api(apps[app][0], apps[app][1], "config/mediamanagement")
+        except (urllib.error.HTTPError, ValueError) as e:
+            if isinstance(e, ValueError) or e.code in (404, 405): bins.pop(app, None); log(f"recycling bin: {app} has no such setting - not mentioned"); continue
+            log(f"recycling bin: {app} did not say ({e!r}) - its last answer stays, asked again tomorrow"); continue
+        except Exception as e: log(f"recycling bin: {app} did not answer ({e!r}) - its last answer stays, asked again tomorrow"); continue
+        if isinstance(mm, dict) and "recycleBin" in mm: bins[app] = str(mm.get("recycleBin") or "").strip()
+        else: bins.pop(app, None); log(f"recycling bin: {app} has no such setting - not mentioned")
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('recycle_bin', ?)", (json.dumps(dict(day=day, apps=bins)),))
+    ok = _kv(conn, "recycle_bin_ok", {}); away = absent_since(conn, "bin_unset_since", set(ok), apps, now)   # QA r8 N5: missing from Setup for one audit keeps it
+    still = {a: v for a, v in ok.items() if bins.get(a) == "" or (a not in apps and now - away.get(a, now) < UNSET_GONE_S)}
+    if still != ok: conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('recycle_bin_ok', ?)", (json.dumps(still),)); log(f"recycling bin: 'Got it' cleared for {', '.join(sorted(set(ok) - set(still)))} - its setting changed")
+    conn.commit()
+    off = sorted(a for a, v in bins.items() if not v)
+    if off: log(f"recycling bin: not set in {', '.join(off)} - deleting there removes files for good (Today says so" + (", except where someone pressed Got it)" if still else ")"))
+    return bins
+def recycle_bin_notices(conn):
+    """The Today lines for the apps whose recycling bin is not set, from the last daily answer (recycle_bin_pass), less the ones someone hid with
+    'Got it' (ui_recycle_ok). Low, and never counted in "N need you" (NOT_COUNTED)."""
+    st = _kv(conn, "recycle_bin", {}); bins = st.get("apps") if isinstance(st.get("apps"), dict) else {}; ok = _kv(conn, "recycle_bin_ok", {}); out = []
+    for app, v in sorted(bins.items()):
+        if not isinstance(v, str) or v.strip() or ok.get(app): continue
+        nm = SERVICE_NAMES.get(app, str(app).capitalize()); out.append(dict(kind="recycle", sev="low", check="RECYCLE_BIN", app=app, title=SAY_RECYCLE_TITLE.format(app=nm), why=SAY_RECYCLE_OFF.format(app=nm)))
+    return out
+def ui_recycle_ok(conn, body, actor):
+    """POST /api/recycle_ok {app}: the 'Got it' on a 'No recycling bin' line. Hides that app's line until its answer changes (recycle_bin_pass)."""
+    app = str(body.get("app") or "").strip().lower(); st = _kv(conn, "recycle_bin", {}); bins = st.get("apps") if isinstance(st.get("apps"), dict) else {}
+    if bins.get(app) != "": return 400, {"error": SAY_BIN_NOTHING}
+    guard_write(f"hide the recycling-bin line for {app}")   # a read-only copy changes nothing, this either
+    ok = _kv(conn, "recycle_bin_ok", {}); ok[app] = True
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('recycle_bin_ok', ?)", (json.dumps(ok),)); conn.commit()
+    nm = SERVICE_NAMES.get(app, app.capitalize())
+    record_action(conn, "on", "settings", app, "recycle_bin", f"{nm} recycling bin", f"'Got it' by {actor}: Today stops saying {nm} keeps no copy", "hidden until the setting changes")
+    return 200, {"ok": True, "app": app, "note": SAY_BIN_HIDDEN.format(app=nm)}
+def _own_moves():
+    """Auditarr's own moves of video files to its trash (the archive, a re-download), from its trash log: [(when, library path)]. Sidecars are left out."""
+    out = []
+    for e in trash_log().values():   # the log file_gone_pass reads on every audit too
+        try: t_ = datetime.datetime.fromisoformat(e["ts"]).timestamp()
+        except (ValueError, TypeError, KeyError): continue
+        o_ = os.path.normpath(e.get("orig") or "")
+        if not e.get("main") and os.path.splitext(o_)[1].lower() in VIDEO_EXT: out.append((t_, o_))
+    return out
+def _and_list(xs):
+    xs = [str(x) for x in xs]; return " and ".join(xs) if len(xs) < 3 else ", ".join(xs[:-1]) + " and " + xs[-1]
+def _below(paths):
+    """{folder: the paths below it} for every folder above each path, so each title's folder is one look, not a pass over every path (QA r8)."""
+    out = {}
+    for p_ in paths:
+        d_ = os.path.dirname(p_)
+        while True:
+            out.setdefault(d_, []).append(p_); up_ = os.path.dirname(d_)
+            if up_ == d_: break
+            d_ = up_
+    return out
+def _loose_new(conn, paths, since):
+    """QA r8 M2, for a title whose earlier audit kept no count of the unknown files in its folder (a count from before r8, or that audit did not
+    walk the root folders): of these unknown files, the ones that had no Unknown/Duplicate file row yet at that audit (first seen after `since`)."""
+    old = set(); q = ",".join("?" * len(WALK_CODES))
+    for i in range(0, len(paths), 400):
+        part = paths[i:i + 400]
+        old.update(p for (p,) in conn.execute(f"SELECT path FROM finding WHERE app='disk' AND check_code IN ({q}) AND first_seen <= ? AND path IN ({','.join('?' * len(part))})", (*WALK_CODES, since + 1, *part)))
+    return [p for p in paths if p not in old]
+def night_loss_pass(conn, items, answered, started, bins=None, apps=None, unmanaged=None):
+    """loss guard: files gone between two audits, from the apps' own lists. Each audit keeps, for every app that answered in full, per title: its
+    name, how many files it had, its folder, how many unknown files the walk found below that folder, and Auditarr's own trash moves from there the
+    app had already let go of (kv loss_snapshot: {app: {"ts", "titles": {id: [name, files, folder, loose, done]}}}); the next audit compares.
+    QA r7 M1/M2: a title is found again by its folder first (any id: deleted and re-added, renumbered, a rebuilt app), else by its id under the same
+    name; QA r8 N4: else, once, by the same folder name in another root folder (under its id, or the one title that has it), else the one title of
+    the same name. The name said is always the one from that audit. A title the app no longer lists is never called gone: its files are gone only
+    if the app deleted them. Not counted: unknown files new below its folder since that audit (QA r8 M2: the ones that were there already are not
+    its files; a count from before r8 is taken from the rows the walk made), and for a title no longer listed, files another app lists in its folder;
+    files Auditarr itself moved to its trash from LOSS_OWN_DAYS before that audit (L2) that the app no longer lists and had not let go of by then
+    (QA r8 N3: counted once); and upgrades that replaced several files with fewer (History: Upgrade), never below the deletions the History gives
+    another reason for (L3).
+    What is said, per app: one line per title with more than NIGHT_LOSS_FILES files gone; one line for the app when the titles below that lose more
+    together (a movie has one file, M3); and when most titles vanish at once (an empty list, a rebuilt or other app at that address) one line that
+    the library changed as a whole instead, never a title under another's name (M2). An empty list keeps the old counts for the next audit.
+    An app that did not answer in full keeps its old counts too, so the next good audit compares with the last one that saw the files; an app
+    taken out of Setup loses them once it is missing on audits UNSET_GONE_S apart (`apps`, QA r8 N5). The losses go to kv night_loss for Today.
+    -> the losses this audit noted."""
+    snap = _kv(conn, "loss_snapshot", {}); limit = int(setting("NIGHT_LOSS_FILES")); counts = {}; paths = {}; new = []
+    if apps is not None:   # QA r8 N5: missing from Setup on one audit (a key file not readable yet at boot) keeps the counts
+        away = absent_since(conn, "loss_unset_since", set(snap), apps, started)
+        snap = {a: v for a, v in snap.items() if a in apps or started - away.get(a, started) < UNSET_GONE_S}
+    walked = unmanaged is not None; loose = [os.path.normpath(p) for p in (unmanaged or ()) if isinstance(p, str)]; loose_at = _below(loose)
+    for it in items:
+        if it["app"] in answered:
+            c_ = counts.setdefault(it["app"], {}); c_[it["parent_id"]] = c_.get(it["parent_id"], 0) + 1
+            if it.get("path"): paths.setdefault(it["app"], set()).add(os.path.normpath(it["path"]))
+    moves = _own_moves()
+    for app in sorted(answered):
+        prev = snap.get(app) if isinstance(snap.get(app), dict) else {}; was = prev.get("titles") if isinstance(prev.get("titles"), dict) else {}
+        if not limit or not was: continue
+        since = float(prev.get("ts") or 0); listed = ARR_TITLES.get(app, {}); cur = counts.get(app, {}); hist = (MISSING_EV.get(app) or {}).get("deleted") or {}
+        now_ = paths.get(app, set())
+        at = {}   # folder -> [files the app lists there now, the ids that use it]
+        for pid_, (_, f_) in listed.items():
+            if f_: e_ = at.setdefault(os.path.normpath(f_), [0, []]); e_[0] += cur.get(pid_, 0); e_[1].append(pid_)
+        there = {}   # QA r8 N4: folder -> files another app lists there now (a show moved from Sonarr to Sportarr in its folder)
+        for a2 in answered:
+            if a2 == app: continue
+            for pid2, (_, f2) in ARR_TITLES.get(a2, {}).items():
+                if f2: k2 = os.path.normpath(f2); there[k2] = there.get(k2, 0) + counts.get(a2, {}).get(pid2, 0)
+        recs = []; taken = set()
+        for pid, rec in was.items():
+            try: name, had, folder, pid_ = str(rec[0]), int(rec[1]), rec[2], int(pid)
+            except (TypeError, ValueError, IndexError, KeyError): continue
+            nf = os.path.normpath(folder) if isinstance(folder, str) and folder else ""
+            if nf in at: hit = at[nf]
+            elif pid_ in listed and (listed[pid_][0] == name or not nf): hit = [cur.get(pid_, 0), [pid_]]
+            else: hit = None
+            if hit: taken.update(hit[1])
+            recs.append([pid_, name, had, nf, rec, hit])
+        by_dir = {}; by_name = {}   # QA r8 N4: folder name and title -> the listed ids, for the titles not found above
+        for i, (t_, f_) in listed.items():
+            if f_: by_dir.setdefault(os.path.basename(os.path.normpath(f_)).casefold(), []).append(i)
+            by_name.setdefault(str(t_).casefold(), []).append(i)
+        for r_ in recs:   # QA r8 N4: moved to another root folder (its title changed too), or added again there under a new id: found by its folder name, else its name
+            if r_[5] is not None: continue
+            pid_, name, nf = r_[0], r_[1], r_[3]
+            same_dir = [i for i in by_dir.get(os.path.basename(nf).casefold(), ()) if i not in taken] if nf else []
+            same_name = [i for i in by_name.get(name.casefold(), ()) if i not in taken] if name not in ("", "?") else []
+            pick = [pid_] if pid_ in same_dir else same_dir if len(same_dir) == 1 else same_name if not same_dir and len(same_name) == 1 else []
+            if pick: r_[5] = [cur.get(pick[0], 0), pick]; taken.add(pick[0])
+        losses = []; old = unmatched = 0
+        for pid_, name, had, nf, rec, hit in recs:
+            old += 1; left, ids = hit if hit else (0, None)
+            if ids is None: unmatched += 1
+            if had - left <= 0: continue
+            done = {x for x in rec[4] if isinstance(x, str)} if len(rec) > 4 and isinstance(rec[4], list) else None   # QA r8 N3: own moves the app had already let go of at that audit
+            mine = {o_ for t_, o_ in moves if nf and t_ >= since - LOSS_OWN_DAYS * 86400 and under(o_, nf) and o_ not in now_}   # ...and never one it still lists
+            ours = len(mine - done) if done is not None else len(mine)
+            then = rec[3] if len(rec) > 3 and type(rec[3]) is int else None   # QA r8 M2: the unknown files below its folder at that audit
+            if not walked or not nf: kept = 0
+            elif then is not None: kept = max(0, len(loose_at.get(nf, ())) - then)
+            else: kept = len(_loose_new(conn, loose_at.get(nf, []), since))   # no count kept then: only the unknown files the walk had not found by then
+            if ids is None: kept += there.get(nf, 0)
+            lost = had - left - ours - kept
+            dels = [r_ for i_ in ids or () for t_, r_ in hist.get(i_, []) if t_ >= since - 60]
+            upg = dels.count("Upgrade"); from_disk = dels.count("MissingFromDisk"); by_app = len(dels) - upg - from_disk
+            lost = max(lost - upg, min(lost, by_app + from_disk))
+            if lost <= 0: continue
+            how, k = ("unlisted", 0) if ids is None else ("deleted", by_app) if by_app else ("missing", from_disk) if from_disk else ("", 0)
+            losses.append(dict(id=pid_, title=name, files=lost, had=had, left=left, how=how, k=k))
+        total = sum(x["files"] for x in losses)
+        if total <= limit: continue
+        base = dict(ts=started, app=app, since=since, bin="" if not bins or app not in bins else "on" if bins[app] else "off"); when = datetime.datetime.fromtimestamp(since).strftime("%Y-%m-%d %H:%M")
+        if not listed or (unmatched >= 3 and 2 * unmatched > old):
+            new.append(dict(base, kind="library", files=total, titles=unmatched, of=old, empty=not listed))
+            log(f"night loss: {app} no longer lists {unmatched} of the {old} titles it had at the audit on {when} - Today says the library changed as a whole, not title by title"); continue
+        big = [x for x in losses if x["files"] > limit]; rest = sorted((x for x in losses if x["files"] <= limit), key=lambda x: (-x["files"], x["title"]))
+        for x in big:
+            new.append(dict(base, kind="title", **x))
+            log(f"night loss: {x['title']} ({app}) has {x['files']} file(s) fewer than at the audit on {when} ({'no longer listed' if x['how'] == 'unlisted' else x['how'] or 'the history does not say why'}) - Today says so")
+        n_rest = sum(x["files"] for x in rest)
+        if n_rest > limit:
+            new.append(dict(base, kind="app", files=n_rest, titles=len(rest), other=bool(big), examples=[x["title"] for x in rest[:3]], unlisted=sum(1 for x in rest if x["how"] == "unlisted"),
+                            deleted=sum(x["k"] for x in rest if x["how"] == "deleted"), missing=sum(x["k"] for x in rest if x["how"] == "missing")))
+            log(f"night loss: {app} has {n_rest} file(s) fewer across {len(rest)} title(s) than at the audit on {when}, none over the limit alone - Today says so for the app")
+    gone_at = _below([o_ for t_, o_ in moves if t_ >= started - LOSS_OWN_DAYS * 86400])   # QA r8 N3: the own moves the next audit looks at
+    for app in answered:
+        titles = ARR_TITLES.get(app, {})
+        if not titles and isinstance(snap.get(app), dict) and snap[app].get("titles"): continue   # M2: an empty list keeps the old counts, so the next audit compares with the last list that had titles
+        now_ = paths.get(app, set()); out_ = {}
+        for pid, n in counts.get(app, {}).items():
+            t_ = titles.get(pid) or ("", None); f_ = os.path.normpath(t_[1]) if isinstance(t_[1], str) and t_[1] else ""
+            out_[str(pid)] = [t_[0] or "?", n, t_[1], len(loose_at.get(f_, ())) if walked and f_ else None,   # QA r8 M2: unknown files below its folder now (None: not walked)
+                              sorted({o_ for o_ in gone_at.get(f_, ()) if o_ not in now_}) if f_ else []]   # QA r8 N3: own moves the app no longer lists: in this count already
+        snap[app] = {"ts": started, "titles": out_}
+    kept_ = [x for x in _kv(conn, "night_loss", []) if isinstance(x, dict) and isinstance(x.get("ts"), (int, float)) and x["ts"] > started - LOSS_KEEP_DAYS * 86400]
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('night_loss', ?)", (json.dumps(kept_ + new),))
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('loss_snapshot', ?)", (json.dumps(snap),)); conn.commit()
+    return new
+def night_loss_notices(conn, since):
+    """The Today lines for the losses audits noted since `since` (night_loss_pass), the biggest first."""
+    out = []
+    for x in _kv(conn, "night_loss", []):
+        try:
+            if not isinstance(x, dict) or not isinstance(x.get("ts"), (int, float)) or x["ts"] < since: continue
+            nm = SERVICE_NAMES.get(x.get("app"), str(x.get("app") or "").capitalize()); b_ = x.get("bin"); kind = x.get("kind") or "title"
+            when = datetime.datetime.fromtimestamp(float(x.get("since") or 0)).strftime("%Y-%m-%d %H:%M"); if_bin = (" " + SAY_LOSS_IF_BIN[b_].format(app=nm)) if b_ in SAY_LOSS_IF_BIN else ""
+            if kind == "library":
+                e_ = "empty" if x.get("empty") else ""; title = SAY_LOSS_LIBRARY[e_].format(app=nm, n=int(x["titles"]), had=int(x["of"]), when=when)
+                why = SAY_LOSS_LIBRARY_WHY[e_].format(app=nm) + ("" if e_ else if_bin)
+            elif kind == "app":
+                title = SAY_LOSS_APP["other" if x.get("other") else ""].format(app=nm, n=int(x["files"]), t=int(x["titles"]), when=when)
+                why = SAY_LOSS_EXAMPLES.format(names=_and_list(x.get("examples") or [])[:300]) + " "
+                if int(x.get("unlisted") or 0): why += SAY_LOSS_SOME_UNLISTED.format(u=int(x["unlisted"]), app=nm) + if_bin
+                else:
+                    how = "deleted" if int(x.get("deleted") or 0) else "missing" if int(x.get("missing") or 0) else ""
+                    why += SAY_LOSS_HOW[how].format(app=nm, k=int(x.get(how) or 0) if how else 0) + ("" if how == "missing" or b_ not in SAY_LOSS_BIN else " " + SAY_LOSS_BIN[b_].format(app=nm))
+            else:
+                how = {"removed": "unlisted"}.get(x.get("how"), x.get("how")); how = how if how in SAY_LOSS_HOW else ""
+                title = (SAY_LOSS_UNLISTED if how == "unlisted" else SAY_LOSS_TITLE).format(title=x.get("title") or "?", app=nm, n=int(x["files"]), had=int(x["had"]), when=when)
+                why = SAY_LOSS_HOW[how].format(app=nm, k=int(x.get("k") or 0)) + (if_bin if how == "unlisted" else "" if how == "missing" or b_ not in SAY_LOSS_BIN else " " + SAY_LOSS_BIN[b_].format(app=nm))
+            out.append(dict(kind="loss", sev="medium", check="NIGHT_LOSS", title=title, why=why, files=int(x["files"])))
+        except (TypeError, ValueError, KeyError, OverflowError, OSError, AttributeError): continue   # a damaged entry is skipped, never the Today page
+    return sorted(out, key=lambda n: (-n["files"], n["title"]))
 def file_gone_links(apps, pids):
     """Each 'file gone' row's link to its title's page in the arr (a folder row: its show's page), keyed (app, row fid) the way the links table is.
     Without it the row had no arr link: the self-test check 'findings carry library + links' failed on the first night one appeared (2026-12-22)."""
@@ -2335,11 +2654,19 @@ def _mt(path, mtime=None):
     if mtime is not None: return float(mtime)
     try: return os.stat(path).st_mtime
     except OSError: return 0.0
+WHISPER_WAITS = "inconclusive - Whisper"   # #150 QA r7 L4: a content check that stopped at Whisper: not the file's fault
+AFTER_WHISPER_WAIT = "the last try waited for Whisper; the failed tries before it still count"   # QA r8 N6: the reason kept once that wait is over (internal: never shown, the next failure replaces it)
 def fix_wait(conn, kind, path, mtime=None, now=None):
     """None = go ahead; else why this file waits. A changed file (other mtime) starts over."""
-    r = conn.execute("SELECT mtime, tries, last FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone()
+    r = conn.execute("SELECT mtime, tries, last, error FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone()
     if not r: return None
     if abs((r[0] or 0) - _mt(path, mtime)) >= 1: conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); return None
+    if str(r[3] or "").startswith(WHISPER_WAITS):   # never a give-up: waits until Whisper is set up, or a day after it did not answer
+        m_ = re.search(r" @(\d+)$", r[3]); began = float(m_.group(1)) if m_ else (r[2] or 0)   # when the wait began (rows from before r8: the time of the try)
+        if not (bool(whisper_setup()[0]) if "not set up" in r[3] else (now or time.time()) >= began + 86400): return "waiting for Whisper"
+        if not r[1]: conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path)); return None
+        conn.execute("UPDATE fixfail SET error=? WHERE kind=? AND path=?", (AFTER_WHISPER_WAIT, kind, path))   # QA r8 N6: the earlier failed tries and their
+        # back-off go on from where they were (a pressed check can meet Whisper down while the file still waits after its failed tries)
     if r[1] >= GIVE_UP_AFTER: return f"gave up after {r[1]} tries"
     due = r[2] + BACKOFF_DAYS[min(r[1], len(BACKOFF_DAYS)) - 1] * 86400
     return None if (now or time.time()) >= due else f"waiting after {r[1]} failed {'try' if r[1] == 1 else 'tries'}"
@@ -2348,6 +2675,12 @@ def fix_failed(conn, kind, path, error, mtime=None, now=None):
     tries = (r[1] if r and abs((r[0] or 0) - m) < 1 else 0) + 1
     conn.execute("INSERT OR REPLACE INTO fixfail VALUES(?,?,?,?,?,?)", (kind, path, m, tries, now or time.time(), str(error)[-200:])); return tries
 def fix_ok(conn, kind, path): conn.execute("DELETE FROM fixfail WHERE kind=? AND path=?", (kind, path))
+def whisper_wait(conn, kind, path, why, now=None):
+    """QA r7 L4: the file waits for Whisper (see fix_wait). QA r8 N6: its count of failed tries and the time of the last one stay as they were, so
+    once Whisper is back the back-off goes on from there; when the wait began rides along at the end of the reason (' @<time>')."""
+    now = now or time.time(); r = conn.execute("SELECT mtime, tries, last FROM fixfail WHERE kind=? AND path=?", (kind, path)).fetchone(); m = _mt(path)
+    same = bool(r) and abs((r[0] or 0) - m) < 1; tries = min(r[1], GIVE_UP_AFTER - 1) if same else 0
+    conn.execute("INSERT OR REPLACE INTO fixfail VALUES(?,?,?,?,?,?)", (kind, path, m, tries, r[2] if same and tries else now, f"{str(why)[:180]} @{now:.0f}"))
 def gave_up(conn):
     """Files the night stopped trying: [(kind, path, tries, error)], newest first. Rows for files that are gone are dropped."""
     out = []
@@ -2360,8 +2693,9 @@ def gave_up(conn):
 # (same size and mtime) retires that button for that file: the row says when it was tried and what to try next. A changed file brings it back.
 # Whatever cannot be measured (no detail, a file that cannot be read, a fix that only queued a job) changes nothing: the button stays as before.
 # QA r4 L6, Re-time: "the very file" is the subtitle file the row names (its size and mtime), not the video - another subtitle file is another try -
-# and "the same answer" compares the lateness rounded to the nearest half second (3.1 s and 3.2 s are both 3.0 s; a quarter rounds up, 3.25 s is 3.5 s),
-# because two measurements of the same subtitles differ by a tenth. A track built into the video is still the video file.
+# and "the same answer" allows for two measurements of the same subtitles differing by a tenth. A track built into the video is still the video file.
+# QA r5 L3: that is the difference between the two latenesses (under half a second: the same), not two values rounded to half seconds - 3.2 s and
+# 3.3 s rounded to 3.0 s and 3.5 s, so a tenth still kept the button about one time in five.
 RETIRE_NEXT = {"subsync_fix": "'Find subtitles' gets a different file, or 'Make AI subtitles' makes one from the audio.", "fixsync": "'Download a better copy' gets a different release.",
                "subtag": "'Find subtitles' gets a separate subtitle file, or 'Make AI subtitles' makes one.", "fixheader": "", "remuxmkv": "", "fixtag": "",
                ("fixtag", "UND_AUDIO_NO_SUBS"): "'Detect the language' listens to the audio and labels what it hears."}
@@ -2374,10 +2708,17 @@ def tried_file(kind, f):
     m = re.search(r"src=sidecar:(.+?)(?: \||$)", str(f.get("detail") or "")) if kind == "subsync_fix" else None
     if m: return m.group(1)   # L6: the subtitle file
     return f["path"]
+LATENESS_RE = re.compile(r"(\d+(?:\.\d+)?)s (late|early)"); SAME_LATENESS_S = 0.5
 def tried_said(kind, detail):
-    """check_said for a fix button's before/after. Re-time: the lateness to the nearest half second (L6; halves of a half round up)."""
+    """check_said for a fix button's before/after. Re-time: the lateness to a tenth of a second, as measured (said_same compares them)."""
     d = check_said(detail)
-    return re.sub(r"(\d+(?:\.\d+)?)s (late|early)", lambda m: f"{int(float(m.group(1)) * 2 + 0.5) / 2:.1f}s {m.group(2)}", d) if kind == "subsync_fix" else d
+    return LATENESS_RE.sub(lambda m: f"{float(m.group(1)):.1f}s {m.group(2)}", d) if kind == "subsync_fix" else d
+def said_same(kind, a, b):
+    """Did a fix button's check say the same twice? The same words; for Re-time each lateness may differ from the other by less than half a second
+    (QA r5 L3: 3.1 s, 3.2 s and 3.3 s are the same answer; 3.2 s and 3.7 s are not)."""
+    if a is None or b is None or kind != "subsync_fix": return a is not None and a == b
+    la, lb = LATENESS_RE.findall(a), LATENESS_RE.findall(b)
+    return LATENESS_RE.sub("#", a) == LATENESS_RE.sub("#", b) and all(x[1] == y[1] and round(abs(float(x[0]) - float(y[0])), 3) < SAME_LATENESS_S for x, y in zip(la, lb))
 def _size_mtime(path):
     try: st = os.stat(path); return (st.st_size, st.st_mtime)
     except OSError: return None
@@ -2388,16 +2729,17 @@ def fix_tried(conn, kind, f, now=None):
     if sm: conn.execute("INSERT OR REPLACE INTO fixtry VALUES(?,?,?,?,?,?,?,NULL)", (kind, f["path"], f.get("check"), tried_said(kind, f["detail"]), sm[0], sm[1], now or time.time()))
 def fix_looked_again(conn, code, path, detail, started):
     """A check wrote its finding. Its first look after a fix, at the very file the fix left, is the 'after'. A changed file drops the note."""
-    for kind, size, mt, ts in conn.execute("SELECT kind, size, mtime, ts FROM fixtry WHERE path=? AND check_code=? AND after IS NULL", (path, code)).fetchall():
+    for kind, size, mt, ts, before in conn.execute("SELECT kind, size, mtime, ts, before FROM fixtry WHERE path=? AND check_code=? AND after IS NULL", (path, code)).fetchall():
         if float(started) <= ts: continue   # this look began before the fix was done: it may have read the old file
         if _size_mtime(tried_file(kind, dict(path=path, detail=detail))) != (size, mt): conn.execute("DELETE FROM fixtry WHERE kind=? AND path=?", (kind, path)); continue
-        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (tried_said(kind, detail), kind, path))
+        said = tried_said(kind, detail)   # QA r5 L3: the same answer (said_same) is noted as the very text of 'before', so after=before finds it
+        conn.execute("UPDATE fixtry SET after=? WHERE kind=? AND path=?", (before if said_same(kind, before, said) else said, kind, path))
 def fix_retired(conn, f):
     """{kind: sentence} for the fix buttons this row no longer offers: tried on this very file, and its check said the same afterwards. Reads only."""
     out = {}
     if not f or not f.get("path"): return out
     for kind, size, mt, ts, after in conn.execute("SELECT kind, size, mtime, ts, after FROM fixtry WHERE path=? AND check_code=? AND after IS NOT NULL AND after=before", (f["path"], f.get("check"))).fetchall():
-        if after != tried_said(kind, f.get("detail")) or _size_mtime(tried_file(kind, f)) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
+        if not said_same(kind, after, tried_said(kind, f.get("detail"))) or _size_mtime(tried_file(kind, f)) != (size, mt): continue   # the check says something else now, or the file changed: offer it again
         nxt = RETIRE_NEXT.get((kind, f.get("check"))) or RETIRE_NEXT.get(kind)
         out[kind] = f"Tried on {time.strftime('%Y-%m-%d', time.localtime(ts))}, no change." + (f" Next: {nxt}" if nxt else "")
     return out
@@ -2909,7 +3251,7 @@ def run_once():
     log(f"run start (ARR_RESCAN={cfg('ARR_RESCAN',ARR_RESCAN)} DEDUPE={cfg('DEDUPE',DEDUPE)} REMEDIATE={cfg('REMEDIATE',REMEDIATE)} PAPERCLIP={cfg('PAPERCLIP',PAPERCLIP)} PLEX={setting('PLEX_CHECK')}/{setting('PLEX_REFRESH')} overrides={OVR} saved={SETTINGS})")
     PROGRESS["actions"] = []; PROGRESS["recent"] = []; PROGRESS["trial"] = None; progress("listing", "asking Sonarr/Radarr/Whisparr for every file", 0, 0); PROGRESS["started"] = datetime.datetime.now().isoformat(timespec="seconds")
     apps = arr_apps(); items, roots = collect(apps); remember_roots(conn, apps, roots)   # #97: Setup and Settings say when a skipped folder lies outside them
-    if not items: regrabs_unasked(conn, started); log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
+    if not items: regrabs_unasked(conn, started, apps); log("nothing collected - aborting run"); progress("failed", "nothing collected"); return
     if ORPHAN_SKIP or parse_skip(setting("ORPHAN_SKIP"))[1]: log(f"orphan scan skips {len(ORPHAN_SKIP)} folder(s): {', '.join(ORPHAN_SKIP)[:300]}" + "".join(f" | left out {b}" for b in parse_skip(setting("ORPHAN_SKIP"))[1]))
     probed = probe_all(conn, items)
     bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores()
@@ -2959,8 +3301,9 @@ def run_once():
         upsert(mi_["app"], -mi_["id"], code, sev, mi_["label"], mi_["path"], f"released {mi_['released']} ({mi_['days']} days ago), monitored, no file | {status}" + (f" - '{mi_['ep_title'][:50]}'" if mi_["ep_title"] and mi_["kind"] == "series" and "S" in mi_["label"].split()[-1] else "") + hint)
     if MISSING: log(f"missing: {len(MISSING)} monitored items released >= {setting('MISSING_MIN_DAYS')} days ago without a file")
     asked = stuck_pass(conn, apps, upsert)   # F16: stuck downloads + failing indexers; asked = {(app, "queue"|"health")} the app answered this run
+    unmanaged = None   # loss guard: the video files the walk below finds that no app lists (QA r7 M1: a title removed with its files kept)
     if ORPHAN_SCAN:
-        folders = {}   # series/movie folder -> (app, kind, parent_id), so an "orphan" can be re-checked live against its arr (imports that landed during this run)
+        unmanaged = []; folders = {}   # series/movie folder -> (app, kind, parent_id), so an "orphan" can be re-checked live against its arr (imports that landed during this run)
         for it in items:
             if not it.get("path"): continue
             d1_ = os.path.dirname(os.path.normpath(it["path"])); folders.setdefault(d1_, (it["app"], it["kind"], it["parent_id"]))
@@ -2978,11 +3321,15 @@ def run_once():
             return os.path.normpath(full) in fresh[(app_, pid_)]
         leftovers = []
         for code, sev, full, detail in orphan_scan(items, roots, leftovers):
+            unmanaged.append(full)
             if arr_has_now(full): log(f"orphan scan: {os.path.basename(full)[:70]} - the arr imported it while this run was going; not an orphan"); continue
             sev, detail = gap_detail(code, sev, full, detail)
             upsert("disk", int(hashlib.sha1(full.encode()).hexdigest()[:8], 16), code, sev, os.path.basename(full), full, detail)
         try: clean_leftovers(conn, leftovers)
         except Exception as e: note_error("leftover clean-up:", repr(e))
+    try:   # loss guard: Today notices, never rows; after the walk, so files still in a folder the app no longer lists are not called gone
+        full_ = set(roots) & set(apps); night_loss_pass(conn, items, full_, started, recycle_bin_pass(conn, apps, full_), apps, unmanaged)
+    except Exception as e: note_error("loss guard failed:", repr(e))
     # Plex reconciliation: files the arr has but Plex never indexed
     skip_codes = set(); plex_missing_dirs = []
     if setting("PLEX_CHECK") == "on" and plex_token():
@@ -3073,9 +3420,11 @@ def run_once():
     if SCHEDULED_RUN.get("flag"):
         SCHEDULED_RUN["flag"] = False
         try:
-            t_ = today_summary(conn, started - 26 * 3600); t_["log_line"] = log_kinds_line(log_kinds_view(conn)); dd_ = dedupearr_digest(); body_ = digest_join(digest_text(t_), dd_) + f"\n{REPORT_URL.rsplit('/', 1)[0]}/"
-            ntfy(f"Auditarr daily: {len(t_['needs'])} need you · {sum(t_['did'].values())} fixes overnight" + (f" · {dd_['reclaim_h']} to get back" if dd_ and dd_["reclaim_h"] else ""), body_,
+            told_ = _kv(conn, "night_loss_told", {}).get("ts")   # QA r7 L1: a loss goes out in one morning message, not again in the next
+            t_ = today_summary(conn, started - 26 * 3600, loss_since=float(told_) + 1 if isinstance(told_, (int, float)) else None); t_["log_line"] = log_kinds_line(log_kinds_view(conn)); dd_ = dedupearr_digest(); body_ = digest_join(digest_text(t_), dd_) + f"\n{REPORT_URL.rsplit('/', 1)[0]}/"
+            ntfy(f"Auditarr daily: {need_count(t_['needs'])} need you · {sum(t_['did'].values())} fixes overnight" + (f" · {dd_['reclaim_h']} to get back" if dd_ and dd_["reclaim_h"] else ""), body_,
                  "high" if any(x["sev"] in ("high", "critical") for x in t_["needs"]) or (dd_ and dd_["high"]) else "default")
+            conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('night_loss_told', ?)", (json.dumps({"ts": started}),)); conn.commit()
         except Exception as e: log("digest:", repr(e))
     elif notable or regrabs or regrab_outcomes or (dedupes and cfg("DEDUPE", DEDUPE) == "on"):
         notable.sort(key=lambda n: -SEV_RANK.get(n[0], 0)); lines = [f"[{s}] {c}: {l} - {d}"[:160] for s, c, l, d in notable[:12]]
@@ -3188,7 +3537,7 @@ ROW_MAKER = {**{c: "check" for c in ("AUDIO_OFFSET", "BAD_DURATION_HEADER", "COR
                                      "UND_AUDIO_NO_SUBS", "WRONG_LANGUAGE", "ZERO_SIZE", "MP4_IN_MKV", "CONTAINER_MISNAMED", "HI10P", "AV1", "DV_PROFILE5", "DV_PROFILE7")},
              **{c: "audit" for c in ("PLEX_MISSING", "FILE_GONE", "MISSING_EPISODE", "MISSING_MOVIE", "MISSING_SCENE", "ORPHAN_FILE", "DUPLICATE_VIDEO", "DOWNLOAD_STUCK", "IMPORT_STUCK", "INDEXER_DOWN")},
              **{c: "job" for c in JOB_MADE}}
-TODAY_ONLY = {"HEALTH", "JOBFAIL", "SELFTEST", "SPACE", "TRASH", "UNFOUND", "GAVEUP"}   # notices on the Today page, never rows in the finding table
+TODAY_ONLY = {"HEALTH", "JOBFAIL", "SELFTEST", "SPACE", "TRASH", "UNFOUND", "GAVEUP", "NIGHT_LOSS", "RECYCLE_BIN"}   # notices on the Today page, never rows in the finding table
 SWEEPS = {"check": {"audit", "import", "gone"}, "audit": {"audit", "gone"}}
 def sweep_may_close(sweep, code, f_path=None, cur_path=None):
     """May the blanket clean-up `sweep` ('audit' | 'import' | 'gone') close an open row of kind `code`? An unknown kind is never closed by a sweep."""
@@ -3347,7 +3696,7 @@ def _probe(url, headers=None, timeout=8):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read(); ct = r.headers.get("Content-Type") or ""
         return json.loads(raw) if "json" in ct or raw[:1] in b"{[" else raw.decode("utf-8", "replace")
-SERVICE_NAMES = {"sonarr": "Sonarr", "radarr": "Radarr", "whisparr": "Whisparr", "sportarr": "Sportarr", "bazarr": "Bazarr", "plex": "Plex", "prowlarr": "Prowlarr"}
+SERVICE_NAMES = {"sonarr": "Sonarr", "radarr": "Radarr", "whisparr": "Whisparr", "sportarr": "Sportarr", "bazarr": "Bazarr", "plex": "Plex", "prowlarr": "Prowlarr", "whisper": "Whisper"}
 KEY_PLACE = {"plex": "Plex Web → open any item → ⋯ → Get info → View XML; the X-Plex-Token is at the end of that page's address.", "bazarr": "Bazarr → Settings → General → Security → API Key."}
 def plain_error(kind, e):
     """U15: turn an exception from talking to a service into (what happened, what to do), in plain words."""
@@ -3430,6 +3779,7 @@ class NotThatApp(Exception):
     """QA r4 L2: the address answered, but what came back is not what this app sends."""
 def test_connection(kind, url, key):
     """One real request to a service with the given address and key. Returns what a person needs to know: reachable?, version, root folders and whether this container can see them, and on failure what happened and what to do."""
+    if kind == "whisper": return test_whisper(url)   # #150: one or more addresses, no key; an empty box tests the address in use
     url = (url or "").rstrip("/"); out = {"kind": kind, "ok": False}
     if url and kind in SERVICE_NAMES and url.split(":", 1)[0].lower() not in ("http", "https"):   # QA r4 L2: a web address only, never a file on this machine
         out["error"] = "That is not a web address."; out["fix"] = f"Type the address you open {SERVICE_NAMES[kind]} at in your browser. It starts with http:// or https://."; return out
@@ -3478,7 +3828,7 @@ def ui_setup(conn):
     runs = conn.execute("SELECT count(*) FROM run WHERE finished IS NOT NULL").fetchone()[0]
     required_ok = all(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr")) and any(x["ok"] for x in services if x["kind"] in ("sonarr", "radarr"))
     roots = [r for x in services for r in x.get("roots", [])]
-    return dict(services=services, first_run_done=runs > 0, runs=runs, trial=trial_last(conn), complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok, orphan_skip=orphan_skip_info(conn),
+    return dict(services=services, first_run_done=runs > 0, runs=runs, trial=trial_last(conn), complete=required_ok and all(r["visible"] for r in roots) if roots else required_ok, orphan_skip=orphan_skip_info(conn), whisper=whisper_info(),
                 media_visible=all(r["visible"] for r in roots) if roots else None, roots=roots, data_dir="/data", hint="Mount the folder that holds your media at the same path the arrs use (e.g. -v /mnt/user/media:/data/media), or the audit cannot open the files.")
 def hook_token(conn):
     r = conn.execute("SELECT v FROM kv WHERE k='webhook_token'").fetchone()
@@ -3660,6 +4010,17 @@ def watch_priority_pass(conn, targets=None, now=None, max_searches=10, max_whisp
     if hits: refresh_reports(conn)
     if searches or whispers: log(f"watch priority: {len(hits)} title(s) being watched or next up without subtitles - {searches} Bazarr search(es), {whispers} AI-subtitle job(s) queued first")
     return (searches, whispers)
+def import_title(app, base, key, msg_id):
+    """#147: the title an import message is about, as collect() lists it -> (title id or None, Sportarr event id or None).
+    Sonarr, Radarr and Whisparr name the series or movie. Sportarr's message names the event: it fills "series" with the event's id and title
+    (series.id = the event id, which its API serves as an episode), so its league, the series collect() lists, is asked from that episode."""
+    if app != "sportarr": return msg_id, None
+    try: ev = api(base, key, f"episode/{msg_id}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404: return None, msg_id   # the event is gone from Sportarr since the message: nothing to list
+        raise
+    league = ev.get("seriesId") if isinstance(ev, dict) else None
+    return (league if isinstance(league, int) and not isinstance(league, bool) else None), msg_id
 def audit_one(app, parent_id, path, reason, job=None):
     """The import hook: list that one title, probe its new file(s), run the checks, store findings, push if something is seriously wrong.
     path: one file, a list of files of that title (#140: a season pack is one check), or None for every file of the title.
@@ -3670,11 +4031,16 @@ def audit_one(app, parent_id, path, reason, job=None):
     try:
         apps = arr_apps()
         if app not in apps: return
-        items, _ = collect({app: apps[app]}, only={(app, int(parent_id))})
-        if not items: log(f"import hook: nothing listed for {app} {parent_id}"); return
+        title_id, event_id = import_title(app, apps[app][0], apps[app][1], int(parent_id))
+        items, _ = collect({app: apps[app]}, only={(app, title_id)}) if title_id is not None else ([], {})
+        if event_id is not None: items = [it for it in items if event_id in (it.get("ep_ids") or [])]   # #147: that event's files (pt1, pt2, ...), never the whole league
+        if not items:
+            why = "" if event_id is None else " - Sportarr no longer has that event" if title_id is None else " - Sportarr lists no file for that event yet"
+            log(f"import hook: nothing listed for {app} {parent_id}{why}; the nightly run covers it"); return
         prev = dict(PROGRESS); probe_all(conn, items)
         for k_, v_ in prev.items(): PROGRESS[k_] = v_
         bz_eps, bz_movs = bazarr_wanted(); rules = load_ignores(); load_hardsub(conn); profile = series_language_profile(items); rt_profile = season_runtime_profile(items); started = time.time(); out = []
+        said_ = set()   # QA r7 L9: (file id, check) - the parts of one Sportarr event (pt1, pt2) share one row title, so findings are matched to a file by its id
         named = [it for it in items if paths and os.path.normpath(it.get("path") or "") in paths]   # the files the messages named, as the arr lists them now
         targets = named or items
         for it in targets:
@@ -3682,10 +4048,10 @@ def audit_one(app, parent_id, path, reason, job=None):
                 fidh = hashlib.sha1(f"{app}|{it['fid']}|{code}".encode()).hexdigest()[:16]
                 if ignored(rules, code, it["label"], fidh): continue
                 upsert_finding(conn, fidh, app, it["fid"], code, sev, it["label"], it["path"], detail, started)
-                out.append((sev, code, it["label"], detail))
+                out.append((sev, code, it["label"], detail)); said_.add((it["fid"], code))
         flush_hardsub(conn)
         for it in targets:   # an import re-check also clears this file's earlier findings that are gone now (a replaced or re-tagged file), instead of leaving them until the night
-            still = {c for _, c, l, _ in out if l == it["label"]}
+            still = {c for f_, c in said_ if f_ == it["fid"]}
             for old_id, old_code, old_path in conn.execute("SELECT id, check_code, path FROM finding WHERE resolved_at IS NULL AND app=? AND fid=?", (app, it["fid"])).fetchall():
                 if old_code not in still and sweep_may_close("import", old_code, old_path, it.get("path")): resolve_finding(conn, old_id, "cleared by the import re-check")
         conn.commit(); label = targets[0]["label"] if targets else str(parent_id)
@@ -3697,14 +4063,18 @@ def audit_one(app, parent_id, path, reason, job=None):
         log(f"import hook: {label} -> {len(out)} finding(s), {len(bad)} serious")
         mins = int(setting("AUTO_WHISPER_IMPORT_MINUTES") or 0)   # F14: give Bazarr a short head start, then make AI subtitles the same day
         if mins > 0 and gate(setting("AUTO_WHISPER"), "AUTO_WHISPER") == "on" and any(c in ("NO_SUBS", "UND_AUDIO_NO_SUBS") for _, c, _, _ in out):
-            bare = {l for _, c, l, _ in out if c in ("NO_SUBS", "UND_AUDIO_NO_SUBS")}
+            bare = {f_ for f_, c in said_ if c in ("NO_SUBS", "UND_AUDIO_NO_SUBS")}   # QA r7 L9: by file, not by row title
             # #140: each file of a pack that has no subtitles, not only the first one listed. Only files a message named: when none of them is listed
             # (the arr still renaming) the check falls back to every file of the title, and a follow-up for each would queue AI subtitles for the whole show.
-            later = [it for it in (named if paths else targets[:1]) if it["label"] in bare] if job is not None else targets[:1]
+            # QA r5 L4: a message that named no file makes the check one of the whole title (paths None). The first file listed is not the imported one,
+            # so it gets no follow-up; the files the title's other messages named still do.
+            asked = paths or {os.path.normpath(p_) for p_ in (job or {}).get("paths") or [] if p_}
+            later = [it for it in items if os.path.normpath(it.get("path") or "") in asked and it["fid"] in bare] if job is not None else targets[:1]
             for it0 in later:
                 t_ = threading.Timer(mins * 60, whisper_followup, (app, it0["fid"], it0["path"], it0["label"], mins, time.time())); t_.daemon = True; t_.start()
             if later: log(f"import hook: {label} has no subtitles - AI subtitles in {mins} min unless Bazarr finds some")
-            else: log(f"import hook: {label} - the imported file is not listed yet, so no AI subtitles are queued from here; the nightly run covers it")
+            elif paths: log(f"import hook: {label} - the imported file is not listed yet, so no AI subtitles are queued from here; the nightly run covers it")
+            else: log(f"import hook: {label} - an import message did not say which file it brought, so no AI subtitles are queued from here for the files without subtitles; the nightly run covers them")
         if job is not None: job["label"] = label; _job_save(job)   # the jobs table then names what was checked and finds its outcome
     except Exception as e: note_error("import hook failed:", repr(e)); return "failed"
     finally: conn.close()
@@ -4161,12 +4531,13 @@ def _ui_act(conn, body, actor):
     if action == "langdetect":
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
         if path.lower().endswith(".mkv") and shared_with_download(path): return 409, {"error": SHARED_REFUSAL}   # the label it ends with is an in-place edit: say so before Whisper listens
-        if not SUBGEN_URLS: return 400, {"error": "no Whisper endpoint configured (SUBGEN_URLS)"}
+        if not whisper_setup()[0]: return 400, {"error": SAY_WHISPER_PRESS}   # #150: in words, before anything is queued
         enqueue(dict(type="langdetect", finding=fid, app=f["app"], fid=f["fid"], path=path, label=f["label"], actor=actor, prio=3))
         return 200, {"ok": True, "queued": True, "note": "listening to a short sample (about 20 seconds on the GPU); the audio is labelled with the language heard, and the row clears if it is English"}
     if action == "subsync":
         if f["app"] not in ARR_KINDS: return 400, {"error": "subtitle timing checks work on arr-managed files"}
         if not path or not os.path.exists(path): return 404, {"error": "file not on disk"}
+        if not whisper_setup()[0]: return 400, {"error": SAY_WHISPER_PRESS}   # #150
         enqueue(dict(type="subsync", fid=f["fid"], app=f["app"], path=path, label=f["label"], actor=actor, prio=3))
         return 200, {"ok": True, "queued": True, "note": "checking subtitle timing: three short samples through Whisper, about a minute; the result appears on the row and in Actions"}
     if action == "subsync_fix": return subsync_fix(conn, f, apps, actor, body)
@@ -4248,7 +4619,7 @@ def quiet_reason(now=None):
 def job_waits(job, now=None):
     """Background heavy work waits in quiet hours or while Plex streams; a press on the page, a retry and subtitles for what someone is watching never wait."""
     if job.get("type") not in HEAVY_JOBS or job.get("pressed") or int(job.get("prio", 5)) <= 2: return ""
-    return quiet_reason(now)
+    return quiet_reason(now) or (SAY_WHISPER_WAIT if job.get("type") in ("subsync", "langdetect") and whisper_down() else "")   # QA r7 M4: run when Whisper is back
 HELD = {}   # job id -> why it is waiting (shown on the Actions tab)
 def _lane(job): return {"verify": VERIFY_Q, "whisper": WHISPER_Q, "subsync": VERIFY_Q, "langdetect": VERIFY_Q, "followup": FOLLOW_Q, "import-check": IMPORT_Q}.get(job.get("type"), SUB_Q)   # follow-ups wait on their own lane, so their pauses hold nothing else up   # three lanes: Bazarr searches never wait behind Whisper
 import itertools; _SEQ = itertools.count()
@@ -4338,16 +4709,169 @@ def job_original_lang(job):
         else: return None
         return canon(LANG_NAME.get((x.get("originalLanguage") or {}).get("name"), "")) or None
     except Exception as e: log("original language:", repr(e)); return None
+# ---------- #150: where Whisper is, or that it is not set up ----------
+# An outside install got "no Whisper endpoint answered (URLError(gaierror ...))" on every spoken-language and timing check, a traceback in Recent
+# errors, and Settings had no place for the address: the built-in addresses are container names that only resolve on one server. The order now:
+# Settings → Whisper address (WHISPER_URLS, also on the container) > SUBGEN_URLS on the container > the usual container names, when they resolve
+# here (an install that relies on them keeps working with nothing set) > Bazarr's own Whisper provider. None of these: Whisper is not set up,
+# a quiet state the job, the row, Setup, Settings and About say in words - never an error, never a traceback.
+# QA r7 M4: Docker's name service only knows running containers, so the usual names stop resolving while Whisper is stopped for a backup or an
+# update. Addresses that were found here once are kept in Auditarr's own database: when they cannot be found later, Whisper "did not answer"
+# (down for now: the night's checks wait in line and run when it is back, nothing is marked checked), never "not set up". Only an install that
+# never had a working address is "not set up". After WHISPER_FORGET_DAYS without finding them, they are forgotten.
+SAY_WHISPER_OFF = "Whisper is not set up, so nothing was listened to. Add its address in Settings, or turn on Whisper in Bazarr's providers."
+SAY_WHISPER_PRESS = "Whisper is not set up, so Auditarr cannot listen to this file. Add its address in Settings, or turn on Whisper in Bazarr's providers."
+SAY_WHISPER_NOT_SET_UP = "Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers."
+SAY_WHISPER_IN_USE = "Auditarr uses Whisper at {urls}, {source}."
+SAY_WHISPER_FROM = {"settings": "saved in Settings", "container": "set on the container", "names": "found on this Docker network under the usual container names", "bazarr": "taken from Bazarr's Whisper provider",
+                    "earlier": "found here before"}
+SAY_WHISPER_NO_ANSWER = "Whisper did not answer: {why}"
+SAY_WHISPER_LATER = "The check runs again later. If this keeps happening, check the Whisper address in Settings and press Test."
+SAY_WHISPER_PRESS_AGAIN = "Press the check again once Whisper answers. If this keeps happening, check the Whisper address in Settings and press Test."   # QA r8 N7: nothing asks again by itself
+SAY_WHISPER_CHECK = "Check its address in Settings and press Test."
+SAY_WHISPER_DOWN_NOW = "Whisper did not answer at {urls} just now. It worked here before, so the checks that need it wait and run when it is back."
+SAY_WHISPER_WAIT = "Whisper cannot be reached right now"
+SAY_VERIFY_NO_WHISPER = "Not checked: the file has no subtitles to read and Whisper is not set up to listen. Add its address in Settings, then press 'Check the episode'."
+SAY_VERIFY_WHISPER_DOWN = "Not checked: Whisper did not answer when the check listened. The night tries again later, or press 'Check the episode'."
+SAY_WHISPER_HOW = "Type the address of your Whisper service, for example http://192.168.1.10:9000. Several go on one line with commas; the first that answers is used."
+class WhisperOff(RuntimeError):
+    """#150: no Whisper address at all. str() is the plain sentence."""
+    def __init__(self): super().__init__(SAY_WHISPER_OFF)
+class WhisperDown(RuntimeError):
+    """#150: every Whisper address was tried and none gave an answer. str() is the plain sentence; the last error is kept on .last (and as the cause)."""
+    def __init__(self, last): self.last = last; super().__init__(SAY_WHISPER_NO_ANSWER.format(why=whisper_why(last)))
+def whisper_why(e):
+    """What went wrong at a Whisper address, as the first half of a sentence (plain_error's words for a network error)."""
+    if isinstance(e, (ConnectionError, TimeoutError, socket.gaierror)) and not isinstance(e, urllib.error.URLError): e = urllib.error.URLError(e)   # the same words as through urlopen
+    if isinstance(e, (urllib.error.URLError, http.client.HTTPException)): return plain_error("whisper", e)[0]
+    if isinstance(e, ValueError): return "it answered something Auditarr cannot read."
+    return "it stopped with an unexpected error."
+WHISPER_TROUBLE = (WhisperOff, WhisperDown, urllib.error.URLError, ConnectionError, TimeoutError)   # QA r7 L7: Whisper's trouble only; a missing ffmpeg is not one
+def trouble_words(e, night=True):
+    """#150: Whisper not set up, or not answering (an outage, a wrong address, or busy past the time limit), in words for a job's result: never the Python error.
+    night: the night queued the check, so it picks the file again; anything else (a press, a re-check after a fix) is never asked again by itself (QA r8 N7)."""
+    if isinstance(e, WhisperOff): return str(e)
+    return f"{e if isinstance(e, WhisperDown) else SAY_WHISPER_NO_ANSWER.format(why=whisper_why(e))} {SAY_WHISPER_LATER if night else SAY_WHISPER_PRESS_AGAIN}"
+_RESOLVES = {}; _BZ_WHISPER = {}   # #150: host -> (when, resolves?); (Bazarr address, key) -> (when, Whisper address or "", seconds it is kept)
+def resolves(url, fresh=False):
+    """Does the host in `url` have an address here? A Docker container name only has one on its own network. Kept 10 minutes, 1 when it did not."""
+    try: host = urllib.parse.urlsplit(str(url or "")).hostname or ""
+    except ValueError: return False
+    if not host: return False
+    now = time.time(); hit = _RESOLVES.get(host)
+    if hit and not fresh and now - hit[0] < (600 if hit[1] else 60): return hit[1]
+    try: socket.getaddrinfo(host, None); ok = True
+    except (OSError, UnicodeError, ValueError): ok = False
+    _RESOLVES[host] = (now, ok); return ok
+def bazarr_side(ep, base):
+    """Bazarr's Whisper address as Auditarr reaches it: 'localhost' in Bazarr's settings is the machine Bazarr runs on, so Bazarr's own host takes its place."""
+    sp = urllib.parse.urlsplit(ep); bh = urllib.parse.urlsplit(base).hostname or ""
+    if (sp.hostname or "").lower() not in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or not bh or bh.lower() in ("localhost", "127.0.0.1", "::1"): return ep
+    return urllib.parse.urlunsplit((sp.scheme, (f"[{bh}]" if ":" in bh else bh) + (f":{sp.port}" if sp.port else ""), sp.path, "", "")).rstrip("/")
+def bazarr_whisper(fresh=False):
+    """The Whisper address in Bazarr's own settings (Settings → Providers → Whisper), when Bazarr is connected and that provider is on; else "".
+    Asked at most every 10 minutes (5 when Bazarr did not answer), so a page load never waits on it twice."""
+    base, key = bazarr_conf()
+    if not base or not key: return ""
+    now = time.time(); hit = _BZ_WHISPER.get((base, key))
+    if hit and not fresh and now - hit[0] < hit[2]: return hit[1]
+    url, keep = "", 600
+    try:
+        s = bazarr_call("system/settings", timeout=5); s = s.get("data") if isinstance(s, dict) and isinstance(s.get("data"), dict) else s
+        s = s if isinstance(s, dict) else {}; gen = s.get("general") if isinstance(s.get("general"), dict) else {}; wai = s.get("whisperai") if isinstance(s.get("whisperai"), dict) else {}
+        provs = gen.get("enabled_providers") if isinstance(gen.get("enabled_providers"), list) else []; ep = str(wai.get("endpoint") or "").strip().rstrip("/")
+        if "whisperai" in provs and web_address(ep): url = bazarr_side(ep, base)
+    except Exception as e: keep = 300; log("Bazarr's Whisper address: Bazarr did not answer -", plain_error("bazarr", e)[0])
+    _BZ_WHISPER[(base, key)] = (now, url, keep); return url
+WHISPER_FORGET_DAYS = 30
+_WS_MEM = {"loaded": False, "urls": [], "source": "", "ts": 0.0, "saver": None}   # QA r7 M4: kv 'whisper_seen', read once per process
+def whisper_seen():
+    """The Whisper addresses last found by themselves (the usual names, Bazarr's provider), and when: {urls, source, ts}. From Auditarr's own database."""
+    if not _WS_MEM["loaded"]:
+        try:
+            c_ = sqlite3.connect(DB_PATH, timeout=5)   # a plain read: no schema work, never waits on a writer (WAL)
+            try: r = c_.execute("SELECT v FROM kv WHERE k='whisper_seen'").fetchone()
+            finally: c_.close()
+            m = json.loads(r[0]) if r else {}; m = m if isinstance(m, dict) else {}
+            _WS_MEM.update(urls=[u for u in m.get("urls") or [] if isinstance(u, str) and web_address(u)], source=str(m.get("source") or ""), ts=float(m.get("ts") or 0))
+        except Exception as e: log("Whisper addresses found before:", repr(e))
+        _WS_MEM["loaded"] = True
+    return _WS_MEM
+def whisper_found(urls, source):
+    """Addresses found by themselves just now: kept (at most one write an hour while nothing changes). The usual names are kept together, in their order."""
+    m = whisper_seen(); now = time.time()
+    if source == "names" and m["source"] == "names": urls = [u for u in SUBGEN_DEFAULT if u in urls or u in m["urls"]]
+    if urls == m["urls"] and source == m["source"] and now - m["ts"] < 3600: return
+    m.update(urls=list(urls), source=source, ts=now)
+    def save_(v):   # in the background: a caller inside the night's open write never waits on its own lock
+        try:
+            c_ = db()
+            try: c_.execute("INSERT OR REPLACE INTO kv VALUES('whisper_seen', ?)", (v,)); c_.commit()
+            finally: c_.close()
+        except Exception as e: log("Whisper addresses found before:", repr(e))
+    m["saver"] = threading.Thread(target=save_, args=(json.dumps(dict(urls=urls, source=source, ts=now)),), daemon=True); m["saver"].start()
+def whisper_setup(fresh=False):
+    """#150: the Whisper addresses the speech checks use, and where they come from -> (urls, 'settings' | 'container' | 'names' | 'bazarr' | 'earlier'), or ([], "")."""
+    typed = split_urls(setting("WHISPER_URLS"))
+    if typed: return typed, ("settings" if SETTINGS.get("WHISPER_URLS") else "container")
+    if SUBGEN_URLS and SUBGEN_URLS != SUBGEN_DEFAULT: return list(SUBGEN_URLS), "container"   # set on the container (or by a test): used as given, like before
+    named = [u for u in SUBGEN_DEFAULT if resolves(u, fresh)]   # the usual names: only the ones this network knows
+    if named: whisper_found(named, "names"); return named, "names"
+    bz = bazarr_whisper(fresh)
+    if bz: whisper_found([bz], "bazarr"); return [bz], "bazarr"
+    m = whisper_seen()   # QA r7 M4: found here before (a stopped container drops out of Docker's names): Whisper is down for now, not "not set up"
+    if m["urls"] and time.time() - m["ts"] < WHISPER_FORGET_DAYS * 86400: return list(m["urls"]), "earlier"
+    return [], ""
+def whisper_down():
+    """QA r7 M4: True while the addresses found here before cannot be found now (a Whisper container stopped for a backup or an update)."""
+    urls, src = whisper_setup()
+    return src == "earlier" and not any(resolves(u) for u in urls)
+def whisper_urls():
+    """The addresses to try, first one first. Raises WhisperOff when there is none."""
+    urls = whisper_setup()[0]
+    if not urls: raise WhisperOff()
+    return urls
+def whisper_info(fresh=False):
+    """What Setup, Settings and About say about Whisper: set up or not, the addresses in use, where they come from, and one sentence."""
+    urls, src = whisper_setup(fresh); down = src == "earlier" and not any(resolves(u, fresh) for u in urls)
+    return dict(set_up=bool(urls), down=down, urls=urls, source=src, said_from=SAY_WHISPER_FROM.get(src, ""),
+                say=SAY_WHISPER_DOWN_NOW.format(urls=", ".join(urls)) if down else SAY_WHISPER_IN_USE.format(urls=", ".join(urls), source=SAY_WHISPER_FROM[src]) if urls else SAY_WHISPER_NOT_SET_UP)
+def whisper_probe(url):
+    """One look at a Whisper address -> its name and version. Raises like _probe; NotThatApp when what answers is not a Whisper service."""
+    try: spec = _probe(f"{url}/openapi.json", timeout=8)   # whisper-asr-webservice and subgen both describe themselves here
+    except urllib.error.HTTPError as e:
+        if e.code != 404: raise
+        spec = None
+    if isinstance(spec, dict) and any(str(p).rstrip("/").endswith("/asr") for p in (spec.get("paths") or {})):
+        info = spec.get("info") if isinstance(spec.get("info"), dict) else {}; return " ".join(str(x) for x in (info.get("title") or "Whisper", info.get("version") or "") if x)[:60]
+    if spec is None:
+        st = _probe(f"{url}/status", timeout=8)   # subgen's own status page
+        if isinstance(st, dict) and st.get("version"): return str(st["version"])[:60]
+    raise NotThatApp()
+def test_whisper(typed):
+    """Test for the Whisper address box: each address typed (or, with the box empty, each one in use) gets one look. ok = at least one answers."""
+    typed = str(typed or "").strip(); urls, src = (split_urls(typed), "") if typed else whisper_setup(fresh=True)
+    out = {"kind": "whisper", "ok": False, "endpoints": [], "urls": urls, "said_from": SAY_WHISPER_FROM.get(src, "")}
+    if not urls: out.update(error="Whisper is not set up.", fix=SAY_WHISPER_HOW, unset=True); return out
+    bad = [u for u in urls if not web_address(u)]
+    if bad: out.update(error="That is not a web address.", fix=f"{bad[0][:80]}: {SAY_WHISPER_HOW}"); return out
+    for u in urls:
+        try: out["endpoints"].append(dict(url=u, ok=True, name=whisper_probe(u)))
+        except Exception as e: err, fix = plain_error("whisper", e); out["endpoints"].append(dict(url=u, ok=False, error=err, fix=fix))
+    good = [x for x in out["endpoints"] if x["ok"]]; down = [x for x in out["endpoints"] if not x["ok"]]
+    if good: out.update(ok=True, name=good[0]["name"], note=" ".join(f"{x['url']}: {x['error']}" for x in down))
+    else: out.update(error=down[0]["error"], fix=down[0]["fix"] + (f" ({len(down)} addresses tried.)" if len(down) > 1 else ""))
+    return out
 def _asr_post(audio, query, timeout=900):
     """POST raw 16 kHz mono s16le audio to the Whisper endpoint (the same call Bazarr makes) -> the answer text."""
     import uuid; bnd = uuid.uuid4().hex; last = None
     body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.pcm\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode() + audio + f"\r\n--{bnd}--\r\n".encode()
-    for base_url in SUBGEN_URLS:
+    for base_url in whisper_urls():
         try:
             req = urllib.request.Request(f"{base_url.rstrip('/')}/asr?{query}", data=body, method="POST", headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
             with urllib.request.urlopen(req, timeout=timeout) as r: return r.read().decode("utf-8", "replace")
         except Exception as e: last = e; log("own whisper:", base_url, repr(e))
-    raise last or RuntimeError("no whisper endpoint")
+    raise WhisperDown(last) from last
 PIECE_S = 600   # #53: AI subtitles in 10-minute pieces - Whisper's timestamps slide over a long file (seen 2026-11-13: +5.5 s early in an episode, +0.5 s late)
 def srt_cues(txt):
     """[(start, end, text)] from SRT text."""
@@ -4551,6 +5075,7 @@ def _whisper_job(job):
                             try: kept = keep_real_over_ai(c_, path, ai_name, real, caught); c_.commit()
                             finally: c_.close()
                             result = kept or f"whisper subtitle landed after {(time.time()-t0)/60:.1f} min, but subtitles that arrived meanwhile could not be kept ({', '.join(sorted(real))[:80]})"
+    except (WhisperOff, WhisperDown) as e: result = f"FAILED {e}" + ("" if isinstance(e, WhisperOff) else f" {SAY_WHISPER_CHECK}")   # #150: Auditarr's own Whisper (the 'in pieces' path) could not be reached: in words, no traceback
     except Exception as e: result = err_result(e)
     conn = db()
     try:
@@ -4663,6 +5188,27 @@ def enqueue(job):
     try: cur = conn.execute("INSERT INTO jobs(ts, job, status) VALUES(?,?,'queued')", (time.time(), json.dumps(job))); conn.commit(); job["_id"] = cur.lastrowid
     finally: conn.close()
     _put(job)
+def jobs_waiting(conn, type_):
+    """QA r8 M1: the jobs of one kind that are queued or running now (Auditarr's jobs table) -> [job dict]."""
+    return [j for j in (_jload(raw) for (raw,) in conn.execute("SELECT job FROM jobs WHERE status IN ('queued','running') AND job LIKE ?", (f'%"type": "{type_}"%',))) if j.get("type") == type_]
+def check_key(job):
+    """QA r8 M1: what a timing or spoken-language check is about: one file (subsync), one row (langdetect)."""
+    return (job.get("type"), job.get("app"), job.get("fid")) if job.get("type") == "subsync" else (job.get("type"), job.get("finding"))
+def drop_twin_checks(conn):
+    """QA r8 M1: while a Whisper that was down held them, every night queued the same timing and spoken-language checks again. Of the queued
+    checks for one file (or one row), the most urgent stays (lowest priority number, then the oldest); the night's own copies of it go, never a
+    press or a re-check. Run at every start, so a pile-up from before this fix is gone after the update. -> how many went"""
+    rows = conn.execute("SELECT id, job FROM jobs WHERE status='queued' AND (job LIKE ? OR job LIKE ?) ORDER BY id", ('%"type": "subsync"%', '%"type": "langdetect"%')).fetchall()
+    groups = {}
+    for jid, raw in rows:
+        j = _jload(raw)
+        if j.get("type") not in ("subsync", "langdetect"): continue
+        try: pr = int(j.get("prio", 5))
+        except (TypeError, ValueError): pr = 5
+        groups.setdefault(check_key(j), []).append((pr, jid, j))
+    drop = [jid for g in groups.values() for _, jid, j in sorted(g)[1:] if j.get("actor") == "nightly"]
+    for i in range(0, len(drop), 400): conn.execute(f"DELETE FROM jobs WHERE status='queued' AND id IN ({','.join('?' * len(drop[i:i + 400]))})", drop[i:i + 400])
+    return len(drop)
 def requeue_jobs():
     if E("JOBS", "on") == "off": log("JOBS=off: queued subtitle/verify jobs are left for production (staging never talks to Bazarr/Whisper)"); return
     conn = db()
@@ -4675,6 +5221,8 @@ def requeue_jobs():
             conn.execute("UPDATE jobs SET job=?, status=?, done_at=? WHERE id=?", (json.dumps(j), "failed" if gave_up else "running", time.time() if gave_up else None, jid))
             if gave_up: log(f"import hook: the check of {j.get('label')} was running at {j['restarts']} restarts - left to the nightly run")
         conn.execute("UPDATE jobs SET status='queued', started_at=NULL WHERE status='running'"); conn.commit()
+        twins = drop_twin_checks(conn); conn.commit()   # QA r8 M1
+        if twins: log(f"{twins} timing or spoken-language check(s) the night had queued again for the same file dropped - one of each still waits")
         rows = conn.execute("SELECT id, job FROM jobs WHERE status='queued' ORDER BY id").fetchall()
     finally: conn.close()
     n = 0
@@ -4774,16 +5322,16 @@ def _dialogue_sample(path, start, dur, sub_stream=None, sidecar=None, lang2="en"
             if m and start <= int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) <= start + dur: out.append(" ".join(b.split("\n")[2:]))
         txt = re.sub(r"<[^>]*>", " ", " ".join(out))
         if len(txt) > 80: return txt, "sidecar"
-    wav = os.path.join(CONFIG_DIR, f"verify-{os.getpid()}-{int(start)}.wav")
+    urls = whisper_urls(); wav = os.path.join(CONFIG_DIR, f"verify-{os.getpid()}-{int(start)}.wav")   # #150: no Whisper, no audio cut
     try:
         run_capped(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], 300)
         import uuid; bnd = uuid.uuid4().hex; body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(wav, "rb").read() + f"\r\n--{bnd}--\r\n".encode()
         q = f"task={'translate' if translate else 'transcribe'}&output=txt&encode=false" + (f"&language={lang2}" if lang2 else "")
         last = None
-        for base_url in SUBGEN_URLS:   # #98: 900 s for the whole answer, never past the check's budget; TooSlow (budget spent) skips the other engines
+        for base_url in urls:   # #98: 900 s for the whole answer, never past the check's budget; TooSlow (budget spent) skips the other engines
             try: return post_within(f"{base_url.rstrip('/')}/asr?{q}", body, {"Content-Type": f"multipart/form-data; boundary={bnd}"}, 900), "whisper"
             except Exception as e: last = e; log("verify whisper:", base_url, repr(e))
-        raise last or RuntimeError("no whisper endpoint")
+        raise WhisperDown(last) from last
     finally:
         try: os.remove(wav)
         except OSError: pass
@@ -4804,6 +5352,14 @@ def _file_sub_text(path):
     stem = os.path.splitext(path)[0]; sc = next((c for c in (stem + ".en.srt", stem + ".eng.srt", stem + ".srt") if os.path.exists(c)), None)
     if sc: return re.sub(r"<[^>]*>", " ", " ".join(" ".join(b.split("\n")[2:]) for b in open(sc, errors="replace").read().split("\n\n") if "-->" in b))
     return ""
+def sample_failed(frac, e, wt):
+    """One details line for a content-check sample that failed. Whisper not set up or not answering is said in words and remembered in `wt` (#150)."""
+    if isinstance(e, (WhisperOff, WhisperDown)): wt.append(e); return f"{int(frac*100)}%: sample failed: {e}"
+    return f"{int(frac*100)}%: sample failed {e!r}"
+def no_dialogue(wt, samples=3):
+    """The conclusion when no sample gave usable dialogue. Every sample stopped at Whisper (#150): no verdict is kept, and the night checks again once Whisper is there (fix_wait)."""
+    if len(wt) < samples: return "inconclusive - no usable dialogue"
+    return "inconclusive - Whisper is not set up" if all(isinstance(e, WhisperOff) for e in wt) else "inconclusive - Whisper did not answer"
 def verify_movie(app, fid, path, parent_id, apps):
     """S1: a movie's dialogue against its own synopsis and two dozen decoy synopses from the same library. No neighbours to cross-check, so the verdicts are 'matches', 'mislabeled' or 'inconclusive'."""
     base, key, _ = apps[app]
@@ -4828,18 +5384,18 @@ def verify_movie(app, fid, path, parent_id, apps):
     a_pick = next((st for st in a if canon((st.get("tags") or {}).get("language", "und") or "und") == "eng" and not re.search(r"descri|commentary", (st.get("tags") or {}).get("title") or "", re.I)), a[0] if a else None)
     alang = canon((a_pick.get("tags") or {}).get("language", "und") or "und") if a_pick else "und"; audio_stream = a_pick["index"] if a_pick else None
     lang2 = TWO_LETTER.get(alang) if alang not in ("und", "") else None; translate = alang not in ("eng", "und", "")
-    lines = []; picks = []
+    lines = []; picks = []; wt = []   # wt (#150): samples that stopped at Whisper
     for frac in (0.15, 0.5, 0.85):
         start = max(0, dur * frac - 45)
         try: txt, how = _dialogue_sample(path, start, 90, sub_stream, sidecar, lang2, translate, audio_stream)
-        except Exception as e: lines.append(f"{int(frac*100)}%: sample failed {e!r}"); continue
+        except Exception as e: lines.append(sample_failed(frac, e, wt)); continue
         if how == "whisper": how = f"whisper on {alang} audio" + (" translated" if translate else "")
         st_, sn = set(_toks(txt)), _names(txt)
         if len(st_) < 15: lines.append(f"{int(frac*100)}%: too little dialogue ({how})"); continue
         scored = sorted([(score(st_, sn, d), mid) for mid, d in docs.items()], key=lambda x: -x[0]); best, second = scored[0], (scored[1] if len(scored) > 1 else (0, None))
         bm = next(m for m in cands if m["id"] == best[1]); conf = best[0] / (second[0] or 0.01); picks.append((bm["id"], conf))
         lines.append(f"{int(frac*100)}% ({how}): best '{bm.get('title','')[:30]}' score {best[0]:.2f}, next {second[0]:.2f}")
-    if not picks: return "inconclusive - no usable dialogue", " | ".join(lines)
+    if not picks: return no_dialogue(wt), " | ".join(lines)
     strong = [p_ for p_ in picks if p_[1] >= 2.0]; own = me["id"]
     if strong and all(p_[0] == own for p_ in strong): return f"CONTENT MATCHES {me.get('title')} (clear at {len(strong)}/3 points)", " | ".join(lines)
     wrong = [p_ for p_ in strong if p_[0] != own]
@@ -4902,11 +5458,11 @@ def verify_content(app, fid, path, parent_id, ep_ids, apps):
         boiler = {sh_ for sh_, c_ in df_.items() if c_ >= 2}; ref = {eid: r_ - boiler for eid, r_ in ref.items()}
     else: boiler = set()
     xhits = []   # (frac, label, overlap)
-    lines = []; picks = []
+    lines = []; picks = []; wt = []   # wt (#150): samples that stopped at Whisper
     for frac in (0.15, 0.5, 0.85):
         start = max(0, dur * frac - 45)
         try: txt, how = _dialogue_sample(path, start, 90, sub_stream, sidecar, lang2, translate, audio_stream)
-        except Exception as e: lines.append(f"{int(frac*100)}%: sample failed {e!r}"); continue
+        except Exception as e: lines.append(sample_failed(frac, e, wt)); continue
         if how == "whisper": how = f"whisper on {alang} audio" + (" translated" if translate else "")
         if ref:
             ssh_ = _shingles(txt) - boiler
@@ -4927,7 +5483,7 @@ def verify_content(app, fid, path, parent_id, ep_ids, apps):
         xl = [h[1] for h in xhits]
         if len(set(xl)) >= 2: return f"MULTI-EPISODE FILE: the dialogue is word-for-word the content of the files labelled {', '.join(dict.fromkeys(xl))} (arr says {', '.join(sorted(mapped_labs))})", " | ".join(lines) + f" | compared against {len(ref)} neighbouring files' subtitles"
         if len(xhits) >= 2 or xhits[0][2] >= 0.5: return f"DUPLICATE CONTENT: this file carries the same dialogue as the file labelled {xl[0]} ({max(h[2] for h in xhits):.0%} word-for-word) - one of the two is mislabelled; arr says this one is {', '.join(sorted(mapped_labs))}", " | ".join(lines) + f" | compared against {len(ref)} neighbouring files' subtitles"
-    if not picks: return "inconclusive - no usable dialogue", " | ".join(lines)
+    if not picks: return no_dialogue(wt), " | ".join(lines)
     labs = [p_[0] for p_ in picks]; strong = [p_ for p_ in picks if p_[1] >= 2.0]
     slabs = [p_[0] for p_ in strong]
     if len(set(slabs)) >= 2: concl = f"MULTI-EPISODE FILE: dialogue clearly matches {', '.join(dict.fromkeys(slabs))} at different points - the arr thinks it is {', '.join(sorted(mapped_labs))}"
@@ -5037,18 +5593,18 @@ def asr_segments_from(raw):
     raise ValueError(f"Whisper endpoint answered in an unknown format: {txt[:80]!r}")
 def _asr_segments(path, start, dur, audio_stream=None, lang2=None):
     """Speech segments (start, end) relative to the window, from the Whisper endpoint's json output."""
-    wav = os.path.join(CONFIG_DIR, f"sync-{os.getpid()}-{int(start)}.wav")
+    urls = whisper_urls(); wav = os.path.join(CONFIG_DIR, f"sync-{os.getpid()}-{int(start)}.wav")   # #150: no Whisper, no audio cut
     try:
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], capture_output=True, timeout=300, check=True)
         import uuid; bnd = uuid.uuid4().hex; body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(wav, "rb").read() + f"\r\n--{bnd}--\r\n".encode()
         q = "task=transcribe&output=json&encode=false" + (f"&language={lang2}" if lang2 else ""); last = None
-        for base_url in SUBGEN_URLS:
+        for base_url in urls:
             try:
                 req = urllib.request.Request(f"{base_url.rstrip('/')}/asr?{q}", data=body, method="POST", headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
                 with urllib.request.urlopen(req, timeout=900) as r: raw = r.read().decode("utf-8", "replace")
                 return asr_segments_from(raw)
             except Exception as e: last = e; log("sync whisper:", base_url, repr(e))
-        raise last or RuntimeError("no whisper endpoint")
+        raise WhisperDown(last) from last
     finally:
         try: os.remove(wav)
         except OSError: pass
@@ -5106,6 +5662,10 @@ def _subsync_job(job):
     t0 = time.time(); conn = db()
     try:
         try: r = subtitle_sync_check(job["path"])
+        except WHISPER_TROUBLE as e:   # #150: Whisper not set up, or it did not answer (down, wrong address, busy past the limit): one sentence, skipped, never a traceback;
+            log("subtitle timing check:", job["label"], "-", trouble_words(e, job.get("actor") == "nightly"))   # QA r7 L7: not a failed job on Today, and not 'checked': the night picks the file again
+            record_action(conn, "on", "subsync", job["app"], job["fid"], job["label"], f"subtitle timing check by {job['actor']} ({time.time() - t0:.0f}s)", trouble_words(e, job.get("actor") == "nightly")[:300])
+            conn.commit(); refresh_reports(conn); return "skipped"
         except Exception as e:
             ok_, pr_ = ffprobe(job["path"]); r = dict(status="unknown", note=err_result(e), source=find_subtitle_source(job["path"], pr_) if ok_ else None)
         code = "SUBS_OUT_OF_SYNC"; fidh = hashlib.sha1(f"{job['app']}|{job['fid']}|{code}".encode()).hexdigest()[:16]; src = r.get("source"); now = time.time()
@@ -5255,14 +5815,19 @@ def recent_subtitle_paths(paths, days):
 def do_auto_subsync(conn, apps, items, plan=None):
     """Nightly: queue subtitle timing checks for files whose external subtitles are new, and for what people are watching. Returns the number queued."""
     mode = gate(setting("AUTO_SUBSYNC"), "AUTO_SUBSYNC")
-    if mode == "off" or not SUBGEN_URLS: return 0
+    if mode == "off": return 0
+    if not whisper_setup()[0]:   # #150: no Whisper, no timing checks - one plain line a night, nothing queued that could only fail
+        if items is not None and plan is None: log("timing checks skipped tonight: Whisper is not set up (Settings → Whisper address)")
+        return 0
     mx = int(setting("AUTO_SUBSYNC_MAX")); days = int(setting("AUTO_SUBSYNC_DAYS"))
     if items is None:
         if plan is not None: plan.append(dict(label=f"up to {mx} files whose subtitles changed in the last {days} days, or are being watched", why="listen to three samples and compare with the subtitle times"))
         return 0
-    recent = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='subsync' AND ts > ?", (time.time() - 30 * 86400,))}
+    recent = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='subsync' AND ts > ? AND result NOT LIKE 'Whisper %'", (time.time() - 30 * 86400,))}   # QA r7 M4: a check Whisper was not there for did not look
     open_ = {(a, f) for a, f in conn.execute("SELECT app, fid FROM finding WHERE resolved_at IS NULL AND check_code='SUBS_OUT_OF_SYNC'")}
-    cands = [it for it in items if it.get("path") and it["app"] in ("sonarr", "radarr") and not it.get("missing") and it["label"] not in recent and (it["app"], it["fid"]) not in open_]
+    busy = {check_key(j) for j in jobs_waiting(conn, "subsync")}   # QA r8 M1: a check already queued or running (one Whisper being down holds) is not queued again
+    cands = [it for it in items if it.get("path") and it["app"] in ("sonarr", "radarr") and not it.get("missing") and it["label"] not in recent and (it["app"], it["fid"]) not in open_
+             and ("subsync", it["app"], it["fid"]) not in busy]
     up = upcoming_map(conn); fresh = recent_subtitle_paths([it["path"] for it in cands], days)
     picks = [it for it in cands if (it["app"], it["fid"]) in up] + [it for it in cands if it["path"] in fresh and (it["app"], it["fid"]) not in up]
     n = 0
@@ -5292,6 +5857,7 @@ def ui_subsync(conn, body, actor):
             jobs.append(dict(type="subsync", app="sonarr", fid=ef["id"], path=ef["path"], label=f"{srs['title']} S{e['seasonNumber']:02d}E{e['episodeNumber']:02d}", actor=actor, prio=3))
         jobs.sort(key=lambda j: j["label"])
     if not jobs: return 404, {"error": "nothing matched (no files for that selection)"}
+    if not whisper_setup()[0]: return 400, {"error": SAY_WHISPER_OFF}   # #150: nothing is queued that could only say so later
     jobs = jobs[:40]
     for j in jobs: enqueue(j)
     record_action(conn, "on", "subsync", jobs[0]["app"], len(jobs), jobs[0]["label"].rsplit(" S", 1)[0] if body.get("show") else jobs[0]["label"], f"timing checks queued by {actor}", f"{len(jobs)} file(s) queued; about a minute each"); refresh_reports(conn)
@@ -5308,8 +5874,9 @@ def detect_reply_to_code3(j):
     name = str(j.get("detected_language") or j.get("language") or "").lower().strip()
     return LANG_NAMES.get(name)
 def detect_audio_language(path, audio_stream=None):
-    """Listen to about 45 s from a fifth of the way in and ask Whisper which language it hears. -> (code3 or None, note)."""
-    ok, pr = ffprobe(path)
+    """Listen to about 45 s from a fifth of the way in and ask Whisper which language it hears. -> (code3 or None, note).
+    Raises WhisperOff when Whisper is not set up (before any audio is cut) and WhisperDown when no address answered (#150)."""
+    urls = whisper_urls(); ok, pr = ffprobe(path)
     if not ok: return None, f"ffprobe failed: {pr}"
     dur = float((pr.get("format") or {}).get("duration") or 0); start = max(0.0, min(dur * 0.2, max(0.0, dur - 50))) if dur else 0.0
     wav = os.path.join(CONFIG_DIR, f"lang-{os.getpid()}-{int(start)}.wav")
@@ -5317,7 +5884,7 @@ def detect_audio_language(path, audio_stream=None):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", "45", "-i", path] + (["-map", f"0:{audio_stream}"] if audio_stream is not None else []) + ["-vn", "-ac", "1", "-ar", "16000", wav], capture_output=True, timeout=300, check=True)
         import uuid; bnd = uuid.uuid4().hex; body = (f"--{bnd}\r\nContent-Disposition: form-data; name=\"audio_file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n").encode() + open(wav, "rb").read() + f"\r\n--{bnd}--\r\n".encode()
         last = None
-        for base_url in SUBGEN_URLS:
+        for base_url in urls:
             for q in ("detect-language?encode=false", "asr?task=transcribe&output=json&encode=false"):
                 try:
                     req = urllib.request.Request(f"{base_url.rstrip('/')}/{q}", data=body, method="POST", headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
@@ -5328,7 +5895,7 @@ def detect_audio_language(path, audio_stream=None):
                     if code: return code, f"Whisper heard {LANG_WORDS.get(code, code)}"
                     return None, f"Whisper heard a language this app does not label ({j.get('detected_language') or j.get('language_code') or j.get('language')})"
                 except Exception as e: last = e
-        return None, f"no Whisper endpoint answered ({last!r})"
+        raise WhisperDown(last) from last
     finally:
         try: os.remove(wav)
         except OSError: pass
@@ -5336,8 +5903,10 @@ def _langdetect_job(job):
     """Background job: detect the spoken language of an untagged file, write the label (the same lossless path as 'Set audio language'), say what that means."""
     t0 = time.time(); conn = db()
     try:
-        f = finding_row(conn, job["finding"])
-        code, note = detect_audio_language(job["path"])
+        f = finding_row(conn, job["finding"]); what = f"spoken language check by {job['actor']}"
+        try: code, note = detect_audio_language(job["path"])
+        except WHISPER_TROUBLE as e:   # #150: not set up, or did not answer: said once on the job, no traceback, skipped; the night asks again (QA r7 M4)
+            record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"{what} ({time.time() - t0:.0f}s)", trouble_words(e, job.get("actor") == "nightly")[:300]); conn.commit(); refresh_reports(conn); return "skipped"
         if not code or not f: record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"spoken language check by {job['actor']} ({time.time() - t0:.0f}s)", f"could not label it: {note}"); conn.commit(); refresh_reports(conn); return
         st, res = ui_act(conn, {"id": job["finding"], "action": "fixtag", "lang": code}, f"{job['actor']} (Whisper heard {LANG_WORDS.get(code, code)})")
         if st != 200: record_action(conn, "on", "langdetect", job["app"], job["fid"], job["label"], f"spoken language check by {job['actor']}: {note}", f"label not written: {res.get('error', res)}"[:300]); conn.commit(); refresh_reports(conn); return
@@ -5349,13 +5918,17 @@ def _langdetect_job(job):
 def do_auto_audiolang(conn, plan=None):
     """Nightly: queue spoken-language detection for Unknown-language rows (untagged audio, no subtitles). Returns the number queued."""
     mode = gate(setting("AUTO_AUDIO_LANG"), "AUTO_AUDIO_LANG")
-    if mode == "off" or not SUBGEN_URLS: return 0
-    mx = int(setting("AUTO_AUDIO_LANG_MAX")); tried = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='langdetect' AND ts > ?", (time.time() - 30 * 86400,))}
+    if mode == "off": return 0
+    if not whisper_setup()[0]:   # #150
+        if plan is None: log("spoken-language checks skipped tonight: Whisper is not set up (Settings → Whisper address)")
+        return 0
+    mx = int(setting("AUTO_AUDIO_LANG_MAX")); tried = {l for (l,) in conn.execute("SELECT label FROM action WHERE kind='langdetect' AND ts > ? AND result NOT LIKE 'Whisper %'", (time.time() - 30 * 86400,))}   # QA r7 M4
     rows = conn.execute("SELECT id, app, fid, label, path FROM finding WHERE resolved_at IS NULL AND check_code='UND_AUDIO_NO_SUBS' AND app IN ('sonarr','radarr','whisparr') AND detail NOT LIKE '[working:%' ORDER BY first_seen").fetchall()
     n = 0
+    busy = {check_key(j) for j in jobs_waiting(conn, "langdetect")}   # QA r8 M1: a check already queued or running is not queued again
     for fid_, app_, afid_, label_, path_ in rows:
         if n >= mx: break
-        if label_ in tried or not path_ or not os.path.exists(path_): continue
+        if label_ in tried or ("langdetect", fid_) in busy or not path_ or not os.path.exists(path_): continue
         if path_.lower().endswith(".mkv") and shared_with_download(path_): continue   # the label is an in-place edit of a file the download client still seeds: not tonight (looked at again each night)
         if plan is not None: plan.append(dict(label=label_, why="the audio has no language label - listen and label it")); n += 1; continue
         if mode == "dryrun": record_action(conn, "dryrun", "langdetect", app_, afid_, label_, "would detect the spoken language", "dryrun"); n += 1; continue
@@ -5366,7 +5939,7 @@ def do_auto_audiolang(conn, plan=None):
 # no verdict and checked the same unchanged file again: 14 of 14 nightly content checks in one week. The verdict is now kept apart, with the
 # file's path, size and modified time; every audit puts it back on the row, and the night checks again only once the file is different.
 VERIFY_CODES = ("RUNTIME_LONG", "RUNTIME_SHORT", "TITLE_MISMATCH")   # the rows the night gives a content check by itself (AUTO_VERIFY)
-NO_VERDICT = ("ERROR", "could not read the movie from the arr", "ffprobe failed", "episode not found in the arr", "not enough episode descriptions", "no synopsis in the arr")
+NO_VERDICT = ("inconclusive - Whisper", "ERROR", "could not read the movie from the arr", "ffprobe failed", "episode not found in the arr", "not enough episode descriptions", "no synopsis in the arr")
 # ^ the check could not run, or had nothing to compare with: no answer about the file. It waits 1, 3, then 7 days, like a check that ran out of time.
 def file_ident(path):
     """(size, modified time) of the file at `path`, or None when it is not there."""
@@ -5415,7 +5988,9 @@ def _verify_job(job):
             fix_failed(conn, "verify", job.get("path") or "", f"took over {VERIFY_BUDGET_S // 60} min"); conn.commit(); refresh_reports(conn)
             return "failed"
         t1 = time.time()
-        if concl.startswith(NO_VERDICT):   # H4: no answer about the file; nothing is kept, and the night waits 1, 3, then 7 days before it asks again
+        if concl.startswith(WHISPER_WAITS):   # QA r7 L4: no answer because Whisper was not there: the night asks again once it is, and never gives up on the file for it
+            conn.execute("DELETE FROM verdict WHERE finding=?", (job["finding"],)); whisper_wait(conn, "verify", job.get("path") or "", concl)
+        elif concl.startswith(NO_VERDICT):   # H4: no answer about the file; nothing is kept, and the night waits 1, 3, then 7 days before it asks again
             conn.execute("DELETE FROM verdict WHERE finding=?", (job["finding"],)); fix_failed(conn, "verify", job.get("path") or "", concl)
         else:   # H4: a verdict, kept with the file it was made on: every audit puts it back on the row, and the night does not ask again until the file changes
             fix_ok(conn, "verify", job.get("path") or "")
@@ -5486,7 +6061,7 @@ def sub_worker(q=None):
             if E("JOBS", "on") == "off" and job.get("type") != IMPORT_JOB: st = "skipped"   # staging copy: record, never run (would hit the real Bazarr/Whisper); an import check only reads, and ran there before it had a line
             else:
                 res = ({IMPORT_JOB: _import_job, "whisper": _whisper_job, "verify": _verify_job, "subsync": _subsync_job, "bazarrsync": _bazarrsync_job, "langdetect": _langdetect_job, "followup": _followup_job}.get(job.get("type"), _subsearch))(job)
-                st = "failed" if res == "failed" else "done"   # 'failed': the job ended on purpose without a result (a content check out of time)
+                st = res if res in ("failed", "skipped") else "done"   # 'failed': the job ended on purpose without a result (a content check out of time); 'skipped': nothing to do it with (#150: Whisper not set up)
         except Exception as e: note_error("sub worker:", repr(e)); st = "failed"
         finally:
             RUNNING.pop(jid, None); _job_status(jid, status=st, done_at=time.time()); q.task_done()
@@ -5517,7 +6092,7 @@ def ui_restore(conn, body, actor):
     if os.path.exists(orig): return 409, {"error": "a file already exists at the original path", "original": orig}
     left = restore_file(dest, orig)
     conn.execute("DELETE FROM probe WHERE path=?", (orig,))
-    conn.execute("UPDATE regrab SET status='restored', note=?, checked_at=? WHERE trash_dest=? AND status='pending'", (f"restored via UI by {actor}", time.time(), dest))
+    conn.execute("UPDATE regrab SET status='restored', note=?, checked_at=? WHERE trash_dest=? AND status IN ('pending','given_up')", (f"restored via UI by {actor}", time.time(), dest))
     resc = rescan_for_path(arr_apps(), orig) if entry["kind"] == "regrab" else "duplicate restored (arr not involved)"; plx = plex_refresh(orig)
     record_action(conn, "on", "restore", entry["kind"], dest, os.path.basename(orig), f"restored by {actor}", f"{resc}; {plx}" + (f"; {left}" if left else "")); refresh_reports(conn)
     return 200, {"ok": True, "original": orig, "rescan": f"{resc}; {plx}", "note": left}
@@ -5624,8 +6199,9 @@ def retry_job(conn, job_id, actor):
     job = json.loads(row[0]); job.pop("_id", None); job["actor"] = f"retry by {actor}"; job["prio"] = 2
     enqueue(job); record_action(conn, "on", "retry", job.get("app", ""), job.get("fid") or job.get("episodeid") or job.get("radarrid") or "", job.get("label", ""), f"{JOB_WORDS.get(job.get('type'), job.get('type'))} queued again by {actor}", "queued ahead of routine jobs")
     refresh_reports(conn); return 200, {"ok": True, "queued": True, "note": f"{JOB_WORDS.get(job.get('type'), job.get('type'))} for {job.get('label', '')} is queued again; the result lands in Actions"}
-def today_summary(conn, since=None):
-    """What happened since the last nightly run and what needs a human. Used by the Today panel and the daily digest."""
+def today_summary(conn, since=None, loss_since=None):
+    """What happened since the last nightly run and what needs a human. Used by the Today panel and the daily digest. loss_since: the morning
+    message leaves out the losses an earlier message carried already (QA r7 L1)."""
     now = time.time(); since = since or (now - 26 * 3600)
     raw = conn.execute("SELECT kind, mode, result, label, ts FROM action WHERE ts>=?", (since,)).fetchall(); acts = [a[:4] for a in raw]
     did = {}
@@ -5640,7 +6216,7 @@ def today_summary(conn, since=None):
     for (st_,) in conn.execute("SELECT status FROM regrab WHERE checked_at>=?", (since,)): outcomes[st_] = outcomes.get(st_, 0) + 1
     err_rows = [a for a in raw if str(a[2]).startswith("ERROR")][-5:]
     errors = [f"{k}: {l[:40]} - {str(r)[:80]}" for k, m, r, l, ts_ in err_rows]; error_at = [datetime.datetime.fromtimestamp(ts_).strftime("%a %H:%M") for *_, ts_ in err_rows]
-    needs = []; up = upcoming_set(conn); seen_ids = set()
+    needs = night_loss_notices(conn, since if loss_since is None else max(since, loss_since)); up = upcoming_set(conn); seen_ids = set()   # loss guard: many files gone from one title between two audits comes first, so the morning message always shows it
     if up:   # F2: what someone is about to watch comes first, down to medium
         for sev, code, label, detail, fid, app_, afid_ in conn.execute("SELECT severity, check_code, label, detail, id, app, fid FROM finding WHERE resolved_at IS NULL AND severity IN ('medium','high','critical') AND detail NOT LIKE '[working:%' ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END LIMIT 400"):
             if (app_, afid_) in up and len([n for n in needs if n.get("upcoming")]) < 8: needs.append(dict(kind="finding", sev=sev, check=code, name=check_name(code), title=label, why="Up next in Plex. " + plain_sentence(code, sev, label, detail), id=fid, upcoming=True)); seen_ids.add(fid)
@@ -5648,6 +6224,8 @@ def today_summary(conn, since=None):
         if fid not in seen_ids: needs.append(dict(kind="finding", sev=sev, check=code, name=check_name(code), title=label, why=plain_sentence(code, sev, label, detail), id=fid))
     for label, code, note, app_ in conn.execute("SELECT label, code, note, app FROM regrab WHERE status='pending' AND ts < ?", (now - (float(cfg("REGRAB_WAIT_DAYS", REGRAB_WAIT_DAYS)) - 1) * 86400,)):
         needs.append(dict(kind="regrab", sev="medium", check=code, title=label, why=(note[0].upper() + note[1:]) if regrab_waiting_on(app_, "pending", note) else "re-grab has not produced a file; the original comes back automatically within a day"))   # L11: a dead app must not leave the original in the trash silently
+    for label, code, note, dest, orig in conn.execute("SELECT label, code, note, trash_dest, orig_path FROM regrab WHERE status='given_up'"):   # QA r5 L1: its app is gone; Put back is up to a person
+        if dest and os.path.isfile(dest) and not os.path.exists(orig or ""): needs.append(dict(kind="regrab", sev="medium", check=code, title=label, why=note))
     uf = {}
     for (l,) in conn.execute("SELECT label FROM finding WHERE resolved_at IS NULL AND check_code IN ('MISSING_EPISODE','MISSING_MOVIE') AND severity='medium' AND first_seen < ?", (now - 14 * 86400,)):
         s_ = l.rsplit(" S", 1)[0]; uf[s_] = uf.get(s_, 0) + 1
@@ -5658,6 +6236,7 @@ def today_summary(conn, since=None):
     if gu:
         ex = "; ".join(f"{os.path.basename(p_)[:60]} ({FIX_WORDS.get(k_, k_)}: {(e_ or '').strip()[:80]})" for k_, p_, t_, e_ in gu[:3])
         needs.append(dict(kind="gaveup", sev="low", check="GAVEUP", title=f"{len(gu)} file(s): the night gave up after {GIVE_UP_AFTER} failed tries", why=f"{ex}{' …' if len(gu) > 3 else ''}. It tries again by itself once the file changes; Actions has each error"))
+    needs += recycle_bin_notices(conn)   # loss guard: deleting in that app removes files for good (informs, never counted: NOT_COUNTED)
     t_soon = [t for t in trash_list() if t["purge_on"] <= (datetime.date.today() + datetime.timedelta(days=1)).isoformat()]
     if t_soon: needs.append(dict(kind="trash", sev="low", check="TRASH", title=f"{len(t_soon)} file(s) purge within 24 h ({sum(t['size'] for t in t_soon)/1e9:.1f} GB)", why="restore anything you still want from the Trash tab"))
     ts_ = tests_status()
@@ -5683,9 +6262,11 @@ def today_summary(conn, since=None):
     return dict(since=datetime.datetime.fromtimestamp(since).isoformat(timespec="minutes"), did=did, regrab_outcomes=outcomes, errors=errors, error_at=error_at, needs=needs, scores=library_scores(conn), upcoming=len(up),
                 new=run_.get("new", 0), resolved=run_.get("resolved", 0), active=run_.get("active", 0), trash=run_.get("trash", {}))
 def digest_text(t):
-    lines = [f"Needs you: {len(t['needs'])}" if t["needs"] else "Needs you: nothing"]
-    lines += [f"  - {SEV_NAMES.get(x['sev'], x['sev'])} · {x.get('name') or check_name(x['check'])}: {x['title'][:60]}" for x in t["needs"][:6]]
-    if len(t["needs"]) > 6: lines.append(f"  ... and {len(t['needs'])-6} more")
+    need = [x for x in t["needs"] if x.get("kind") not in NOT_COUNTED]; fyi = [x for x in t["needs"] if x.get("kind") in NOT_COUNTED]   # QA r7 L6: a line that only informs is not a "need you"
+    lines = [f"Needs you: {len(need)}" if need else "Needs you: nothing"]
+    lines += [f"  - {SEV_NAMES.get(x['sev'], x['sev'])} · {x.get('name') or check_name(x['check'])}: {x['title'][:60]}" for x in need[:6]]
+    if len(need) > 6: lines.append(f"  ... and {len(need)-6} more")
+    lines += [f"Good to know: {x['title'][:60]}" for x in fyi[:3]]
     lines.append("Night did: " + (", ".join(f"{v} {k}" for k, v in sorted(t["did"].items(), key=lambda kv: -kv[1])) or "nothing to do"))
     if t["regrab_outcomes"]: lines.append("Re-grab results: " + ", ".join(f"{v} {k}" for k, v in t["regrab_outcomes"].items()))
     if t["errors"]: lines.append("Errors: " + "; ".join(t["errors"][:3]))
@@ -5745,6 +6326,7 @@ def ui_settings_get():
             finally: c_.close()
             items[-1]["notes"] = [f"{f}: {n}" for f, n in sk["notes"].items()] + [f"Left out: {b}" for b in sk["left_out"]]
         if off_by: items[-1]["notes"] = [f'Off because "Ignore everywhere" was pressed on "{CHECK_NAMES.get(off_by, off_by)}" earlier. Turn it on to see these again.']
+        if name == "WHISPER_URLS": items[-1]["notes"] = [whisper_info()["say"]]   # #150: which address is in use and where it comes from, under the box
     warn = "REMEDIATE=on will be downgraded to dryrun: REMEDIATE_CONFIRM is not set in the container env" if setting("REMEDIATE") == "on" and REMEDIATE_CONFIRM != "I_UNDERSTAND_FILES_WILL_BE_DELETED" else ""
     return {"items": items, "warning": warn, "run_in_progress": RUN_LOCK.locked()}
 def ui_settings_post(conn, body, actor):
@@ -5847,7 +6429,7 @@ def about_info(fetch=False, refresh=False, conn=None):
         if not shutil.which(t): msgs.append(dict(level="error", text=f"{t} is missing from the container - checks that need it are skipped", link=""))
     links = dict(forum="https://forums.unraid.net/topic/201247-support-auditarr-nightly-quality-control-for-your-sonarr-radarr-bazarr-plex-library/", demo="https://auditarr-demo.chrizantoz.com", docs=f"https://github.com/{APP_REPO}/blob/main/docs/USER-GUIDE.md", discussions=f"https://github.com/{APP_REPO}/discussions", issues=f"https://github.com/{APP_REPO}/issues",
                  source=f"https://github.com/{APP_REPO}", sponsors="https://github.com/sponsors/chrizantoz", kofi="https://ko-fi.com/chrizantoz")
-    return dict(version=APP_VERSION, stats=stats, orphan_skip=skip_, health=msgs, errors=errs, log_kinds=lk_, links=links, releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
+    return dict(version=APP_VERSION, stats=stats, orphan_skip=skip_, health=msgs, errors=errs, log_kinds=lk_, links=links, whisper=whisper_info(), releases=lr.get("releases", []), revision=(APP_REVISION or "")[:12], dev_build=cur is None, docker=os.path.exists("/.dockerenv"), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                 db_mb=round((os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0) / 1e6, 1), config_dir=CONFIG_DIR, media_dir="/data" if os.path.isdir("/data") else "", timezone=E("TZ", "UTC"),
                 uptime_s=int(time.time() - START_TS), tools={t: bool(shutil.which(t)) for t in ("ffmpeg", "ffprobe", "mkvpropedit", "mkvmerge")},
                 latest=dict(tag=lr["tag"], url=lr["url"], name=lr["name"], checked=datetime.datetime.fromtimestamp(lr["ts"]).isoformat(timespec="minutes") if lr["ts"] else "", error=lr["error"]),
@@ -5910,14 +6492,15 @@ def _parse_progress(c, lines):
 def whisper_live():
     """What the Whisper containers are doing right now, parsed from their last log lines (via the socket proxy). Cached 5 s."""
     if time.time() - _WL["ts"] < 5: return _WL["data"]
-    out = []
-    for c in WHISPER_CONTAINERS:
+    out = []; named = E("WHISPER_CONTAINERS") is not None   # #150: the default names are one server's; where they are not, that is no news
+    for c in WHISPER_CONTAINERS if named or resolves(DOCKER_API) else []:
         try:
             raw = urllib.request.urlopen(f"{DOCKER_API}/containers/{c}/logs?stdout=1&stderr=1&tail=60", timeout=4).read()
             txt = re.sub(rb"[\x00-\x02]\x00\x00\x00.{4}", b"", raw, flags=re.S).decode("utf-8", "replace")   # strip docker stream frame headers
             r_ = _parse_progress(c, [l for l in txt.splitlines() if l.strip()])
             if r_: out.append(r_)
-        except Exception as e: out.append(dict(container=c, error=str(e)[:80]))
+        except Exception as e:
+            if named or not (isinstance(e, urllib.error.HTTPError) and e.code == 404): out.append(dict(container=c, error=str(e)[:80]))   # a default name this Docker host has no container for: quiet
     for c, rec in list(GPU_PROGRESS.items()):   # remote hosts (the desktop GPU) push their last log lines; stale after 90 s
         if time.time() - rec["ts"] > 90: continue
         r_ = _parse_progress(c, rec["lines"])
@@ -5929,7 +6512,9 @@ def whisper_live():
         except Exception: gpu_ok = False
     note = ((f"{WHISPER_GPU_NAME} is online - new AI-subtitle jobs go there" if gpu_ok else f"{WHISPER_GPU_NAME} is offline - jobs fall back to {WHISPER_CPU_NAME} (about 5x slower)")
             if WHISPER_GPU_URL else f"AI subtitles are made by {WHISPER_CPU_NAME}")   # names come from the settings: never one person's server
-    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME, note=note)
+    ws = whisper_info(); ok_ = ws["set_up"] and not ws["down"] or gpu_ok   # #150: no Whisper (or, QA r7 M4, not reachable now): no engine name (so no engine chip in the header), the sentence instead (the jobs list shows it)
+    _WL["engine"] = dict(gpu_online=gpu_ok, gpu_configured=bool(WHISPER_GPU_URL), gpu_name=WHISPER_GPU_NAME, cpu_name=WHISPER_CPU_NAME, active=(WHISPER_GPU_NAME if gpu_ok else WHISPER_CPU_NAME) if ok_ else "",
+                         note=note if ok_ else ws["say"], set_up=ws["set_up"], down=ws["down"], said_from=ws["said_from"])
     _WL.update(ts=time.time(), data=out); return out
 def health_info():
     """ok | running | stale | failed. Stale = last finished run older than STALE_HOURS (fresh containers get STALE_HOURS of grace)."""
@@ -6161,6 +6746,7 @@ class Handler(SimpleHTTPRequestHandler):
             elif p == "/api/whisper": code, obj = ui_whisper(conn, body, actor)
             elif p == "/api/subsync": code, obj = ui_subsync(conn, body, actor)
             elif p == "/api/retry_job": code, obj = retry_job(conn, int(body.get("id") or 0), actor)
+            elif p == "/api/recycle_ok": code, obj = ui_recycle_ok(conn, body, actor)   # loss guard: 'Got it' on a 'No recycling bin' line
             elif p == "/api/setpassword" and SANDBOX: code, obj = 403, SANDBOX_NOTE
             elif p == "/api/watch_priority":   # run the watch-priority pass now (tests, curl); the daemon does it every 5 minutes on its own
                 s_, w_ = watch_priority_pass(conn); code, obj = 200, {"ok": True, "searches": s_, "ai_subtitles": w_, "note": f"{s_} Bazarr search(es) and {w_} AI-subtitle job(s) queued for what people are watching"}
@@ -6186,11 +6772,12 @@ class Handler(SimpleHTTPRequestHandler):
                     except ValueError as e: code, obj = 400, {"error": str(e)}
             elif p == "/api/test_connection":
                 from urllib.parse import urlparse as _up
-                known = {_up(u).netloc for u in [conn_value(f"{k}_URL") or "" for k in ("SONARR", "RADARR", "WHISPARR", "BAZARR", "PROWLARR")] + [PLEX_URL or ""] if u}
+                known = {_up(u).netloc for u in [conn_value(f"{k}_URL") or "" for k in ("SONARR", "RADARR", "WHISPARR", "BAZARR", "PROWLARR")] + [PLEX_URL or ""] + (whisper_setup()[0] if SANDBOX else []) if u}
                 k_ = str(body.get("kind") or ""); key_ = body.get("key") or ""
-                if SANDBOX and _up(str(body.get("url") or "")).netloc not in known: code, obj = 403, SANDBOX_NOTE   # the playground tests only its own fake hosts
+                asked = split_urls(body.get("url")) if k_ == "whisper" else [str(body.get("url") or "")]   # #150: the Whisper box may hold several addresses, or none (= the one in use)
+                if SANDBOX and any(_up(u).netloc not in known for u in asked): code, obj = 403, SANDBOX_NOTE   # the playground tests only its own fake hosts
                 else:
-                    if str(key_).startswith("••••") or not key_: key_ = conn_value(f"{k_.upper()}_APIKEY" if k_ != "plex" else "PLEX_TOKEN") or ((arr_apps().get(k_) or (None, None))[1] if k_ in ARR_KINDS else bazarr_conf()[1] if k_ == "bazarr" else prowlarr_conf()[1] if k_ == "prowlarr" else plex_token())
+                    if k_ != "whisper" and (str(key_).startswith("••••") or not key_): key_ = conn_value(f"{k_.upper()}_APIKEY" if k_ != "plex" else "PLEX_TOKEN") or ((arr_apps().get(k_) or (None, None))[1] if k_ in ARR_KINDS else bazarr_conf()[1] if k_ == "bazarr" else prowlarr_conf()[1] if k_ == "prowlarr" else plex_token())
                     code, obj = 200, test_connection(k_, body.get("url") or "", key_)
             elif p == "/api/archive":
                 try: code, obj = ui_archive(conn, body, actor)

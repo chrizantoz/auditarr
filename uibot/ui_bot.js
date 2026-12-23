@@ -5,6 +5,9 @@ const { JSDOM, VirtualConsole } = require("jsdom");
 const [,, uiPath, dataDir] = process.argv;
 const html = fs.readFileSync(uiPath, "utf8");
 const data = {}; for (const n of ["state", "history", "settings", "trash"]) data[n] = fs.readFileSync(path.join(dataDir, n + ".json"), "utf8");
+// #150: the Whisper address box. Added here when the fixture predates it, so the captured fixtures (and the screenshots made from them) stay as they are
+{ const st = JSON.parse(data.settings); if (Array.isArray(st.items) && !st.items.some(i => i.name === "WHISPER_URLS")) { st.items.push({ name: "WHISPER_URLS", kind: "urls", default: "", env: null, saved: null, value: "", source: "default", help: "Whisper (speech-to-text) address", notes: ["Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers."] }); data.settings = JSON.stringify(st); } }
+let WHISPER_TEST = { kind: "whisper", ok: true, name: "Whisper Asr Webservice 1.9.1", urls: ["http://192.168.1.10:9000"], endpoints: [] };   // what Test on the Whisper box answers
 const errors = []; const vc = new VirtualConsole(); vc.on("jsdomError", e => errors.push(String(e.message || e))); vc.on("error", m => errors.push(String(m)));
 const posts = [];
 const BUSYW = fs.existsSync(path.join(dataDir, "edge.json")) && JSON.parse(fs.readFileSync(path.join(dataDir, "edge.json"), "utf8")).case === "busy";   // posts answer slowly, and the server then reports the pressed row as being fixed
@@ -13,10 +16,11 @@ const dom = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true
   w.fetch = async (url, opts) => {
     const u = String(url); const body = (s) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(s), text: async () => s });
     if (opts && opts.method === "POST" && BUSYW && u.includes("api/act")) { await new Promise(r => setTimeout(r, 150)); const st = JSON.parse(data.state), id = JSON.parse(opts.body).id; st.findings.forEach(f => { if (f.id === id) f.busy = { what: "checking the subtitle timing", state: "waiting", mins: 0 }; }); data.state = JSON.stringify(st); }
+    if (opts && opts.method === "POST" && u.includes("api/test_connection") && /"kind":"whisper"/.test(opts.body)) { posts.push({ url: u, body: opts.body }); return body(JSON.stringify(WHISPER_TEST)); }
     if (opts && opts.method === "POST") { posts.push({ url: u, body: opts.body }); return body(JSON.stringify({ ok: true, silenced: 1, note: "test", done: 1, failed: [], failed_count: 0, saved: {}, applies: "x", queued: 1, dest: "/data/media/.trash/x.mkv" })); }
     if (u.includes("api/state")) { if (DEEP) await new Promise(r => setTimeout(r, 80)); return body(data.state); } if (u.includes("api/history")) return body(data.history);
     if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
-    if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex", "prowlarr"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr" || k === "prowlarr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media" }));
+    if (u.includes("api/setup")) return body(JSON.stringify({ services: ["sonarr", "radarr", "whisparr", "bazarr", "plex", "prowlarr"].map(k => ({ kind: k, ok: false, url: "", has_key: false, source: "not configured", optional: k === "whisparr" || k === "prowlarr", error: "not configured" })), first_run_done: false, runs: 0, complete: false, media_visible: null, roots: [], hint: "mount the media", whisper: { set_up: false, urls: [], source: "", said_from: "", say: "Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers." } }));
     if (u.includes("api/hooks") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "hooks.json"))) return body(fs.readFileSync(path.join(dataDir, "hooks.json"), "utf8"));   // edge worlds that bring their own hook status
     if (u.includes("api/about") && fs.existsSync(path.join(dataDir, "edge.json")) && fs.existsSync(path.join(dataDir, "about.json"))) return body(fs.readFileSync(path.join(dataDir, "about.json"), "utf8"));   // edge worlds that bring their own About answer
     if (u.includes("api/run")) return body("{}"); return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
@@ -256,14 +260,14 @@ async function edgeChecks(S) {
 }
 // U11 the guided first visit. Every other check in this file runs on a page that has seen the tour already (the storage line above); this persona opens fresh pages of its own:
 // a first open, the walk through the steps pointing at real elements, Skip on every step, never again on the next load, Show the tour again, Escape, and the cases where it must stay away.
-async function openPage({ state = data.state, seen = null, storage = true, hash = "", demo = false, slow = 0, full = false, setup = null } = {}) {   // slow: the state answers that late; full: about/hooks/setup answered from the fixtures too
+async function openPage({ state = data.state, settings = data.settings, seen = null, storage = true, hash = "", demo = false, slow = 0, full = false, setup = null } = {}) {   // slow: the state answers that late; full: about/hooks/setup answered from the fixtures too; settings: a world's own Settings answer
   const errs = [], sent = []; const vc2 = new VirtualConsole(); vc2.on("jsdomError", e => errs.push(String(e.message || e))); vc2.on("error", m => errs.push(String(m)));
   const dm = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true, url: "http://auditarr.test/" + hash, virtualConsole: vc2, beforeParse(pw) {
     pw.fetch = async (url, opts) => {
       const u = String(url); const body = (t) => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => JSON.parse(t), text: async () => t });
       if (opts && opts.method === "POST") { sent.push({ url: u, body: opts.body }); return body(u.includes("api/tryone") ? JSON.stringify({ ok: true, title: "Harbour Lights", files: 18 }) : "{}"); }
       if (setup && u.includes("api/setup")) return body(JSON.stringify(setup));   // a world that brings its own Setup answer
-      if (u.includes("api/state")) { if (slow) await sleep(slow); return body(state); } if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(data.settings); if (u.includes("api/trash")) return body(data.trash);
+      if (u.includes("api/state")) { if (slow) await sleep(slow); return body(state); } if (u.includes("api/history")) return body(data.history); if (u.includes("api/settings")) return body(settings); if (u.includes("api/trash")) return body(data.trash);
       for (const n of full ? ["about", "hooks", "setup"] : []) if (u.includes("api/" + n)) return body(fixture(n));
       if (u.includes("api/setup")) return body(JSON.stringify({ services: [], first_run_done: true, runs: 1, complete: true, roots: [] }));
       return { ok: false, status: 404, headers: { get: () => "" }, json: async () => ({}) };
@@ -277,6 +281,36 @@ async function openPage({ state = data.state, seen = null, storage = true, hash 
   await sleep(250);
   return { w: pw, d: pd, q: sel => pd.querySelector(sel), errs, sent, on: () => !!pd.querySelector("#tour"), step: () => (pd.querySelector("#tour") || { dataset: {} }).dataset.step || "", n: () => (pd.querySelector("#tour-n") || {}).textContent || "",
     press: async sel => { pd.querySelector(sel).click(); await sleep(40); }, stored: () => { try { return pw.localStorage.getItem("auditarr.tour"); } catch (e) { return null; } }, close: () => pw.close() };
+}
+async function lossGuardPersona() {   // loss guard: the two Today notices about what the apps delete themselves, and the setting that sizes one of them
+  const loss = { kind: "loss", sev: "medium", check: "NIGHT_LOSS", files: 576, title: "Harbour Lights (Sonarr): 576 of its 576 files gone since the audit on 2026-12-20 05:00",
+                 why: "Sonarr's History shows that Sonarr deleted 576 of these files. Its recycling bin is off, so deleted files can only come back from a backup." };
+  const bin = { kind: "recycle", sev: "low", check: "RECYCLE_BIN", app: "sonarr", title: "Sonarr keeps no copy of what it deletes",
+                why: "Deleting something in Sonarr removes its files for good. Set a folder under Settings → Media Management → Recycling Bin (Show Advanced), and deleted files wait there first. Auditarr looks again once a day." };
+  const o = JSON.parse(data.state); o.today = Object.assign({}, o.today || {}, { needs: [loss].concat((o.today && o.today.needs) || [], [bin]) });
+  o.names = Object.assign({}, o.names || {}, { NIGHT_LOSS: "Many files gone at once", RECYCLE_BIN: "No recycling bin" });
+  const set = JSON.parse(data.settings);   // the fixture may come from a copy older than the setting: the item as the server lists it
+  if (!set.items.some(i => i.name === "NIGHT_LOSS_FILES")) set.items.push({ name: "NIGHT_LOSS_FILES", kind: "int", default: "50", env: null, saved: null, value: "50", source: "default", help: "when one audit finds more than this many files gone or no longer listed since the audit before, from one show or movie or from all of one app's titles together, Today says so (0 = off)" });
+  const p = await openPage({ state: JSON.stringify(o), settings: JSON.stringify(set) }); const txt = sel => (p.q(sel) || { textContent: "" }).textContent;
+  const items = [...p.d.querySelectorAll("#today-body li")].filter(l => l.querySelector(".chip")), li = items.find(l => /Harbour Lights/.test(l.textContent)), lb = items.find(l => /keeps no copy/.test(l.textContent));
+  check("loss guard: Today lists 'Many files gone at once' first under Needs you, with the title, how many files went and what Sonarr's History says", !!li && items[0] === li && /^Waiting Many files gone at once Harbour Lights \(Sonarr\): 576 of its 576 files gone since the audit on 2026-12-20 05:00/.test(li.textContent.trim()) && /Sonarr deleted 576 of these files/.test(li.textContent) && /only come back from a backup/.test(li.textContent), items.map(l => l.textContent.slice(0, 90)).join(" | "));
+  check("loss guard: the recycling-bin line is FYI, names the app and says where to set it", !!lb && /^FYI No recycling bin Sonarr keeps no copy of what it deletes/.test(lb.textContent.trim()) && /removes its files for good/.test(lb.textContent) && /Settings → Media Management → Recycling Bin/.test(lb.textContent), lb ? lb.textContent.slice(0, 200) : "no line");
+  check("loss guard: the loss line has no button (the fix is in the app itself) and counts in the summary; the recycling-bin line does not count (QA r7 L6)", !!li && !!lb && !li.querySelector("button") && new RegExp("^" + (items.length - 1) + " need you").test(txt("#today-sum")), txt("#today-sum").slice(0, 80));
+  const ok = lb && lb.querySelector("button[data-binok]");
+  check("loss guard: the recycling-bin line has a 'Got it' button for that app", !!ok && ok.textContent === "Got it" && ok.dataset.binok === "sonarr", lb ? lb.innerHTML.slice(-300) : "no line");
+  if (ok) { ok.click(); await sleep(40); }
+  const yes = lb && lb.querySelector(".confirm button.primary");
+  check("loss guard: 'Got it' asks first and sends nothing yet", !!yes && /hide this line until the setting changes/.test(lb.textContent) && !p.sent.some(x => x.url.includes("api/recycle_ok")), lb ? lb.textContent.slice(-120) : "");
+  if (yes) { yes.click(); await sleep(150); }
+  const hid = p.sent.find(x => x.url.includes("api/recycle_ok")); let hb = null; try { hb = JSON.parse(hid.body); } catch (e) {}
+  check("loss guard: yes posts that app to /api/recycle_ok, and nothing else", !!hb && hb.app === "sonarr" && Object.keys(hb).length === 1, JSON.stringify(p.sent.map(x => x.url)).slice(0, 200));
+  await p.press("nav button[data-tab=settings]"); await sleep(150);
+  const inp = p.q("#settings [data-set=NIGHT_LOSS_FILES]"), tr = inp && inp.closest("tr"), grp = tr && tr.closest("details");
+  check("loss guard: Settings shows NIGHT_LOSS_FILES in the simple view under 'What counts as a problem', with a plain label and its value", !!inp && inp.value === "50" && !tr.classList.contains("adv-only") && /What counts as a problem/.test(grp.querySelector("summary").textContent) && /more than this many files go between two audits, from one show or movie or from one app as a whole \(0 = never\)/.test(tr.cells[0].textContent), tr ? tr.textContent.slice(0, 200) : "no control");
+  if (inp) { inp.value = "200"; await p.press("#save-settings"); await sleep(100); }
+  const sent = p.sent.find(x => x.url.includes("api/settings")); let sb = null; try { sb = JSON.parse(sent.body); } catch (e) {}
+  check("loss guard: Save posts the new number, and nothing else", !!sb && sb.set && sb.set.NIGHT_LOSS_FILES === "200" && Object.keys(sb.set).length === 1, JSON.stringify(sb).slice(0, 200));
+  check("loss guard: no JavaScript error on the way", p.errs.length === 0, p.errs.slice(0, 2).join(" | ")); p.close();
 }
 async function tryOnePersona() {   // #19: one show before the whole library, and progress in words on the first page
   const world = f => { const o = JSON.parse(data.state); f(o); return JSON.stringify(o); };
@@ -368,6 +402,7 @@ async function tourPersona() {
   await sleep(400);
   await tourPersona();
   if (!EDGE) await tryOnePersona();
+  if (!EDGE) await lossGuardPersona();
   const S = JSON.parse(data.state), F = S.findings;
   const FL = F.filter(f => !(f.busy || /^\[working: .+? \d\d:\d\d\]/.test(f.detail || "")));   // rows in the list: being-fixed rows sit in their own box (2026-11-13: 8 AI-subtitle redos running made the live check fail)
   if (EDGE && !["tidy", "livebusy", "agreed"].includes(EDGE)) return edgeChecks(S);   // tidy = a clean library, livebusy = every row of some kinds being fixed (seen live 2026-11-13), agreed = a re-grab hidden because two releases agree (seen live 2026-11-24): all must pass the full suite
@@ -429,6 +464,18 @@ async function tourPersona() {
   check("settings tab renders one control per setting", $$("#settings [data-set]").length === SET.items.length, `${$$("#settings [data-set]").length}/${SET.items.length}`);
   $$("#settings [data-set]")[0].value = "dryrun"; $("#save-settings").click(); await sleep(100);
   check("settings save posts to /api/settings", posts.some(p => p.url.includes("api/settings")));
+  // #150: a place for the Whisper address, with a Test like the other apps' Test, shown in the simple view
+  { const box = $("#settings [data-set=WHISPER_URLS]"), row = box && box.closest("tr"), grp = box && box.closest("details");
+    check("Settings has a Whisper address box with an example address and a Test button, in the simple view", !!box && /^http:\/\/192\.168\.1\.10:9000$/.test(box.placeholder) && !!$("#whisper-test") && !row.classList.contains("adv-only") && !grp.classList.contains("adv-only") && /Whisper \(speech-to-text\)/.test(grp.querySelector("summary").textContent), box && box.outerHTML.slice(0, 160));
+    check("...with the plain state under it (not set up, or which address and where it came from)", !!row && /Whisper is not set up\.|Auditarr uses Whisper at \S+, (saved in Settings|set on the container|found on this Docker network|taken from Bazarr)/.test(row.textContent), row && row.textContent.slice(0, 200));
+    if (box) { box.value = " http://192.168.1.10:9000 "; const n0 = posts.length; $("#whisper-test").click(); await sleep(60); const p = posts.slice(n0).find(x => x.url.includes("api/test_connection")), b = p ? JSON.parse(p.body) : {};
+      check("Test posts the typed address as a Whisper test", b.kind === "whisper" && b.url === "http://192.168.1.10:9000", p && p.body);
+      check("...and shows that Whisper answers, with its name", /Whisper answers · Whisper Asr Webservice/.test($("#whisper-st").textContent) && $("#whisper-test").textContent === "Test" && !$("#whisper-test").disabled, $("#whisper-st").textContent);
+      WHISPER_TEST = { kind: "whisper", ok: false, error: "That host name cannot be found.", fix: "Check the spelling of the address.", endpoints: [] }; $("#whisper-test").click(); await sleep(60);
+      check("...or why it does not, in words", /That host name cannot be found\. Check the spelling/.test($("#whisper-st").textContent) && $("#whisper-st .chip.critical"), $("#whisper-st").innerHTML.slice(0, 200));
+      box.value = ""; WHISPER_TEST = { kind: "whisper", ok: false, unset: true, error: "Whisper is not set up.", fix: "Type the address of your Whisper service, for example http://192.168.1.10:9000.", endpoints: [] }; const n1 = posts.length; $("#whisper-test").click(); await sleep(60);
+      check("...an empty box tests what is in use, and 'not set up' is not shown as an error", posts.slice(n1).some(x => x.url.includes("api/test_connection") && JSON.parse(x.body).url === "") && $("#whisper-st .chip.medium") && !$("#whisper-st .chip.critical"), $("#whisper-st").innerHTML.slice(0, 200));
+      WHISPER_TEST = { kind: "whisper", ok: true, name: "Whisper Asr Webservice 1.9.1", urls: ["http://192.168.1.10:9000"], endpoints: [] }; } }
   check("live tab shows phase", /phase/.test($("#l-st").textContent));
   $("nav button[data-tab=space]").click(); await sleep(100); const sp = S.space || {};
   if ((sp.watched_cold || []).length || (sp.never_watched || []).length) check("space tab lists cold + never-watched with archive buttons", $$("#space table").length >= 1 && $$("#space button[data-archive]").length >= 1 && /Watched/.test($("#space").textContent) && /Never watched/.test($("#space").textContent), $$("#space table").length + " tables, " + $$("#space button[data-archive]").length + " archive buttons");
@@ -451,9 +498,29 @@ async function tourPersona() {
   $("button[data-help=start]").click(); await sleep(30); check("help button opens the help panel", !$("#helpbox").classList.contains("hidden") && /How this page works/.test($("#helpbox").textContent));
   $("#help-close").click(); await sleep(30); check("help panel closes", $("#helpbox").classList.contains("hidden"));
   const rg = $("#findings button[data-act=regrab]"); if (rg) { rg.click(); await sleep(30); $(".confirm button.primary").click(); await sleep(150); check("file moves offer Undo in the toast", /Undo/.test($("#toast").textContent) && !!$("#toast button"), $("#toast").textContent.slice(0, 80)); }
+  if (!EDGE) { $("nav button[data-tab=setup]").click(); await sleep(250); const ws = $("#whisper-setup");
+    check("#150: Setup says Whisper is optional and not set up, with the way to Settings", !!ws && /not set up/.test(ws.querySelector(".chip").textContent) && /optional/.test(ws.textContent) && !!ws.querySelector("button[data-tab=settings]"), ws && ws.textContent.slice(0, 160)); }
+  // #150: Whisper not set up: the rows that need it say so instead of offering a press that can only fail, and the jobs list says it once
+  { const keep = data.state, st = JSON.parse(keep), sev0 = $$(".sev").map(c => c.checked), grp0 = $("#f-group").value;
+    st.whisper_engine = { set_up: false, active: "", note: "Whisper is not set up. It is optional and checks subtitle timing and the spoken language. Add its address in Settings, or turn on Whisper in Bazarr's providers.", said_from: "" }; st.whisper_live = [];
+    const rowsOf = () => F.filter(f => f.check === "UND_AUDIO_NO_SUBS" && f.app === "sonarr").map(f => $(`#r-${f.id}`)).filter(Boolean);
+    const showAll = async () => { $$(".sev").forEach(c => { c.checked = true; }); $("#f-group").value = "check"; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); $$("#findings details.grp-d").forEach(d => { d.open = true; }); await sleep(50); };
+    data.state = JSON.stringify(st); $("nav button[data-tab=findings]").click(); await w.load(); await sleep(100); await showAll(); const off = rowsOf();
+    if (F.some(f => f.check === "UND_AUDIO_NO_SUBS" && f.app === "sonarr")) check("Whisper not set up: rows that need it say so and offer no 'Detect the language' press", off.length > 0 && off.every(r => !r.querySelector("button[data-act=langdetect]") && /Whisper is not set up/.test(r.textContent)), `${off.length} rows`);
+    $("nav button[data-tab=actions]").click(); await sleep(100);
+    check("...and the jobs list says it once, with the way to Settings", $$("#whisper-off").length === 1 && /Whisper is not set up\./.test($("#whisper-off").textContent) && !!$("#whisper-off button[data-tab=settings]"), $("#jobs").textContent.slice(0, 160));
+    // QA r7 M4: found before, not reachable now: the presses stay (they say 'did not answer' when they run), the jobs list says it did not answer
+    st.whisper_engine = { set_up: true, down: true, active: "", note: "Whisper did not answer at http://192.168.1.10:9000 just now. It worked here before, so the checks that need it wait and run when it is back.", said_from: "found here before" };
+    data.state = JSON.stringify(st); $("nav button[data-tab=findings]").click(); await w.load(); await sleep(100); await showAll(); const dn = rowsOf();
+    if (F.some(f => f.check === "UND_AUDIO_NO_SUBS" && f.app === "sonarr")) check("Whisper found before but not answering now: the rows keep their press and never say 'not set up'", dn.length > 0 && dn.some(r => r.querySelector("button[data-act=langdetect]")) && !dn.some(r => /not set up/.test(r.textContent)), `${dn.length} rows`);
+    $("nav button[data-tab=actions]").click(); await sleep(100);
+    check("...and the jobs list says it did not answer, not 'not set up'", $$("#whisper-down").length === 1 && !$("#whisper-off") && /did not answer/.test($("#whisper-down").textContent) && !/not set up/.test($("#jobs").textContent), $("#jobs").textContent.slice(0, 160));
+    data.state = keep; $("nav button[data-tab=findings]").click(); await w.load(); await sleep(100); await showAll(); const on = rowsOf();
+    if (F.some(f => f.check === "UND_AUDIO_NO_SUBS" && f.app === "sonarr")) check("...with Whisper there, the rows offer the press again and the line is gone", on.length > 0 && on.some(r => r.querySelector("button[data-act=langdetect]")) && !on.some(r => /Whisper is not set up/.test(r.textContent)) && !$("#whisper-off") && !$("#whisper-down"), `${on.length} rows`);
+    $$(".sev").forEach((c, i) => { c.checked = sev0[i]; }); $("#f-group").value = grp0; $("#f-group").dispatchEvent(new w.Event("change")); await sleep(80); }
   // Q32: press every button once. The Save-connections bug lived in a button no test ever pressed. Confirm boxes are accepted; nothing may throw.
   const HOOKS = ["data-act", "data-bulk", "data-archive", "data-restore", "data-jump", "data-hook", "data-test", "data-use", "data-retry", "data-searchshow", "data-igncheck", "data-ignshow", "data-ign", "data-purge"];
-  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "tryone", "save-setup", "save-settings", "adv-toggle", "hook-save"];
+  const IDS = ["about-check", "apply-refresh", "dev-save", "discover", "reset-settings", "run-selftest", "s-go", "w-go", "theme-toggle", "runnow", "runnow2", "tryone", "save-setup", "save-settings", "adv-toggle", "hook-save", "whisper-test"];
   const NAVIGATES = new Set(["logout", "update-now"]);   // these leave or reload the page, which jsdom cannot do; covered by tests/authz.py and the deploy drill
   const errorsBefore = errors.length; const pressedHooks = new Set(), pressedIdSet = new Set(); let pressedTotal = 0;
   for (const tab of ["findings", "trash", "actions", "space", "history", "settings", "setup", "about"]) {

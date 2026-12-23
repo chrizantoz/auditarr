@@ -5,6 +5,7 @@ many checks run at the same moment. One show = one listing and one report rebuil
 IMPORT_CHECKS at a time, each one checked, the others shown as queued and never as running. A single import still starts a few seconds after its
 message, a title whose messages keep coming is not put off for ever, and a check that was waiting or running when the app stopped is back in line
 after the restart (twice running at a restart: left to the nightly run).
+#147: a Sportarr message names the event, not its league; its check lists the league the event is in and checks that event's files.
 Run: python tests/import_queue.py   Exit 1 on failure."""
 import json, os, sys, tempfile, threading, time, urllib.request
 from http.server import ThreadingHTTPServer
@@ -36,8 +37,9 @@ def fake_probe(c, items):
     with LOCK: SEEN["probed"] += len(items)
 def fake_check(it, *a, **k):
     with LOCK: SEEN["checked"].append(it["path"])
-    return [("NO_SUBS", "low", "no subtitles")] if (it["label"].endswith("E03") or BARE["all"]) and it["parent_id"] == 7 else []
+    return [("NO_SUBS", "low", "no subtitles")] if ((it["label"].endswith("E03") or BARE["all"]) and it["parent_id"] == 7) or it["path"] in BARE_PATHS else []
 BARE = {"all": False}   # section 8: every episode of the show has no subtitles
+BARE_PATHS = set()   # section 10: these files have no subtitles
 def fake_reports(c, *a, **k):
     with LOCK: SEEN["reports"] += 1
 MINE = threading.local()
@@ -170,7 +172,72 @@ try:
     reset(); FakeTimer.made.clear(); gone = dict(show[0], path="/data/tv/Lantern Harbor/Season 01/still.being.renamed.mkv"); post(event(gone)); ran = wait(lambda: SEEN["reports"] >= 1, 15)
     check("a named file the arr does not list yet: the whole show is checked, as before", ran and len(SEEN["checked"]) == 24, len(SEEN["checked"]))
     check("…but no follow-up is queued for the show's other 24 files", FakeTimer.made == [], len(FakeTimer.made))
+    # QA r5 L4: a message that names no file (a hand-made webhook, Sonarr's "On Import Complete") makes the check one of the whole show. The follow-up
+    # went to the first file the show lists - an old episode, not the imported one. Now that file gets none; the nightly run covers it, and the log says so.
+    logged = []; real_log = audit.log; audit.log = lambda *x: (logged.append(" ".join(str(y) for y in x)), real_log(*x))
+    said = lambda: [l for l in logged if l.startswith("import hook: Lantern Harbor") and ("AI subtitles in" in l or "nightly run covers" in l)]
+    nofile = {k: v for k, v in event(show[5]).items() if k != "episodeFile"}
+    reset(); FakeTimer.made.clear(); post(nofile); ran = wait(lambda: said(), 15)
+    check("r5 L4: a message that names no file: the whole show is checked, and no follow-up goes to the first file it lists", ran and len(SEEN["checked"]) == 24 and FakeTimer.made == [], [a[2] for a in FakeTimer.made])
+    check("r5 L4: …the log says the message did not say which file, and that the nightly run covers it", any("did not say which file" in l and "nightly run covers" in l for l in said()), said())
+    reset(); logged.clear(); FakeTimer.made.clear(); burst([event(show[2]), nofile]); ran = wait(lambda: said(), 15)
+    check("r5 L4: with a second message for the show that named its file, that file still gets its follow-up, and only that one", ran and [a[2] for a in FakeTimer.made] == [show[2]["path"]], [a[2] for a in FakeTimer.made])
+    audit.log = real_log
 finally: audit.setting, audit.gate, audit.threading.Timer = real_setting, real_gate, real_timer; BARE["all"] = False
+
+# ---- 9. #147 a Sportarr import is checked. Sportarr's message names the event, not its league: "series" carries the event's id and title
+# (plus league and sport names), and Sportarr's API serves that id as an episode whose seriesId is the league that the listing knows.
+LEAGUE, EV_A, EV_B, EV_GONE = 3, 5101, 5102, 5999   # made up
+def sport_item(fid, ev, n, part=""):
+    p = f"/data/sports/Copper Valley League/Season 2026/Copper Valley League - S2026E{n:03d}{part} - Red Comets vs Blue Herons.mkv"
+    return dict(item(LEAGUE, "Copper Valley League", 1), app="sportarr", fid=fid, label=f"Copper Valley League S2026E{n:03d}", path=p, season=2026, ep_ids=[ev])
+LIB[LEAGUE] = [sport_item(901, EV_A, 12, " - pt1"), sport_item(902, EV_A, 12, " - pt2"), sport_item(903, EV_B, 13)]
+EVENTS = {EV_A: LEAGUE, EV_B: LEAGUE}; ASKED = []; real_api = audit.api
+def fake_api(base, key, path, *a, **k):
+    if base != "http://sportarr.invalid": return real_api(base, key, path, *a, **k)
+    ASKED.append(path); ev = int(path.split("/")[1]) if path.startswith("episode/") else None
+    if ev not in EVENTS: raise urllib.error.HTTPError(f"{base}/api/v3/{path}", 404, "Not Found", None, None)
+    return {"id": ev, "seriesId": EVENTS[ev], "seasonNumber": 2026, "title": "Red Comets vs Blue Herons", "hasFile": True}
+def sport_event(ev, path, upgrade=False):   # the shape Sportarr's webhook sends for a Download (an upgrade is a Download with isUpgrade)
+    return {"eventType": "Download", "title": "Sportarr - Event Downloaded", "message": "Red Comets vs Blue Herons", "applicationUrl": "", "instanceName": "Sportarr", "isUpgrade": upgrade,
+            "series": {"id": ev, "title": "Red Comets vs Blue Herons", "path": os.path.dirname(path), "league": "Copper Valley League", "sport": "Basketball"},
+            "episodeFile": {"relativePath": os.path.basename(path), "path": path, "quality": "WEBDL-1080p", "size": 1000}}
+URL_SONARR = URL; URL = URL.replace("/webhook/sonarr?", "/webhook/sportarr?"); real_apps = audit.arr_apps
+audit.arr_apps = lambda: {"sonarr": ("http://sonarr.invalid", "k", "series"), "sportarr": ("http://sportarr.invalid", "k", "series")}; audit.api = fake_api
+try:
+    reset(); pt1, pt2, other = LIB[LEAGUE]; codes = burst([sport_event(EV_A, pt1["path"]), sport_event(EV_A, pt2["path"])]); ran = wait(lambda: SEEN["reports"] >= 1 and SEEN["now"] == 0, 15)
+    check("a Sportarr message is accepted", codes == [202, 202], codes)
+    check("…its check asks Sportarr which league the event is in, and lists that league", ran and f"episode/{EV_A}" in ASKED and SEEN["listed"] == [[("sportarr", LEAGUE)]], (ASKED, SEEN["listed"]))
+    check("…both part files of the event are checked, in one check, and no other file of the league", sorted(SEEN["checked"]) == sorted([pt1["path"], pt2["path"]]), SEEN["checked"])
+    acts = conn.execute("SELECT label, detail FROM action WHERE kind='import-check' AND app='sportarr'").fetchall()
+    check("…and Actions says it was checked right after import", len(acts) == 1 and "checked right after import" in acts[0][1], acts)
+    reset(); ASKED.clear(); renaming = os.path.join(os.path.dirname(pt1["path"]), "still.being.renamed.mkv"); post(sport_event(EV_A, renaming)); ran = wait(lambda: SEEN["reports"] >= 1 and SEEN["now"] == 0, 15)
+    check("a Sportarr file not listed yet: the event's own files are checked, not the whole league", ran and sorted(SEEN["checked"]) == sorted([pt1["path"], pt2["path"]]), SEEN["checked"])
+    reset(); ASKED.clear(); post(sport_event(EV_GONE, other["path"])); gone_done = wait(lambda: not [1 for st, _ in import_jobs() if st in ("queued", "running")], 15)
+    check("an event Sportarr no longer knows is left to the nightly run, without an error", gone_done and ASKED == [f"episode/{EV_GONE}"] and not SEEN["listed"] and not SEEN["checked"], (gone_done, ASKED, SEEN["listed"]))
+    reset(); URL = URL_SONARR; post(event(LIB[7][1])); ran = wait(lambda: SEEN["reports"] >= 1 and SEEN["now"] == 0, 15)
+    check("a Sonarr message still lists its series by the id it sends", ran and SEEN["listed"] == [[("sonarr", 7)]] and SEEN["checked"] == [LIB[7][1]["path"]], (SEEN["listed"], SEEN["checked"]))
+finally: audit.arr_apps, audit.api, URL = real_apps, real_api, URL_SONARR
+
+# ---- 10. QA r7 L9: the parts of one Sportarr event (pt1, pt2) share one row title. The import re-check matched its findings to the files by that title,
+# so a stale "No subtitles" row on pt2 stayed open whenever pt1 had one, and pt2 got an AI-subtitle follow-up it did not need. Matched by file now.
+URL = URL.replace("/webhook/sonarr?", "/webhook/sportarr?"); audit.api = fake_api
+audit.arr_apps = lambda: {"sonarr": ("http://sonarr.invalid", "k", "series"), "sportarr": ("http://sportarr.invalid", "k", "series")}
+audit.setting = lambda name: 5 if name == "AUTO_WHISPER_IMPORT_MINUTES" else real_setting(name)
+audit.gate = lambda mode, name: "on" if name == "AUTO_WHISPER" else real_gate(mode, name); audit.threading.Timer = FakeTimer
+logged = []; real_log = audit.log; audit.log = lambda *x: (logged.append(" ".join(str(y) for y in x)), real_log(*x))
+try:
+    pt1, pt2, _ = LIB[LEAGUE]; BARE_PATHS.add(pt1["path"]); stale = "r7l9stalept2"   # pt2 got its subtitles since the last look; pt1 still has none
+    conn.execute("INSERT OR REPLACE INTO finding(id,app,fid,check_code,severity,label,path,detail,first_seen,last_seen,resolved_at,notified,seen_runs,handed_off) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,0,1,0)",
+                 (stale, "sportarr", pt2["fid"], "NO_SUBS", "low", pt2["label"], pt2["path"], "no subtitles", time.time() - 86400, time.time() - 86400)); conn.commit()
+    said10 = lambda: [l for l in logged if l.startswith("import hook: Copper Valley League") and ("AI subtitles in" in l or "nightly run covers" in l)]
+    reset(); FakeTimer.made.clear(); burst([sport_event(EV_A, pt1["path"]), sport_event(EV_A, pt2["path"])]); ran = wait(lambda: said10(), 15)
+    open_ = {r[0]: r[1] for r in conn.execute("SELECT fid, id FROM finding WHERE app='sportarr' AND check_code='NO_SUBS' AND resolved_at IS NULL")}
+    check("r7 L9: pt1 and pt2 of one event share a row title: the stale 'No subtitles' row of pt2 closes, the one of pt1 stays", ran and pt1["fid"] in open_ and pt2["fid"] not in open_, (ran, open_))
+    check("r7 L9: …and only pt1, the part without subtitles, gets the AI-subtitle follow-up", [a[2] for a in FakeTimer.made] == [pt1["path"]], [a[2] for a in FakeTimer.made])
+finally:
+    audit.arr_apps, audit.api, URL, audit.log = real_apps, real_api, URL_SONARR, real_log; BARE_PATHS.clear()
+    audit.setting, audit.gate, audit.threading.Timer = real_setting, real_gate, real_timer
 check("no error was logged on the way", not audit.ERRORS, audit.ERRORS[:2])
 
 bad = results.count(False); print(f"\n{len(results) - bad} passed, {bad} failed", flush=True)

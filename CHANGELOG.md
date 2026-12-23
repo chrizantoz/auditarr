@@ -28,7 +28,7 @@ All dates 2026. Images: `ghcr.io/chrizantoz/auditarr` (app) and `ghcr.io/chrizan
 - Tests (QA r8): `tests/whisper_setup.py` from 78 to 90 checks, `tests/loss_guard.py` from 62 to 76, `tests/regressions.py` from 242 to 244, `tests/plain_language.py` pins the press-again sentence; 8 new mutants (night re-queueing and the start-up de-duplication, unknown files before and after the update, the archive taken off once, a moved show, an app missing for one audit).
 - Tests: `tests/loss_guard.py` is new (whole audits against the fake stack, which now answers the recycling-bin setting and the history of deleted files); the page bot checks both Today lines, the "Got it" press and the setting; 16 new mutants (folder matching, an id under another name, a whole library, Radarr, empty lists, upgrades, the archive just before an audit, one message per loss, the uncounted recycling-bin line and its "Got it").
 
-## v0.15.0 — unreleased
+## v0.15.0 — 2026-12-23
 - Fix: a "File gone since last night" row now links to its title's page in Sonarr or Radarr (a folder row: its show's page), like every other row. The first such row on a real server had no link, so the self-test check "findings carry library + links" failed that night.
 - Fixed (review of #143): when an imported file was not listed by the arr yet, the import check fell back to every file of the title and queued an AI-subtitle follow-up for each of them that had no subtitles. Follow-ups are now only for the files the import messages named.
 - Fix: a Prowlarr answer that cannot be read no longer closes Prowlarr's rows. It counts as a failed look, like a Prowlarr that is down: the open "Indexer not working" rows stay, and Prowlarr shows as not reachable until the next good answer.

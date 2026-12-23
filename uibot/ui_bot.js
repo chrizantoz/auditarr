@@ -287,7 +287,10 @@ async function lossGuardPersona() {   // loss guard: the two Today notices about
                  why: "Sonarr's History shows that Sonarr deleted 576 of these files. Its recycling bin is off, so deleted files can only come back from a backup." };
   const bin = { kind: "recycle", sev: "low", check: "RECYCLE_BIN", app: "sonarr", title: "Sonarr keeps no copy of what it deletes",
                 why: "Deleting something in Sonarr removes its files for good. Set a folder under Settings → Media Management → Recycling Bin (Show Advanced), and deleted files wait there first. Auditarr looks again once a day." };
-  const o = JSON.parse(data.state); o.today = Object.assign({}, o.today || {}, { needs: [loss].concat((o.today && o.today.needs) || [], [bin]) });
+  // on a real server (the staged copy, the nightly check) Today may carry its own loss and recycling-bin lines (2026-12-23: Radarr, Sonarr and
+  // Whisparr have no bin): the persona checks its two lines alone, so those are taken out first
+  const o = JSON.parse(data.state), live = ((o.today && o.today.needs) || []).filter(n => n.kind !== "loss" && n.kind !== "recycle");
+  o.today = Object.assign({}, o.today || {}, { needs: [loss].concat(live, [bin]) });
   o.names = Object.assign({}, o.names || {}, { NIGHT_LOSS: "Many files gone at once", RECYCLE_BIN: "No recycling bin" });
   const set = JSON.parse(data.settings);   // the fixture may come from a copy older than the setting: the item as the server lists it
   if (!set.items.some(i => i.name === "NIGHT_LOSS_FILES")) set.items.push({ name: "NIGHT_LOSS_FILES", kind: "int", default: "50", env: null, saved: null, value: "50", source: "default", help: "when one audit finds more than this many files gone or no longer listed since the audit before, from one show or movie or from all of one app's titles together, Today says so (0 = off)" });
@@ -467,7 +470,7 @@ async function tourPersona() {
   // #150: a place for the Whisper address, with a Test like the other apps' Test, shown in the simple view
   { const box = $("#settings [data-set=WHISPER_URLS]"), row = box && box.closest("tr"), grp = box && box.closest("details");
     check("Settings has a Whisper address box with an example address and a Test button, in the simple view", !!box && /^http:\/\/192\.168\.1\.10:9000$/.test(box.placeholder) && !!$("#whisper-test") && !row.classList.contains("adv-only") && !grp.classList.contains("adv-only") && /Whisper \(speech-to-text\)/.test(grp.querySelector("summary").textContent), box && box.outerHTML.slice(0, 160));
-    check("...with the plain state under it (not set up, or which address and where it came from)", !!row && /Whisper is not set up\.|Auditarr uses Whisper at \S+, (saved in Settings|set on the container|found on this Docker network|taken from Bazarr)/.test(row.textContent), row && row.textContent.slice(0, 200));
+    check("...with the plain state under it (not set up, or which address and where it came from)", !!row && /Whisper is not set up\.|Auditarr uses Whisper at \S+, (saved in Settings|set on the container|found on this Docker network|taken from Bazarr|found here before)|Whisper did not answer at \S+ just now/.test(row.textContent), row && row.textContent.slice(0, 200));
     if (box) { box.value = " http://192.168.1.10:9000 "; const n0 = posts.length; $("#whisper-test").click(); await sleep(60); const p = posts.slice(n0).find(x => x.url.includes("api/test_connection")), b = p ? JSON.parse(p.body) : {};
       check("Test posts the typed address as a Whisper test", b.kind === "whisper" && b.url === "http://192.168.1.10:9000", p && p.body);
       check("...and shows that Whisper answers, with its name", /Whisper answers · Whisper Asr Webservice/.test($("#whisper-st").textContent) && $("#whisper-test").textContent === "Test" && !$("#whisper-test").disabled, $("#whisper-st").textContent);

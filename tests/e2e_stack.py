@@ -284,10 +284,13 @@ _c.close()
 IGN = os.path.join(CFG, "ignore.txt"); IGN_BEFORE = open(IGN).read() if os.path.exists(IGN) else ""
 open(IGN, "a").write("INDEXER_DOWN   # every title, silenced via UI\n")   # H5: the line the old 'Ignore everywhere' button wrote; it is honoured as the indexer check being off, visibly
 # ---- a fresh run so the restored duplicate is a finding again, then the real browser clicks the real page
+# Wait for THIS run: its finish time must pass the last run's. The old test took any run that finished in about the last minute, so when the first run
+# had just finished it stopped waiting at once and read the first run's rows (indexer rows, duplicate not yet found again): a rare red CI run.
+s, st = api("/api/state"); fin1 = (st.get("run") or {}).get("finished", "")
 api("/run"); t2 = time.time(); ph = None
 while time.time() - t2 < 240:
     s, st = api("/api/state"); ph = (st.get("progress") or {}).get("phase")
-    if ph in ("done", "failed") and (st.get("run") or {}).get("finished", "") > time.strftime("%Y-%m-%dT%H:%M", time.localtime(t2 - 60)): break
+    if ph in ("done", "failed") and (st.get("run") or {}).get("finished", "") > fin1: break
     time.sleep(2)
 _c = _sq.connect(os.path.join(CFG, "state.db"), timeout=60); _o = _c.execute("SELECT resolved_at FROM finding WHERE id='e2e-sync'").fetchone(); _c.close()
 check("an audit run keeps a 'Subtitles out of sync' row on an unchanged file open (only its own check or a fix closes it)", _r is not None and _o is not None and _o[0] is None, (_r, _o))

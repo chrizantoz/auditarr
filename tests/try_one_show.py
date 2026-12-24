@@ -85,7 +85,12 @@ ui_try = need("ui_try_one"); asked = []; seen = []
 real_api = audit.api
 def spy_api(base, key, path, *a, **k): asked.append(path); return real_api(base, key, path, *a, **k)
 def fake_ffprobe(p): seen.append((p, audit.PROGRESS.get("phase"), audit.PROGRESS.get("done"), audit.PROGRESS.get("total"))); time.sleep(0.01); return False, {"error": "a stand-in, not a video"}
-audit.api = spy_api; audit.ffprobe = fake_ffprobe; audit.PROBE_WORKERS = 1
+real_progress = audit.progress; told = []   # every count the step hands to the page, in order, as the app reports it
+def spy_progress(*a, **k):
+    real_progress(*a, **k)
+    d = k.get("done", a[2] if len(a) > 2 else None)   # the step starts with progress("ffprobe", detail, 0, total): its 0 comes by position
+    if audit.PROGRESS.get("phase") == "ffprobe" and d is not None: told.append(d)
+audit.api = spy_api; audit.ffprobe = fake_ffprobe; audit.progress = spy_progress; audit.PROBE_WORKERS = 1
 if ui_try:
     c = audit.db(); audit.load_settings(c)
     # a row about another title that is already open: the try must leave it alone
@@ -101,7 +106,10 @@ if ui_try:
     check("try: only that show's files were asked for (not the 60-episode show, not the movies)", "episodefile?seriesId=2" in asked and not [p for p in asked if p.startswith(("episodefile?seriesId=", "episode?seriesId=", "moviefile")) and not p.endswith("seriesId=2")], asked)
     check("try: every file of the show was opened, and no other file", sorted(p for p, *_ in seen) == sorted(f["path"] for f in W["files"] if f["seriesId"] == 2), len(seen))
     counted = [d for _, ph, d, tot in seen if ph == "ffprobe" and tot == 18]
-    check("try: the count moves file by file while they are opened (a short list is not counted in steps of 25)", len(counted) == len(seen) and len(set(counted)) >= len(seen) - 1 and max(counted, default=0) >= len(seen) - 2, counted)   # the count is of files finished: it trails the file being opened by one
+    # The count is read from what the step reports (told), not from inside the file being opened: that runs on the worker thread, which starts the
+    # next file while the main thread is still writing the last count down, so a sample taken there lagged by one or two now and then on a busy CI runner.
+    check("try: every file was opened during the file-opening step of this one show", len(counted) == len(seen) == 18, (len(counted), len(seen)))
+    check("try: the count moves file by file while they are opened (a short list is not counted in steps of 25)", told[1:] == list(range(1, 19)) and told[:1] == [0], told)   # 0 when the step starts, then one per file finished
     check("try: what it found is stored as findings about that show", len({x["fid"] for x in mine}) == 18 and all(x["app"] == "sonarr" for x in mine), [x["label"] for x in r][:8])
     check("try: no finding about any other title appeared, and the one already open is still open", {x["label"] for x in r} - {x["label"] for x in mine} == {"Paper Lanterns S01E01"}, sorted({x["label"] for x in r} - {x["label"] for x in mine}))
     check("try: no run is recorded - the first whole audit is still ahead", n_runs() == 0 and audit.ui_setup(c)["first_run_done"] is False, n_runs())
